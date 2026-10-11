@@ -1,0 +1,401 @@
+<script lang="ts">
+  import { api, type ServerView } from "$lib/api";
+  import { shortLocal } from "$lib/normalize";
+  import { app } from "$lib/state.svelte";
+  import { serverStatus } from "$lib/words";
+  import CopyButton from "./CopyButton.svelte";
+  import ConnectPopover from "./ConnectPopover.svelte";
+  import { tick } from "svelte";
+
+  let {
+    server,
+    onlogs,
+  }: { server: ServerView; onlogs: (name: string, returnFocus?: HTMLElement) => void } = $props();
+
+  const uid = $props.id();
+  let confirming = $state(false);
+  let removing = $state(false);
+  let connectOpen = $state(false);
+  let busy = $state(false);
+  let connectAnchor: HTMLElement | undefined = $state();
+  let connectBtn: HTMLButtonElement | undefined = $state();
+  let removeBtn: HTMLButtonElement | undefined = $state();
+  let keepBtn: HTMLButtonElement | undefined = $state();
+  let confirmEl: HTMLElement | undefined = $state();
+  let blurTimer: ReturnType<typeof setTimeout> | undefined;
+
+  $effect(() => () => clearTimeout(blurTimer));
+
+  const status = $derived(serverStatus(server, app.tunnel));
+  const publicUrl = $derived(server.state.state === "active" ? server.state.url : null);
+  const local = $derived(server.target.type === "http" ? shortLocal(server.target.url) : server.target.command);
+  const online = $derived(status.tone === "ok");
+  const tunnelUp = $derived(app.tunnel.state === "connected");
+
+  async function toggle() {
+    busy = true;
+    await app.attempt(() => api.serverSetEnabled(server.name, !server.enabled));
+    busy = false;
+  }
+
+  // On success the row goes away with the next server list.
+  async function remove() {
+    busy = removing = true;
+    const ok = await app.attempt(() => api.serverRemove(server.name));
+    if (ok) {
+      app.dropLogs(server.name);
+      return;
+    }
+    busy = removing = false;
+    keep(true);
+  }
+
+  async function retry() {
+    busy = true;
+    await app.retry(server.name);
+    busy = false;
+  }
+
+  async function keep(refocus: boolean) {
+    clearTimeout(blurTimer);
+    confirming = false;
+    if (!refocus) return;
+    await tick();
+    removeBtn?.focus();
+  }
+
+  // Asking to remove focuses "Keep"; Esc or "Keep" goes back to the button.
+  $effect(() => {
+    if (!confirming) return;
+    keepBtn?.focus();
+    return app.layer(() => {
+      if (!removing) keep(true);
+    });
+  });
+
+  // Focus leaving the confirmation backs out of it, after a moment.
+  function onconfirmfocusout(e: FocusEvent) {
+    if (confirmEl?.contains(e.relatedTarget as Node | null)) return;
+    clearTimeout(blurTimer);
+    blurTimer = setTimeout(() => {
+      if (!removing && !confirmEl?.contains(document.activeElement)) keep(false);
+    }, 200);
+  }
+
+  // Esc leaves focus in the popover; hand it back to the button.
+  function closeConnect() {
+    const inside = connectAnchor?.contains(document.activeElement);
+    connectOpen = false;
+    if (inside) connectBtn?.focus();
+  }
+</script>
+
+<li class="row" class:paused={!server.enabled}>
+  <div class="head">
+    <span class="dot {status.tone}" aria-hidden="true"></span>
+    <h3 class="name" title={server.name}>{server.name}</h3>
+    {#if !confirming}<span class="word {status.tone}">{status.word}</span>{/if}
+  </div>
+
+  <div class="actions">
+    {#if confirming}
+      <!-- Mouse presses keep focus inside, so only leaving it (Tab, a click elsewhere) backs out. -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class="confirm"
+        role="group"
+        aria-labelledby="{uid}-confirm"
+        bind:this={confirmEl}
+        onfocusout={onconfirmfocusout}
+        onmousedown={(e) => e.preventDefault()}
+      >
+        <p id="{uid}-confirm">Remove <strong>{server.name}</strong>? Anything connected to it will lose access.</p>
+        <button class="btn small danger" type="button" disabled={busy} onclick={remove}>Remove</button>
+        <button class="btn small" type="button" disabled={removing} bind:this={keepBtn} onclick={() => keep(true)}
+          >Keep</button
+        >
+      </div>
+    {:else}
+      {#if publicUrl}
+        <div class="anchor" bind:this={connectAnchor}>
+          <button
+            class="btn small"
+            type="button"
+            aria-expanded={connectOpen}
+            bind:this={connectBtn}
+            onclick={(e) => {
+              e.stopPropagation();
+              connectOpen = !connectOpen;
+            }}
+          >
+            Connect
+          </button>
+          {#if connectOpen}
+            <ConnectPopover url={publicUrl} onclose={closeConnect} />
+          {/if}
+        </div>
+      {/if}
+      <button
+        class="btn small quiet"
+        type="button"
+        aria-label="{server.enabled ? 'Pause' : 'Resume'} {server.name}"
+        disabled={busy}
+        onclick={toggle}
+      >
+        {server.enabled ? "Pause" : "Resume"}
+      </button>
+      <button
+        class="btn small quiet"
+        type="button"
+        aria-label="Logs for {server.name}"
+        onclick={(e) => onlogs(server.name, e.currentTarget)}>Logs</button
+      >
+      <button
+        class="btn small quiet"
+        type="button"
+        aria-label="Remove {server.name}"
+        disabled={busy}
+        bind:this={removeBtn}
+        onclick={() => (confirming = true)}>Remove</button
+      >
+    {/if}
+  </div>
+
+  <div class="route">
+    <span class="local mono" title="On this computer">{local}</span>
+    <span class="warp" class:on={online} aria-hidden="true"><i></i></span>
+    {#if publicUrl}
+      <span class="pill">
+        <span class="url mono selectable" title={publicUrl}>{publicUrl}</span>
+        <CopyButton text={publicUrl} />
+      </span>
+    {:else}
+      <span class="pill empty mono">{server.enabled ? "public address appears once online" : "paused, no public address"}</span>
+    {/if}
+  </div>
+
+  {#if status.detail || status.action || status.retry}
+    <div class="detail">
+      {#if status.detail}<p>{status.detail}</p>{/if}
+      {#if status.action}
+        <button
+          class="btn small"
+          type="button"
+          disabled={confirming}
+          onclick={() => app.openTarget(status.action!.target)}
+        >
+          {status.action.label}
+        </button>
+      {/if}
+      {#if status.retry}
+        <button
+          class="btn small"
+          type="button"
+          disabled={busy || confirming || !tunnelUp}
+          title={tunnelUp ? undefined : "Reconnect first"}
+          onclick={retry}>Try again</button
+        >
+      {/if}
+    </div>
+  {/if}
+</li>
+
+<style>
+  .row {
+    display: grid;
+    /* Buttons share the title line; the address line below takes the full width. */
+    grid-template-columns: minmax(120px, 1fr) auto;
+    align-items: center;
+    gap: 10px 16px;
+    padding: 16px 18px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+  }
+  .route,
+  .detail {
+    grid-column: 1 / -1;
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+  .name {
+    font-size: 16px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .word {
+    font-size: 13px;
+    color: var(--muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .word.ok {
+    color: var(--ok);
+  }
+  .word.bad {
+    color: var(--bad);
+  }
+  .paused .name {
+    color: var(--ink-2);
+  }
+
+  /* The warp line: local address → public address. */
+  .route {
+    display: flex;
+    align-items: center;
+    gap: 0;
+    min-width: 0;
+    padding-left: 17px;
+  }
+  .local {
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    flex: none;
+    max-width: 30%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .warp {
+    position: relative;
+    flex: 0 0 44px;
+    height: 10px;
+    margin: 0 8px;
+  }
+  .warp::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 4px;
+    top: 50%;
+    border-top: 1.5px dashed var(--line-strong);
+  }
+  .warp::after {
+    content: "";
+    position: absolute;
+    right: 0;
+    top: 50%;
+    width: 6px;
+    height: 6px;
+    border-top: 1.5px solid var(--line-strong);
+    border-right: 1.5px solid var(--line-strong);
+    transform: translateY(-50%) rotate(45deg);
+  }
+  .warp.on::before {
+    border-top: 1.5px solid color-mix(in srgb, var(--warp) 55%, transparent);
+  }
+  .warp.on::after {
+    border-color: var(--warp);
+  }
+  .warp i {
+    display: none;
+  }
+  .warp.on i {
+    display: block;
+    position: absolute;
+    top: 50%;
+    left: 0;
+    width: 5px;
+    height: 5px;
+    margin-top: -2.5px;
+    border-radius: 50%;
+    background: var(--warp);
+    box-shadow: 0 0 6px var(--warp);
+    animation: travel 2.2s cubic-bezier(0.6, 0, 0.4, 1) infinite;
+  }
+  @keyframes travel {
+    0% {
+      transform: translateX(0);
+      opacity: 0;
+    }
+    15% {
+      opacity: 1;
+    }
+    80% {
+      opacity: 1;
+    }
+    100% {
+      transform: translateX(34px);
+      opacity: 0;
+    }
+  }
+  .pill {
+    min-width: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 3px 3px 10px;
+    border-radius: 999px;
+    background: var(--warp-soft);
+    border: 1px solid color-mix(in srgb, var(--warp) 22%, transparent);
+  }
+  .pill .url {
+    font-size: 12px;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .pill :global(.btn) {
+    border-radius: 999px;
+    flex: none;
+  }
+  .pill.empty {
+    background: transparent;
+    border: 1px dashed var(--line-strong);
+    color: var(--muted);
+    font-size: 11px;
+    padding: 4px 10px;
+  }
+
+  .detail {
+    padding-left: 17px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+  .detail p {
+    max-width: 60ch;
+  }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    min-width: 0;
+  }
+  .anchor {
+    position: relative;
+  }
+
+  .confirm {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 3px 3px 3px 10px;
+    border-radius: var(--r-sm);
+    background: var(--bad-soft);
+    font-size: 12px;
+  }
+  .confirm p {
+    min-width: 0;
+    margin-right: 4px;
+    overflow-wrap: anywhere;
+  }
+  .confirm strong {
+    overflow-wrap: normal;
+  }
+  .confirm .btn {
+    flex: none;
+  }
+</style>

@@ -1,0 +1,108 @@
+<script lang="ts">
+  // Where a server comes from. Shared by the empty state and the Add server sheet.
+  let { onlocal }: { onlocal: () => void } = $props();
+</script>
+
+<div class="cards">
+  <button class="card live" type="button" onclick={onlocal}>
+    <span class="glyph" aria-hidden="true">
+      <svg viewBox="0 0 32 32" width="28" height="28">
+        <rect x="4" y="6" width="24" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="2" />
+        <path d="M11 27h10M16 22v5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+        <circle cx="16" cy="14" r="3" fill="var(--warp)" />
+      </svg>
+    </span>
+    <span class="name">Running on my computer</span>
+    <span class="desc">A server you already started, at a port like 3000.</span>
+  </button>
+
+  <button class="card soon" type="button" disabled>
+    <span class="glyph" aria-hidden="true">
+      <svg viewBox="0 0 32 32" width="28" height="28">
+        <path d="M16 4l11 6v12l-11 6-11-6V10z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+        <path d="M5 10l11 6 11-6M16 16v12" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+      </svg>
+    </span>
+    <span class="name">From a package</span>
+    <span class="desc">Install a server from npm or PyPI and run it here.</span>
+    <span class="tag">Coming soon</span>
+  </button>
+
+  <button class="card soon" type="button" disabled>
+    <span class="glyph" aria-hidden="true">
+      <svg viewBox="0 0 32 32" width="28" height="28">
+        <rect x="5" y="5" width="9" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
+        <rect x="18" y="5" width="9" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
+        <rect x="5" y="18" width="9" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
+        <rect x="18" y="18" width="9" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
+      </svg>
+    </span>
+    <span class="name">From our catalog</span>
+    <span class="desc">Choose a ready-made server and set it up in a click.</span>
+    <span class="tag">Coming soon</span>
+  </button>
+</div>
+
+<style>
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 14px;
+  }
+  .card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    text-align: left;
+    padding: 18px 16px 18px;
+    min-height: 168px;
+    border-radius: var(--r-lg);
+    border: 1px solid var(--line);
+    background: var(--surface);
+  }
+  .live {
+    box-shadow: var(--shadow);
+    transition: transform 140ms ease, border-color 140ms, box-shadow 140ms;
+  }
+  .live:hover {
+    border-color: var(--warp);
+    transform: translateY(-1px);
+  }
+  .soon {
+    background: transparent;
+    border-style: dashed;
+    color: var(--muted);
+  }
+  .glyph {
+    color: var(--ink-2);
+    margin-bottom: 8px;
+  }
+  .soon .glyph {
+    color: var(--muted);
+    opacity: 0.7;
+  }
+  .name {
+    font-family: var(--font-display);
+    font-weight: 600;
+    font-size: 15px;
+    color: var(--ink);
+  }
+  .soon .name {
+    color: var(--muted);
+  }
+  .desc {
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .tag {
+    margin-top: auto;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--sunken);
+    color: var(--muted);
+  }
+</style>

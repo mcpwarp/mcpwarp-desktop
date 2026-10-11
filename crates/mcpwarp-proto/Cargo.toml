@@ -1,0 +1,12 @@
+[package]
+name = "mcpwarp-proto"
+description = "mcpwarp app envelope types (stream 0 `app` messages)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

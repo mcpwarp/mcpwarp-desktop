@@ -1,0 +1,1154 @@
+use super::*;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+
+use serde_json::json;
+use ws_mixer::test_util::PeerEvent;
+use ws_mixer::{Phase, Stream, TokenError};
+
+use crate::config::Target;
+
+const URL_ECHO: &str = "https://echo-alice.tunnel.mcpwarp.io/mcp";
+const URL_FILES: &str = "https://files-alice.tunnel.mcpwarp.io/mcp";
+
+const SEND_OK: u8 = 0;
+const SEND_NOT_CONNECTED: u8 = 1;
+const SEND_CLOSED: u8 = 2;
+
+struct Fake {
+    events: Mutex<Option<mpsc::UnboundedSender<Event>>>,
+    sent: mpsc::UnboundedSender<Value>,
+    closed: Arc<AtomicBool>,
+    /// Set by `close_now`, the no-drain close.
+    closed_now: Arc<AtomicBool>,
+    connects: AtomicUsize,
+    /// How `send_app` answers: one of the `SEND_*` values.
+    send_mode: Arc<AtomicU8>,
+    /// Makes `close` take a while, like a real graceful close.
+    slow_close: Arc<AtomicBool>,
+}
+
+struct FakeSender {
+    sent: mpsc::UnboundedSender<Value>,
+    closed: Arc<AtomicBool>,
+    closed_now: Arc<AtomicBool>,
+    send_mode: Arc<AtomicU8>,
+    slow_close: Arc<AtomicBool>,
+}
+
+impl AppSender for FakeSender {
+    fn send_app(&self, body: Value) -> BoxFuture<'_, Result<(), SendAppError>> {
+        Box::pin(async move {
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(SendAppError::Closed);
+            }
+            match self.send_mode.load(Ordering::SeqCst) {
+                SEND_NOT_CONNECTED => return Err(SendAppError::NotConnected),
+                SEND_CLOSED => return Err(SendAppError::Closed),
+                _ => {}
+            }
+            let _ = self.sent.send(body);
+            Ok(())
+        })
+    }
+
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.closed.store(true, Ordering::SeqCst);
+        let slow = self.slow_close.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if slow {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        })
+    }
+
+    fn close_now(&self, reason: &str) -> BoxFuture<'_, ()> {
+        assert_eq!(reason, STOPPED_REASON);
+        self.closed.store(true, Ordering::SeqCst);
+        self.closed_now.store(true, Ordering::SeqCst);
+        let slow = self.slow_close.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if slow {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        })
+    }
+}
+
+struct FakeEvents(mpsc::UnboundedReceiver<Event>);
+
+impl EventSource for FakeEvents {
+    fn recv(&mut self) -> BoxFuture<'_, Option<Event>> {
+        Box::pin(self.0.recv())
+    }
+}
+
+impl Connector for Fake {
+    fn connect(&self) -> Result<TunnelClient, String> {
+        self.connects.fetch_add(1, Ordering::SeqCst);
+        // A fresh client is open again.
+        self.closed.store(false, Ordering::SeqCst);
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.events.lock().unwrap() = Some(tx);
+        Ok((
+            Arc::new(FakeSender {
+                sent: self.sent.clone(),
+                closed: self.closed.clone(),
+                closed_now: self.closed_now.clone(),
+                send_mode: self.send_mode.clone(),
+                slow_close: self.slow_close.clone(),
+            }),
+            Box::new(FakeEvents(rx)),
+        ))
+    }
+}
+
+struct Harness {
+    h: EngineHandle,
+    fake: Arc<Fake>,
+    sent: mpsc::UnboundedReceiver<Value>,
+}
+
+fn http(name: &str, port: u16, enabled: bool) -> ServerConfig {
+    ServerConfig {
+        name: name.into(),
+        target: Target::Http {
+            url: format!("http://127.0.0.1:{port}/mcp").parse().unwrap(),
+        },
+        enabled,
+    }
+}
+
+impl Harness {
+    async fn new(servers: Vec<ServerConfig>) -> Self {
+        let t = Self::spawn(servers, false);
+        t.h.start().await.unwrap();
+        assert_eq!(t.h.tunnel_state(), TunnelState::Dialing);
+        t
+    }
+
+    /// Not started.
+    fn spawn(servers: Vec<ServerConfig>, traffic_stopped: bool) -> Self {
+        let (sent_tx, sent) = mpsc::unbounded_channel();
+        let fake = Arc::new(Fake {
+            events: Mutex::new(None),
+            sent: sent_tx,
+            closed: Arc::new(AtomicBool::new(false)),
+            closed_now: Arc::new(AtomicBool::new(false)),
+            connects: AtomicUsize::new(0),
+            send_mode: Arc::new(AtomicU8::new(SEND_OK)),
+            slow_close: Arc::new(AtomicBool::new(false)),
+        });
+        let h = EngineHandle::spawn(EngineOptions {
+            connector: fake.clone(),
+            servers,
+            relay: RelayConfig::default(),
+            logs: LogBook::default(),
+            traffic_stopped,
+        });
+        Self { h, fake, sent }
+    }
+
+    fn connects(&self) -> usize {
+        self.fake.connects.load(Ordering::SeqCst)
+    }
+
+    fn ev(&self, e: Event) {
+        self.fake
+            .events
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("connected")
+            .send(e)
+            .unwrap();
+    }
+
+    fn connect(&self, id: u64, reconnect: bool) {
+        self.ev(Event::Connected(
+            Connected::new_for_test()
+                .with_conn_id(ConnId::new_for_test(id))
+                .with_reconnect(reconnect),
+        ));
+    }
+
+    fn disconnect(&self, id: u64) {
+        self.ev(Event::Disconnected(
+            DisconnectReason::new_for_test()
+                .with_conn_id(Some(ConnId::new_for_test(id)))
+                .with_retry_in(Some(Duration::from_millis(500))),
+        ));
+    }
+
+    fn send_mode(&self, mode: u8) {
+        self.fake.send_mode.store(mode, Ordering::SeqCst);
+    }
+
+    fn app(&self, id: u64, body: Value) {
+        let Value::Object(map) = body else { panic!() };
+        self.ev(Event::App(
+            AppMessage::new_for_test()
+                .with_conn_id(ConnId::new_for_test(id))
+                .with_body(map),
+        ));
+    }
+
+    async fn next_sent(&mut self) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), self.sent.recv())
+            .await
+            .expect("a message within 5 s")
+            .unwrap()
+    }
+
+    fn assert_nothing_sent(&mut self) {
+        assert!(self.sent.try_recv().is_err(), "unexpected message sent");
+    }
+
+    async fn wait(&self, pred: impl Fn(&EngineSnapshot) -> bool) -> EngineSnapshot {
+        let mut rx = self.h.subscribe();
+        let r = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| pred(s))).await;
+        match r {
+            Ok(Ok(s)) => s.clone(),
+            _ => panic!(
+                "condition not reached; last snapshot {:#?}",
+                self.h.snapshot()
+            ),
+        }
+    }
+
+    fn state(&self, name: &str) -> ServerState {
+        self.h
+            .list()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .state
+    }
+}
+
+fn names(msg: &Value, op: &str) -> Vec<String> {
+    assert_eq!(msg["mcpwarp"]["v"], 1);
+    assert_eq!(msg["mcpwarp"]["op"], op, "{msg}");
+    msg["mcpwarp"]["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn registered(services: Value, errors: Value) -> Value {
+    json!({"mcpwarp":{"v":1,"op":"registered","services":services,"errors":errors}})
+}
+
+fn active(s: &EngineSnapshot, name: &str) -> bool {
+    s.servers
+        .iter()
+        .any(|v| v.name == name && matches!(v.state, ServerState::Active { .. }))
+}
+
+#[tokio::test]
+async fn registers_on_every_connected_keyed_on_conn_id() {
+    let mut t = Harness::new(vec![
+        http("echo", 3000, true),
+        http("files", 3001, true),
+        http("off", 3002, false),
+    ])
+    .await;
+    assert_eq!(t.state("off"), ServerState::DisabledLocal);
+
+    t.connect(1, false);
+    let reg = t.next_sent().await;
+    assert_eq!(names(&reg, "register"), ["echo", "files"]);
+    assert_eq!(reg["mcpwarp"]["services"][0]["kind"], "http");
+    t.wait(|s| s.tunnel == TunnelState::Connected).await;
+
+    t.app(1, registered(json!([
+        {"name":"echo","id":"srv_1","url":URL_ECHO,"created":true},
+        {"name":"files","id":"srv_2","url":"https://files-alice.tunnel.mcpwarp.io/mcp","created":false},
+    ]), json!([])));
+    let snap = t.wait(|s| active(s, "echo") && active(s, "files")).await;
+    assert_eq!(
+        snap.servers[0].state,
+        ServerState::Active {
+            id: "srv_1".into(),
+            url: URL_ECHO.into()
+        }
+    );
+    let route = t.h.routes().get("echo-alice.tunnel.mcpwarp.io").unwrap();
+    assert_eq!(route.public_path, "/mcp");
+    assert_eq!(route.target.unwrap().as_str(), "http://127.0.0.1:3000/mcp");
+
+    // A drain replacement is welcomed before the old connection ends.
+    t.connect(2, true);
+    assert_eq!(names(&t.next_sent().await, "register"), ["echo", "files"]);
+    t.ev(Event::Disconnected(
+        DisconnectReason::new_for_test()
+            .with_conn_id(Some(ConnId::new_for_test(1)))
+            .with_retry_in(Some(Duration::from_millis(500))),
+    ));
+    t.app(
+        2,
+        registered(
+            json!([{"name":"echo","id":"srv_1","url":URL_ECHO,"created":false}]),
+            json!([]),
+        ),
+    );
+    t.wait(|s| active(s, "echo")).await;
+    assert_eq!(t.h.tunnel_state(), TunnelState::Connected);
+    assert!(t.h.logs("echo").iter().any(|l| l.line.contains(URL_ECHO)));
+
+    // Losing the live connection backs off and resets server state.
+    t.ev(Event::Disconnected(
+        DisconnectReason::new_for_test()
+            .with_conn_id(Some(ConnId::new_for_test(2)))
+            .with_retry_in(Some(Duration::from_millis(1500))),
+    ));
+    let snap = t
+        .wait(|s| matches!(s.tunnel, TunnelState::Backoff { .. }))
+        .await;
+    assert_eq!(
+        snap.tunnel,
+        TunnelState::Backoff {
+            retry_in_ms: Some(1500),
+            hint: None
+        }
+    );
+    assert!(
+        snap.servers[..2]
+            .iter()
+            .all(|s| s.state == ServerState::Pending)
+    );
+    // Routes survive reconnects: the public URL does not change.
+    assert!(t.h.routes().get("echo-alice.tunnel.mcpwarp.io").is_some());
+
+    t.connect(3, true);
+    assert_eq!(names(&t.next_sent().await, "register"), ["echo", "files"]);
+}
+
+#[tokio::test]
+async fn rejections_disable_and_enable() {
+    let mut t = Harness::new(vec![http("echo", 3000, true), http("nouser", 3001, true)]).await;
+    t.connect(1, false);
+    t.next_sent().await;
+    t.app(1, registered(json!([]), json!([
+        {"name":"echo","code":"SERVER_DISABLED","message":"server is disabled","id":"srv_1"},
+        {"name":"nouser","code":"USERNAME_REQUIRED","message":"pick a username"},
+    ])));
+    t.wait(|s| s.servers.iter().all(|v| v.state != ServerState::Pending))
+        .await;
+    assert_eq!(
+        t.state("echo"),
+        ServerState::DisabledRemote {
+            reason: "server is disabled".into()
+        }
+    );
+    assert_eq!(
+        t.state("nouser"),
+        ServerState::Rejected {
+            code: ServiceErrorCode::UsernameRequired,
+            message: "pick a username".into()
+        }
+    );
+
+    // The dashboard re-enables it: re-register just that one.
+    t.app(
+        1,
+        json!({"mcpwarp":{"v":1,"op":"enable","id":"srv_1","name":"echo"}}),
+    );
+    assert_eq!(names(&t.next_sent().await, "register"), ["echo"]);
+    t.app(
+        1,
+        registered(
+            json!([{"name":"echo","id":"srv_1","url":URL_ECHO,"created":false}]),
+            json!([]),
+        ),
+    );
+    t.wait(|s| active(s, "echo")).await;
+    assert!(
+        t.h.routes()
+            .get("echo-alice.tunnel.mcpwarp.io")
+            .unwrap()
+            .enabled
+    );
+
+    // Then disables it again: stop serving (503), keep the config.
+    t.app(
+        1,
+        json!({"mcpwarp":{"v":1,"op":"disable","id":"srv_1","reason":"disabled"}}),
+    );
+    let snap = t
+        .wait(|s| matches!(s.servers[0].state, ServerState::DisabledRemote { .. }))
+        .await;
+    assert!(snap.servers[0].enabled);
+    assert!(
+        !t.h.routes()
+            .get("echo-alice.tunnel.mcpwarp.io")
+            .unwrap()
+            .enabled
+    );
+}
+
+#[tokio::test]
+async fn local_add_remove_pause_resume() {
+    let mut t = Harness::new(vec![]).await;
+    t.connect(1, false);
+    t.wait(|s| s.tunnel == TunnelState::Connected).await;
+    t.assert_nothing_sent();
+
+    t.h.add(http("echo", 3000, true)).await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "register"), ["echo"]);
+    assert!(matches!(
+        t.h.add(http("echo", 3001, true)).await,
+        Err(EngineError::Duplicate(_))
+    ));
+    assert!(matches!(
+        t.h.add(http("Bad_Name", 3001, true)).await,
+        Err(EngineError::InvalidConfig(_))
+    ));
+    let stdio = ServerConfig {
+        name: "fs".into(),
+        target: Target::Stdio {
+            command: "npx".into(),
+            args: vec![],
+            env: Default::default(),
+            cwd: None,
+        },
+        enabled: true,
+    };
+    assert!(matches!(
+        t.h.add(stdio).await,
+        Err(EngineError::InvalidConfig(ConfigError::StdioNotSupported))
+    ));
+    t.h.add(http("later", 3002, false)).await.unwrap();
+    t.assert_nothing_sent();
+
+    t.app(
+        1,
+        registered(
+            json!([{"name":"echo","id":"srv_1","url":URL_ECHO}]),
+            json!([]),
+        ),
+    );
+    t.wait(|s| active(s, "echo")).await;
+
+    t.h.set_enabled("echo", false).await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "unregister"), ["echo"]);
+    assert_eq!(t.state("echo"), ServerState::DisabledLocal);
+    assert!(
+        !t.h.routes()
+            .get("echo-alice.tunnel.mcpwarp.io")
+            .unwrap()
+            .enabled
+    );
+    t.h.set_enabled("echo", false).await.unwrap();
+    t.assert_nothing_sent();
+
+    t.h.set_enabled("echo", true).await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "register"), ["echo"]);
+    assert_eq!(t.state("echo"), ServerState::Pending);
+
+    t.h.remove("echo").await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "unregister"), ["echo"]);
+    assert!(t.h.routes().get("echo-alice.tunnel.mcpwarp.io").is_none());
+    assert!(matches!(
+        t.h.remove("echo").await,
+        Err(EngineError::NotFound(_))
+    ));
+    assert_eq!(t.h.list().len(), 1);
+
+    // A late `registered` for a server that is gone gets unregistered.
+    t.app(
+        1,
+        registered(
+            json!([{"name":"echo","id":"srv_1","url":URL_ECHO}]),
+            json!([]),
+        ),
+    );
+    assert_eq!(names(&t.next_sent().await, "unregister"), ["echo"]);
+    assert!(t.h.routes().get("echo-alice.tunnel.mcpwarp.io").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn overloaded_pauses_sends_then_retries_pending() {
+    let mut t = Harness::new(vec![http("echo", 3000, true)]).await;
+    t.connect(1, false);
+    t.next_sent().await;
+    t.app(
+        1,
+        json!({"mcpwarp":{"v":1,"op":"error","code":"OVERLOADED","message":"try again"}}),
+    );
+    // Nothing to observe in the snapshot, so give the engine a moment.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    t.h.add(http("files", 3001, true)).await.unwrap();
+    t.assert_nothing_sent();
+    let started = Instant::now();
+    let reg = t.next_sent().await;
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    assert_eq!(names(&reg, "register"), ["echo", "files"]);
+    t.assert_nothing_sent();
+}
+
+#[tokio::test]
+async fn unsupported_version_is_fatal() {
+    let mut t = Harness::new(vec![http("echo", 3000, true)]).await;
+    t.connect(1, false);
+    t.next_sent().await;
+    t.app(
+        1,
+        json!({"mcpwarp":{"v":1,"op":"error","code":"UNSUPPORTED_VERSION","message":"want 2"}}),
+    );
+    let snap = t
+        .wait(|s| matches!(s.tunnel, TunnelState::Closed { .. }))
+        .await;
+    assert_eq!(
+        snap.tunnel,
+        TunnelState::Closed {
+            fatal: true,
+            hint: Some(TunnelHint::UnsupportedVersion {
+                message: "want 2".into()
+            })
+        }
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !t.fake.closed.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Start again makes a fresh client.
+    t.h.start().await.unwrap();
+    assert_eq!(t.fake.connects.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn fatal_auth_disconnect_signs_out() {
+    let t = Harness::new(vec![]).await;
+    t.ev(Event::Disconnected(
+        DisconnectReason::new_for_test()
+            .with_conn_id(None)
+            .with_phase(Phase::Dial)
+            .with_fatal(true)
+            .with_cause(Some(Arc::new(TokenError::fatal("signed out")))),
+    ));
+    t.wait(|s| s.tunnel == TunnelState::SignedOut).await;
+    // The client then finishes; the state stays SignedOut.
+    *t.fake.events.lock().unwrap() = None;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(t.h.tunnel_state(), TunnelState::SignedOut);
+}
+
+#[tokio::test]
+async fn streams_are_relayed() {
+    let t = Harness::new(vec![]).await;
+    t.connect(1, false);
+    t.wait(|s| s.tunnel == TunnelState::Connected).await;
+    let (stream, peer) = Stream::new_in_memory(3);
+    peer.write(b"GET /mcp HTTP/1.1\r\nHost: nobody.tunnel.mcpwarp.io\r\n\r\n")
+        .unwrap();
+    peer.close();
+    t.ev(Event::Stream(stream));
+    let mut peer = peer;
+    let raw = tokio::time::timeout(Duration::from_secs(5), peer.read_to_end())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        raw.starts_with(b"HTTP/1.1 404 "),
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+}
+
+#[tokio::test]
+async fn stop_returns_to_idle() {
+    let mut t = Harness::new(vec![http("echo", 3000, true)]).await;
+    t.connect(1, false);
+    t.next_sent().await;
+    t.h.stop().await.unwrap();
+    let snap = t.wait(|s| s.tunnel == TunnelState::Idle).await;
+    assert_eq!(snap.servers[0].state, ServerState::Pending);
+    // Adding while stopped sends nothing.
+    t.h.add(http("files", 3001, true)).await.unwrap();
+    t.assert_nothing_sent();
+}
+
+#[tokio::test]
+async fn shutdown_unregisters_then_waits_for_the_close() {
+    let mut t = Harness::new(vec![
+        http("echo", 3000, true),
+        http("off", 3001, false),
+        http("files", 3002, true),
+    ])
+    .await;
+    t.connect(1, false);
+    t.next_sent().await;
+    t.h.shutdown().await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "unregister"), ["echo", "files"]);
+    assert!(t.fake.closed.load(Ordering::SeqCst));
+    assert_eq!(t.h.tunnel_state(), TunnelState::Idle);
+    assert_eq!(t.h.list().len(), 3, "servers stay configured");
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_a_slow_close() {
+    let t = Harness::new(vec![http("echo", 3000, true)]).await;
+    t.connect(1, false);
+    t.wait(|s| s.tunnel == TunnelState::Connected).await;
+    t.fake.slow_close.store(true, Ordering::SeqCst);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), t.h.shutdown())
+            .await
+            .is_err()
+    );
+    assert!(t.fake.closed.load(Ordering::SeqCst));
+}
+
+fn unregistered(services: Value) -> Value {
+    json!({"mcpwarp":{"v":1,"op":"unregistered","services":services}})
+}
+
+fn overloaded() -> Value {
+    json!({"mcpwarp":{"v":1,"op":"error","code":"OVERLOADED","message":"try again"}})
+}
+
+#[tokio::test]
+async fn command_replies_follow_the_snapshot() {
+    let t = Harness::new(vec![]).await;
+    for i in 0..20 {
+        let name = format!("s{i}");
+        t.h.add(http(&name, 3000, true)).await.unwrap();
+        assert!(
+            t.h.list().iter().any(|s| s.name == name),
+            "{name} missing right after add"
+        );
+        t.h.set_enabled(&name, false).await.unwrap();
+        assert_eq!(t.state(&name), ServerState::DisabledLocal);
+        t.h.remove(&name).await.unwrap();
+        assert!(t.h.list().iter().all(|s| s.name != name));
+    }
+    t.h.stop().await.unwrap();
+    assert_eq!(t.h.tunnel_state(), TunnelState::Idle);
+}
+
+#[tokio::test]
+async fn retry_re_registers_rejected_servers() {
+    let mut t = Harness::new(vec![
+        http("nouser", 3000, true),
+        http("quota", 3001, true),
+        http("echo", 3002, true),
+    ])
+    .await;
+
+    // Not connected yet: a no-op, but unknown names are still an error.
+    t.h.retry_rejected().await.unwrap();
+    assert!(matches!(
+        t.h.retry("ghost").await,
+        Err(EngineError::NotFound(_))
+    ));
+
+    t.connect(1, false);
+    t.next_sent().await;
+    t.app(
+        1,
+        registered(
+            json!([{"name":"echo","id":"srv_3","url":URL_ECHO}]),
+            json!([
+                {"name":"nouser","code":"USERNAME_REQUIRED","message":"pick a username"},
+                {"name":"quota","code":"QUOTA_EXCEEDED","message":"limit"},
+            ]),
+        ),
+    );
+    t.wait(|s| s.servers.iter().all(|v| v.state != ServerState::Pending))
+        .await;
+
+    // One server: just that one, and it goes back to Pending.
+    t.h.retry("nouser").await.unwrap();
+    assert_eq!(t.state("nouser"), ServerState::Pending);
+    assert_eq!(names(&t.next_sent().await, "register"), ["nouser"]);
+    assert!(t.h.logs("nouser").iter().any(|l| l.line == "Trying again"));
+
+    // Retrying a server that isn't rejected sends nothing.
+    t.h.retry("echo").await.unwrap();
+    t.h.retry("nouser").await.unwrap();
+    t.assert_nothing_sent();
+    assert!(active(&t.h.snapshot(), "echo"));
+
+    // All rejected servers go out in one batch.
+    t.app(
+        1,
+        registered(
+            json!([]),
+            json!([{"name":"nouser","code":"USERNAME_REQUIRED","message":"pick a username"}]),
+        ),
+    );
+    t.wait(|s| s.servers[0].state != ServerState::Pending).await;
+    t.h.retry_rejected().await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "register"), ["nouser", "quota"]);
+    t.assert_nothing_sent();
+    t.app(1, registered(
+        json!([{"name":"nouser","id":"srv_1","url":"https://nouser-alice.tunnel.mcpwarp.io/mcp"},
+               {"name":"quota","id":"srv_2","url":URL_FILES}]),
+        json!([]),
+    ));
+    t.wait(|s| active(s, "nouser") && active(s, "quota")).await;
+
+    // Paused servers are never retried.
+    t.h.set_enabled("quota", false).await.unwrap();
+    t.next_sent().await;
+    t.h.retry_rejected().await.unwrap();
+    t.assert_nothing_sent();
+}
+
+#[tokio::test]
+async fn start_after_shutdown_is_ignored() {
+    let t = Harness::new(vec![http("echo", 3000, true)]).await;
+    t.connect(1, false);
+    t.wait(|s| s.tunnel == TunnelState::Connected).await;
+    t.h.shutdown().await.unwrap();
+    assert_eq!(t.fake.connects.load(Ordering::SeqCst), 1);
+    t.h.start().await.unwrap();
+    assert_eq!(t.fake.connects.load(Ordering::SeqCst), 1);
+    assert_eq!(t.h.tunnel_state(), TunnelState::Idle);
+}
+
+#[tokio::test]
+async fn failed_sends_are_dropped_until_the_next_connected() {
+    let mut t = Harness::new(vec![http("echo", 3000, true)]).await;
+    t.connect(1, false);
+    assert_eq!(names(&t.next_sent().await, "register"), ["echo"]);
+
+    t.send_mode(SEND_NOT_CONNECTED);
+    t.h.add(http("files", 3001, true)).await.unwrap();
+    t.send_mode(SEND_CLOSED);
+    t.h.set_enabled("echo", false).await.unwrap();
+    t.send_mode(SEND_OK);
+    t.assert_nothing_sent();
+    assert_eq!(t.state("files"), ServerState::Pending);
+    assert_eq!(t.state("echo"), ServerState::DisabledLocal);
+
+    // Nothing that failed is replayed on the same connection...
+    t.h.add(http("db", 3002, true)).await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "register"), ["db"]);
+    t.assert_nothing_sent();
+    // ...the next Connected registers every enabled server.
+    t.connect(2, true);
+    assert_eq!(names(&t.next_sent().await, "register"), ["files", "db"]);
+}
+
+#[tokio::test]
+async fn unregister_overtaking_register_re_registers() {
+    let mut t = Harness::new(vec![http("echo", 3000, true)]).await;
+    t.connect(1, false);
+    t.next_sent().await;
+    let echo = || {
+        registered(
+            json!([{"name":"echo","id":"srv_1","url":URL_ECHO}]),
+            json!([]),
+        )
+    };
+    t.app(1, echo());
+    t.wait(|s| active(s, "echo")).await;
+
+    t.h.set_enabled("echo", false).await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "unregister"), ["echo"]);
+    t.h.set_enabled("echo", true).await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "register"), ["echo"]);
+    // The tunnel ran the register first and the unregister second.
+    t.app(1, echo());
+    t.app(1, unregistered(json!([{"name":"echo","id":"srv_1"}])));
+    assert_eq!(names(&t.next_sent().await, "register"), ["echo"]);
+    t.wait(|s| s.servers[0].state == ServerState::Pending).await;
+    t.app(1, echo());
+    t.wait(|s| active(s, "echo")).await;
+
+    // For a paused server it is just the confirmation.
+    t.h.set_enabled("echo", false).await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "unregister"), ["echo"]);
+    t.app(1, unregistered(json!([{"name":"echo","id":"srv_1"}])));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    t.assert_nothing_sent();
+    assert_eq!(t.state("echo"), ServerState::DisabledLocal);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_unregisters_are_resent_in_one_batch_after_overload() {
+    let mut t = Harness::new(vec![
+        http("echo", 3000, true),
+        http("files", 3001, true),
+        http("db", 3002, true),
+    ])
+    .await;
+    t.connect(1, false);
+    t.next_sent().await;
+    t.h.remove("echo").await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "unregister"), ["echo"]);
+    t.h.set_enabled("files", false).await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "unregister"), ["files"]);
+    t.h.remove("db").await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "unregister"), ["db"]);
+    // `db` was confirmed; the tunnel dropped one of the others.
+    t.app(1, unregistered(json!([{"name":"db","id":"srv_3"}])));
+    t.app(1, overloaded());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    t.assert_nothing_sent();
+    let started = Instant::now();
+    let msg = t.next_sent().await;
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    assert_eq!(names(&msg, "unregister"), ["echo", "files"]);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    t.assert_nothing_sent();
+
+    // Re-enabling takes a name off the list.
+    t.h.set_enabled("files", true).await.unwrap();
+    assert_eq!(names(&t.next_sent().await, "register"), ["files"]);
+    t.app(1, overloaded());
+    let msg = t.next_sent().await;
+    assert_eq!(names(&msg, "unregister"), ["echo"]);
+    assert_eq!(names(&t.next_sent().await, "register"), ["files"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_rejections_retry_with_backoff_then_stick() {
+    let mut t = Harness::new(vec![
+        http("echo", 3000, true),
+        http("files", 3001, true),
+        http("nouser", 3002, true),
+    ])
+    .await;
+    t.connect(1, false);
+    t.next_sent().await;
+    let errors = || {
+        registered(
+            json!([]),
+            json!([
+                {"name":"echo","code":"INTERNAL","message":"could not record server presence; retry"},
+                {"name":"files","code":"NO_RESPONDERS","message":"no responders"},
+            ]),
+        )
+    };
+    t.app(
+        1,
+        registered(
+            json!([]),
+            json!([
+                {"name":"echo","code":"INTERNAL","message":"could not record server presence; retry"},
+                {"name":"files","code":"NO_RESPONDERS","message":"no responders"},
+                {"name":"nouser","code":"USERNAME_REQUIRED","message":"pick a username"},
+            ]),
+        ),
+    );
+    for wait_ms in [1000, 2000, 4000] {
+        let started = Instant::now();
+        let reg = t.next_sent().await;
+        assert!(started.elapsed() >= Duration::from_millis(wait_ms - 100));
+        assert_eq!(names(&reg, "register"), ["echo", "files"]);
+        assert_eq!(t.state("echo"), ServerState::Pending);
+        t.app(1, errors());
+    }
+    t.wait(|s| {
+        s.servers[..2]
+            .iter()
+            .all(|v| matches!(v.state, ServerState::Rejected { .. }))
+    })
+    .await;
+    assert_eq!(
+        t.state("files"),
+        ServerState::Rejected {
+            code: ServiceErrorCode::Other("NO_RESPONDERS".into()),
+            message: "no responders".into()
+        }
+    );
+    assert!(matches!(t.state("nouser"), ServerState::Rejected { .. }));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    t.assert_nothing_sent();
+
+    // A reconnect starts over.
+    t.connect(2, true);
+    assert_eq!(
+        names(&t.next_sent().await, "register"),
+        ["echo", "files", "nouser"]
+    );
+    t.app(2, errors());
+    let started = Instant::now();
+    assert_eq!(names(&t.next_sent().await, "register"), ["echo", "files"]);
+    assert!(started.elapsed() >= Duration::from_millis(900));
+}
+
+#[tokio::test]
+async fn late_app_from_a_closed_connection_is_ignored() {
+    let mut t = Harness::new(vec![http("echo", 3000, true), http("files", 3001, true)]).await;
+    t.connect(1, false);
+    t.next_sent().await;
+    t.connect(2, true);
+    t.next_sent().await;
+    t.disconnect(1);
+    t.app(
+        1,
+        registered(
+            json!([{"name":"echo","id":"srv_1","url":URL_ECHO}]),
+            json!([]),
+        ),
+    );
+    t.app(
+        2,
+        registered(
+            json!([{"name":"files","id":"srv_2","url":URL_FILES}]),
+            json!([]),
+        ),
+    );
+    t.wait(|s| active(s, "files")).await;
+    assert_eq!(t.state("echo"), ServerState::Pending);
+    assert!(t.h.routes().get("echo-alice.tunnel.mcpwarp.io").is_none());
+}
+
+#[tokio::test]
+async fn losing_the_newest_connection_falls_back_to_a_draining_one() {
+    let mut t = Harness::new(vec![]).await;
+    t.connect(1, false);
+    t.connect(2, true);
+    t.wait(|s| s.tunnel == TunnelState::Connected).await;
+    t.disconnect(2);
+    // Still connected through 1: a stale `registered` gets its unregister.
+    t.app(
+        1,
+        registered(
+            json!([{"name":"ghost","id":"srv_9","url":URL_ECHO}]),
+            json!([]),
+        ),
+    );
+    assert_eq!(names(&t.next_sent().await, "unregister"), ["ghost"]);
+    assert_eq!(t.h.tunnel_state(), TunnelState::Connected);
+    t.disconnect(1);
+    t.wait(|s| matches!(s.tunnel, TunnelState::Backoff { .. }))
+        .await;
+}
+
+#[tokio::test]
+async fn closing_refuses_new_streams() {
+    let t = Harness::new(vec![]).await;
+    t.fake.slow_close.store(true, Ordering::SeqCst);
+    t.connect(1, false);
+    t.wait(|s| s.tunnel == TunnelState::Connected).await;
+    t.h.stop().await.unwrap();
+    let (stream, mut peer) = Stream::new_in_memory(3);
+    t.ev(Event::Stream(stream));
+    let ev = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+        .await
+        .expect("the stream was answered while the client closes");
+    assert!(matches!(ev, Some(PeerEvent::Reset { .. })), "{ev:?}");
+}
+
+#[tokio::test]
+async fn stopped_traffic_blocks_redial_and_start_re_registers() {
+    let mut t = Harness::new(vec![
+        http("echo", 3000, true),
+        http("off", 3001, false),
+        http("files", 3002, true),
+    ])
+    .await;
+    t.connect(1, false);
+    assert_eq!(names(&t.next_sent().await, "register"), ["echo", "files"]);
+    t.app(
+        1,
+        registered(
+            json!([{"name":"echo","id":"srv_1","url":URL_ECHO}]),
+            json!([]),
+        ),
+    );
+    t.wait(|s| active(s, "echo")).await;
+
+    t.h.set_traffic_stopped(true).await.unwrap();
+    let snap = t.h.snapshot();
+    assert_eq!(snap.tunnel, TunnelState::Stopped);
+    assert!(
+        t.fake.closed_now.load(Ordering::SeqCst),
+        "closed without a drain"
+    );
+    assert_eq!(snap.servers.len(), 3, "servers stay configured");
+    assert!(snap.servers[0].enabled && !snap.servers[1].enabled && snap.servers[2].enabled);
+    assert_eq!(snap.servers[0].state, ServerState::Pending);
+    t.assert_nothing_sent();
+
+    // Every redial path goes through start or stop + start.
+    t.h.start().await.unwrap();
+    t.h.stop().await.unwrap();
+    t.h.start().await.unwrap();
+    t.h.retry_rejected().await.unwrap();
+    assert_eq!(t.connects(), 1);
+    assert_eq!(t.h.tunnel_state(), TunnelState::Stopped);
+    // Changes while stopped are kept for the next start, not sent.
+    t.h.add(http("db", 3003, true)).await.unwrap();
+    t.assert_nothing_sent();
+
+    t.h.set_traffic_stopped(false).await.unwrap();
+    assert_eq!(t.h.tunnel_state(), TunnelState::Idle);
+    assert_eq!(t.connects(), 1, "lifting the block does not dial by itself");
+    t.h.start().await.unwrap();
+    assert_eq!(t.connects(), 2);
+    assert_eq!(t.h.tunnel_state(), TunnelState::Dialing);
+    t.connect(2, false);
+    assert_eq!(
+        names(&t.next_sent().await, "register"),
+        ["echo", "files", "db"]
+    );
+}
+
+#[tokio::test]
+async fn a_late_connected_after_stopping_registers_nothing() {
+    let mut t = Harness::new(vec![http("echo", 3000, true)]).await;
+    // Keeps the stopped client's event channel open while it closes.
+    t.fake.slow_close.store(true, Ordering::SeqCst);
+    t.h.set_traffic_stopped(true).await.unwrap();
+    t.connect(1, false);
+    let (stream, mut peer) = Stream::new_in_memory(3);
+    t.ev(Event::Stream(stream));
+    let ev = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+        .await
+        .expect("the stream was answered while the client closes");
+    assert!(matches!(ev, Some(PeerEvent::Reset { .. })), "{ev:?}");
+    t.assert_nothing_sent();
+    assert_eq!(t.h.tunnel_state(), TunnelState::Stopped);
+    assert_eq!(t.connects(), 1);
+}
+
+#[tokio::test]
+async fn engine_can_start_with_traffic_stopped() {
+    let t = Harness::spawn(vec![http("echo", 3000, true)], true);
+    assert_eq!(t.h.tunnel_state(), TunnelState::Stopped);
+    t.h.start().await.unwrap();
+    assert_eq!(t.connects(), 0);
+    t.h.shutdown().await.unwrap();
+    assert_eq!(t.h.tunnel_state(), TunnelState::Stopped);
+}
+
+#[tokio::test]
+async fn stopping_traffic_aborts_requests_in_flight() {
+    // A local server that accepts and never answers: without the abort the
+    // relay would wait for response headers for 30 s.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (accepted_tx, accepted) = oneshot::channel();
+    tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let _ = accepted_tx.send(());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(sock);
+    });
+
+    let mut t = Harness::new(vec![http("echo", port, true)]).await;
+    t.connect(1, false);
+    t.next_sent().await;
+    t.app(
+        1,
+        registered(
+            json!([{"name":"echo","id":"srv_1","url":URL_ECHO}]),
+            json!([]),
+        ),
+    );
+    t.wait(|s| active(s, "echo")).await;
+
+    let (stream, mut peer) = Stream::new_in_memory(3);
+    peer.write(b"GET /mcp HTTP/1.1\r\nHost: echo-alice.tunnel.mcpwarp.io\r\n\r\n")
+        .unwrap();
+    peer.close();
+    t.ev(Event::Stream(stream));
+    tokio::time::timeout(Duration::from_secs(5), accepted)
+        .await
+        .expect("the request reached the local server")
+        .unwrap();
+
+    t.h.set_traffic_stopped(true).await.unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+        .await
+        .expect("the request was cut at once");
+    assert!(matches!(ev, Some(PeerEvent::Reset { .. })), "{ev:?}");
+}
+
+#[test]
+fn disconnect_classification() {
+    let base = || DisconnectReason::new_for_test();
+    assert_eq!(
+        classify_disconnect(&base().with_fatal(true).with_ws_code(Some(4011))),
+        TunnelState::SignedOut
+    );
+    assert_eq!(
+        classify_disconnect(
+            &base()
+                .with_fatal(true)
+                .with_http_status(Some(401))
+                .with_phase(Phase::Dial)
+        ),
+        TunnelState::SignedOut
+    );
+    assert_eq!(
+        classify_disconnect(&base().with_fatal(true).with_http_status(Some(403))),
+        TunnelState::SignedOut
+    );
+    assert_eq!(
+        classify_disconnect(
+            &base()
+                .with_ws_code(Some(4014))
+                .with_close_reason(Some("CONNECTION_LIMIT: 3 agents max".into()))
+                .with_retry_in(Some(Duration::from_secs(2)))
+        ),
+        TunnelState::Backoff {
+            retry_in_ms: Some(2000),
+            hint: Some(TunnelHint::ConnectionLimit {
+                message: "3 agents max".into()
+            })
+        }
+    );
+    assert!(matches!(
+        classify_disconnect(&base().with_fatal(true).with_ws_code(Some(4010))),
+        TunnelState::Closed {
+            fatal: true,
+            hint: Some(TunnelHint::UnsupportedVersion { .. })
+        }
+    ));
+    assert!(matches!(
+        classify_disconnect(&base().with_fatal(true).with_message("boom".into())),
+        TunnelState::Closed {
+            fatal: true,
+            hint: Some(TunnelHint::Error { .. })
+        }
+    ));
+    assert_eq!(
+        classify_disconnect(&base().with_retry_in(Some(Duration::from_millis(250)))),
+        TunnelState::Backoff {
+            retry_in_ms: Some(250),
+            hint: None
+        }
+    );
+    // Unavailable token errors are not sign-outs.
+    assert!(matches!(
+        classify_disconnect(
+            &base()
+                .with_phase(Phase::Dial)
+                .with_cause(Some(Arc::new(TokenError::unavailable("offline"))))
+                .with_retry_in(Some(Duration::from_secs(1)))
+        ),
+        TunnelState::Backoff { .. }
+    ));
+    assert_eq!(
+        classify_disconnect(&base()),
+        TunnelState::Closed {
+            fatal: false,
+            hint: None
+        }
+    );
+}
+
+#[test]
+fn hello_meta_shape() {
+    let c = WsMixerConnector {
+        url: "wss://connect.mcpwarp.io".into(),
+        token: ws_mixer::Token::from("t"),
+        app_version: "0.1.0".into(),
+    };
+    let meta = c.hello_meta();
+    assert_eq!(meta["client"], "mcpwarp-desktop");
+    assert_eq!(meta["version"], "0.1.0");
+    assert_eq!(meta["os"], std::env::consts::OS);
+}

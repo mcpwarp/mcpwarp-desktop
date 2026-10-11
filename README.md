@@ -1,0 +1,55 @@
+# mcpwarp desktop
+
+Desktop app that gives local MCP servers a public, OAuth-protected URL
+through the mcpwarp tunnel. Tauri 2 + Svelte 5, Rust core in-process.
+See `docs/ARCHITECTURE.md` for the design.
+
+## Layout
+
+- `src/` – Svelte 5 UI (SvelteKit in SPA mode, runes only)
+- `src-tauri/` – Tauri app (glue only)
+- `crates/mcpwarp-proto/` – mcpwarp app envelope types, no I/O
+- `crates/mcpwarp-core/` – auth, tunnel engine, relay, probe, config; no Tauri dependency
+
+The transport crate is a path dependency on `../ws-mixer-rust`, so check that
+repo out next to this one.
+
+## Prerequisites
+
+Rust 1.92+, Node 24, pnpm 11. The Tauri CLI comes from `devDependencies`
+(`pnpm tauri ...`); `cargo tauri` is not needed.
+
+## Run
+
+```sh
+pnpm install
+pnpm tauri dev
+```
+
+Point the app at the dev environment with env overrides:
+
+```sh
+MCPWARP_AUTH_URL=https://auth.dev.mcpwarp.io \
+MCPWARP_CONNECT_URL=wss://connect.dev.mcpwarp.io \
+MCPWARP_WEB_URL=https://web.dev.mcpwarp.io \
+pnpm tauri dev
+```
+
+`MCPWARP_AUTH_REALM` and `MCPWARP_AUTH_CLIENT_ID` are also honoured.
+
+## Test and lint
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+pnpm build
+pnpm check
+pnpm test
+```
+
+The TLS stack must stay on rustls + ring. This must fail with "did not match any packages":
+
+```sh
+cargo tree --workspace -i aws-lc-rs --target all
+```

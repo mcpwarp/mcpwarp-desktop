@@ -1,0 +1,39 @@
+[package]
+name = "mcpwarp-core"
+description = "mcpwarp tunnel engine, auth, relay and config; no Tauri dependency"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mcpwarp-proto = { workspace = true }
+ws-mixer = { workspace = true }
+
+base64 = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+httparse = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+keyring = { workspace = true }
+reqwest = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true }
+rustls-platform-verifier = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+ws-mixer = { workspace = true, features = ["test-util"] }
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["server", "server-auto"] }
+tokio = { workspace = true, features = ["test-util"] }
+wiremock = { workspace = true }
