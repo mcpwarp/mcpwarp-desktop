@@ -3,6 +3,7 @@
 use mcpwarp_core::auth::AuthError;
 use mcpwarp_core::config::ConfigError;
 use mcpwarp_core::engine::EngineError;
+use mcpwarp_core::processes::SecretError;
 
 pub fn auth(e: &AuthError) -> String {
     match e {
@@ -35,6 +36,16 @@ pub fn engine(e: EngineError) -> String {
     }
 }
 
+pub fn secrets(e: &SecretError) -> String {
+    match e {
+        SecretError::TooLarge(_) => {
+            "These settings are too long to keep in the system keychain. Shorten them and try again."
+        }
+        SecretError::Store(_) => "Couldn't use the system keychain for this server's settings.",
+    }
+    .to_owned()
+}
+
 /// `what` is what was being saved: "servers" or "settings".
 pub fn config(what: &str, e: &ConfigError) -> String {
     format!("Couldn't save your {what}: {e}.")
@@ -63,9 +74,14 @@ mod tests {
             "You already have a server called “echo”."
         );
         assert_eq!(
-            engine(EngineError::InvalidConfig(ConfigError::StdioNotSupported)),
-            "Local commands are not supported yet."
+            engine(EngineError::InvalidConfig(ConfigError::EmptyCommand)),
+            "The command is empty."
         );
+        assert_eq!(
+            engine(EngineError::InvalidConfig(ConfigError::NeedsNewerVersion)),
+            "This server needs a newer version of mcpwarp."
+        );
+        assert!(!secrets(&SecretError::Store("detail".into())).contains("detail"));
         assert!(
             engine(EngineError::InvalidConfig(ConfigError::InvalidName(
                 mcpwarp_core::proto::NameError::EdgeHyphen

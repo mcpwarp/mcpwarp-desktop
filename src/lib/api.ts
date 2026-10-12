@@ -67,21 +67,132 @@ export type ServerState =
   | { state: "disabled_local" }
   | { state: "failed"; message: string };
 
+export type Registry = "npm" | "pypi";
+
+/** Empty `args` / `env_keys` and a missing `command` / `cwd` are left out. */
 export type Target =
   | { type: "http"; url: string }
+  | { type: "stdio"; command: string; args?: string[]; env_keys?: string[]; cwd?: string }
   | {
-      type: "stdio";
-      command: string;
+      type: "package";
+      registry: Registry;
+      package: string;
+      /** Exact, pinned when it was added. */
+      version: string;
+      command?: string;
       args?: string[];
-      env?: Record<string, string>;
-      cwd?: string | null;
-    };
+      env_keys?: string[];
+      cwd?: string;
+    }
+  /** Written by a newer mcpwarp; kept, but it doesn't run here. */
+  | { type: "unknown" };
+
+/** A package as the form describes it (`server_add` and `package_test`). */
+export interface PackageInput {
+  registry: Registry;
+  package: string;
+  /** Left out or a tag: the latest, resolved in Rust. */
+  version?: string;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  /** `package_test` only: install, don't start. */
+  install_only?: boolean;
+}
+
+/** What `server_add` takes. Env values go to the keychain, never back to the UI. */
+export type TargetInput =
+  | { type: "http"; url: string }
+  | { type: "stdio"; command: string; args?: string[]; env?: Record<string, string>; cwd?: string }
+  | ({ type: "package" } & Omit<PackageInput, "install_only">);
+
+/** What `package_lookup` read from the input (mirrors `src/lib/packages.ts`). */
+export interface ParsedInput {
+  registry: Registry | null;
+  package: string;
+  version: string | null;
+  command: string | null;
+  args: string[];
+  env: Record<string, string>;
+  name: string | null;
+}
+
+export type PackageLookup = (
+  | {
+      found: true;
+      registry: Registry;
+      package: string;
+      version: string;
+      latest: string;
+      /** Recent stable versions, newest first. */
+      versions: string[];
+      description: string | null;
+      homepage: string | null;
+      /** npm's program names; null for PyPI. */
+      bins: string[] | null;
+    }
+  | { found: false; reason: "not_found" | "no_version" | "offline" | "invalid"; detail: string }
+) & { parsed: ParsedInput | null };
+
+export type ProgressPhase = "resolving" | "downloading" | "installing" | "starting" | "hello" | "listing";
+
+export interface PackageProgress {
+  test_id: string | null;
+  name: string | null;
+  phase: ProgressPhase;
+  line?: string;
+}
+
+export type PackageTestResult =
+  | {
+      result: "ok";
+      package: string;
+      version: string;
+      server_info: McpServerInfo;
+      tool_count: number;
+      tool_names: string[];
+    }
+  | { result: "installed"; package: string; version: string }
+  | { result: "choose_command"; package: string; version: string; options: string[] }
+  | { result: "not_found"; detail: string }
+  | { result: "install_failed"; detail: string; log_tail: string[] }
+  | { result: "exited"; exit: Exit; log_tail: string[] }
+  | { result: "not_mcp"; detail: string; log_tail: string[] }
+  | { result: "timeout"; phase: "install" | "hello" | "listing"; log_tail: string[] }
+  /** No hello, still running, and its output reads like a web server's. */
+  | { result: "looks_like_http"; port: number | null; log_tail: string[] }
+  | { result: "cancelled" };
+
+/** One autocomplete entry under the Package field (npm only). */
+export interface PackageSuggestion {
+  name: string;
+  version: string;
+  description?: string;
+}
+
+export interface Exit {
+  code: number | null;
+  signal: string | null;
+  uptime_ms: number;
+}
+
+/** The server's own process, for servers that run on this computer. */
+export type ProcessState =
+  | { state: "installing"; phase: "downloading" | "installing" }
+  | { state: "starting" }
+  | { state: "running"; pid: number; since_ms: number }
+  | { state: "restarting"; in_ms: number; attempt: number; last_exit: Exit }
+  | { state: "crashed"; last_exit: Exit | null; message: string; gave_up: boolean; retry_in_ms: number | null }
+  | { state: "stopped" };
 
 export interface ServerView {
   name: string;
   target: Target;
   enabled: boolean;
   state: ServerState;
+  /** `null` for servers mcpwarp doesn't run itself. */
+  process: ProcessState | null;
 }
 
 export interface EngineSnapshot {
@@ -95,13 +206,38 @@ export interface KeepAwakeView {
   held: boolean;
 }
 
+export interface Features {
+  /** The developer-only "Custom command" source (`MCPWARP_DEV=1` or the config flag). */
+  dev_custom_command: boolean;
+  /** Both bundled runtimes (Node.js and uv) are in this copy; false if either is missing. */
+  runtimes: boolean;
+}
+
+/** One bundled runtime: `version` and `path` are null when it's missing. */
+export interface RuntimeView {
+  present: boolean;
+  version: string | null;
+  path: string | null;
+}
+
+export interface RuntimesStatus {
+  node: RuntimeView;
+  uv: RuntimeView;
+  /** A debug build: a missing runtime means `pnpm runtimes` wasn't run. */
+  debug_build: boolean;
+}
+
 /** `snapshot`: one consistent read to rebuild the UI from. */
 export interface AppSnapshot extends EngineSnapshot {
   auth: AuthStatus;
   /** Startup notices not yet shown. */
   notices: string[];
   keep_awake: KeepAwakeView;
+  features: Features;
 }
+
+/** `app`: mcpwarp itself; `stderr` / `stdout`: the server's own process. */
+export type LogSource = "app" | "stderr" | "stdout";
 
 export interface LogLine {
   /** Increases by one per line across all servers. */
@@ -110,6 +246,7 @@ export interface LogLine {
   /** Unix milliseconds. */
   ts: number;
   line: string;
+  source: LogSource;
 }
 
 export interface McpServerInfo {
@@ -168,15 +305,31 @@ export const api = {
 
   snapshot: () => invoke<AppSnapshot>("snapshot"),
   serversList: () => invoke<ServerView[]>("servers_list"),
-  serverAdd: (name: string, target: { type: "http"; url: string }) =>
-    invoke<void>("server_add", { name, target }),
+  serverAdd: (name: string, target: TargetInput) => invoke<void>("server_add", { name, target }),
   serverRemove: (name: string) => invoke<void>("server_remove", { name }),
   serverSetEnabled: (name: string, enabled: boolean) =>
     invoke<void>("server_set_enabled", { name, enabled }),
   serverRetry: (name: string) => invoke<void>("server_retry", { name }),
+  /** Restarts the server's process now ("Try again" after it kept stopping). */
+  serverRestart: (name: string) => invoke<void>("server_restart", { name }),
+  /** Upserts env values; `null` deletes one. Restarts the process if it runs. */
+  serverSetEnv: (name: string, env: Record<string, string | null>, renames?: Record<string, string>) =>
+    invoke<void>("server_set_env", { name, env, renames: renames ?? null }),
+  features: () => invoke<Features>("features"),
+  runtimesStatus: () => invoke<RuntimesStatus>("runtimes_status"),
   serverProbeHttp: (url: string) => invoke<ProbeResult>("server_probe_http", { url }),
   /** `input` is what the user typed, not a normalised URL. */
   serverDiscoverHttp: (input: string) => invoke<Discovery>("server_discover_http", { input }),
+  /** `input`: a name or a pasted snippet; what it says beats `registry` (the toggle). */
+  packageLookup: (registry: Registry | null, input: string) =>
+    invoke<PackageLookup>("package_lookup", { registry, input }),
+  /** npm's search, at most 8, MCP packages first; always empty for PyPI or offline. */
+  packageSuggest: (registry: Registry, text: string) =>
+    invoke<PackageSuggestion[]>("package_suggest", { registry, text }),
+  /** Resolves when the test ends; progress comes as `package:progress` with `testId`. */
+  packageTest: (testId: string, spec: PackageInput) =>
+    invoke<PackageTestResult>("package_test", { testId, spec }),
+  packageTestCancel: (testId: string) => invoke<void>("package_test_cancel", { testId }),
   serverLogs: (name: string) => invoke<LogLine[]>("server_logs", { name }),
   serverLogsClear: (name: string) => invoke<void>("server_logs_clear", { name }),
 
@@ -204,6 +357,7 @@ export interface EventMap {
   "server:log": LogLine;
   "keep_awake:changed": KeepAwakeView;
   notice: string;
+  "package:progress": PackageProgress;
 }
 
 export function on<K extends keyof EventMap>(

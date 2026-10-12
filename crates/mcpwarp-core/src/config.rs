@@ -1,47 +1,320 @@
 //! Local server configuration, persisted as JSON with an atomic write.
-//! Secrets never go here.
+//! Secrets never go here: env var values live in the keychain
+//! (`processes::SecretStore`), only their names are kept.
 
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use mcpwarp_proto::{NameError, ServiceKind, validate_name};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use url::Url;
 
 use crate::settings::Endpoints;
 
+/// What `config.json` is written as. A file without `version` is 1.
+pub const CONFIG_VERSION: u32 = 2;
+
 /// What a public URL forwards to.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     /// A local streamable-HTTP MCP server.
     Http { url: Url },
-    /// A local stdio MCP server. Phase 3; not supported yet.
+    /// Developer-only "Custom command": runs `command` as given, found on
+    /// the system `PATH` when it is a bare name.
     Stdio {
         command: String,
-        #[serde(default)]
         args: Vec<String>,
-        #[serde(default)]
-        env: BTreeMap<String, String>,
-        #[serde(default)]
+        /// Names of the env vars set for it; values live in the keychain.
+        env_keys: Vec<String>,
         cwd: Option<PathBuf>,
     },
+    /// A server installed from npm or PyPI and run here. Stores intent
+    /// only: the install dir and runtime paths are resolved at every start.
+    Package {
+        registry: Registry,
+        package: String,
+        /// The exact version, resolved when the server was added; it never
+        /// floats.
+        version: String,
+        /// Which of the package's programs to run, when it has several.
+        command: Option<String>,
+        args: Vec<String>,
+        env_keys: Vec<String>,
+        cwd: Option<PathBuf>,
+    },
+    /// A target type this version doesn't know (written by a newer app).
+    /// Kept as is and written back unchanged; the server doesn't run.
+    Unknown(Value),
+}
+
+/// Where a package comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Registry {
+    Npm,
+    Pypi,
+}
+
+impl Registry {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Npm => "npm",
+            Self::Pypi => "pypi",
+        }
+    }
+}
+
+impl std::fmt::Display for Registry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The known target shapes, as serde sees them.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Known {
+    Http {
+        url: Url,
+    },
+    Stdio {
+        command: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        env_keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
+    },
+    Package {
+        registry: Registry,
+        package: String,
+        version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        env_keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
+    },
+}
+
+const KNOWN_TYPES: [&str; 3] = ["http", "stdio", "package"];
+
+impl Serialize for Target {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.clone() {
+            Self::Http { url } => Known::Http { url }.serialize(s),
+            Self::Stdio {
+                command,
+                args,
+                env_keys,
+                cwd,
+            } => Known::Stdio {
+                command,
+                args,
+                env_keys,
+                cwd,
+            }
+            .serialize(s),
+            Self::Package {
+                registry,
+                package,
+                version,
+                command,
+                args,
+                env_keys,
+                cwd,
+            } => Known::Package {
+                registry,
+                package,
+                version,
+                command,
+                args,
+                env_keys,
+                cwd,
+            }
+            .serialize(s),
+            Self::Unknown(v) => v.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Target {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let v = Value::deserialize(d)?;
+        if !v.is_object() {
+            return Err(D::Error::custom("target must be an object"));
+        }
+        let known = v
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| KNOWN_TYPES.contains(&t));
+        if !known {
+            return Ok(Self::Unknown(v));
+        }
+        Ok(match Known::deserialize(v).map_err(D::Error::custom)? {
+            Known::Http { url } => Self::Http { url },
+            Known::Stdio {
+                command,
+                args,
+                env_keys,
+                cwd,
+            } => Self::Stdio {
+                command,
+                args,
+                env_keys,
+                cwd,
+            },
+            Known::Package {
+                registry,
+                package,
+                version,
+                command,
+                args,
+                env_keys,
+                cwd,
+            } => Self::Package {
+                registry,
+                package,
+                version,
+                command,
+                args,
+                env_keys,
+                cwd,
+            },
+        })
+    }
+}
+
+/// `Target` as the UI sees it: an unknown target is just `{"type":"unknown"}`.
+pub fn serialize_target_for_ui<S: Serializer>(t: &Target, s: S) -> Result<S::Ok, S::Error> {
+    match t {
+        Target::Unknown(_) => serde_json::json!({"type": "unknown"}).serialize(s),
+        t => t.serialize(s),
+    }
+}
+
+/// `^[A-Za-z_][A-Za-z0-9_]*$`, the portable env var name.
+pub fn valid_env_name(name: &str) -> bool {
+    let mut c = name.chars();
+    c.next()
+        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+        && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// An npm name (`pkg`, `@scope/pkg`) or a PyPI project name, as the
+/// registries accept them.
+pub fn valid_package_name(registry: Registry, name: &str) -> bool {
+    let part = |s: &str, extra: &[char]| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
+    };
+    match registry {
+        Registry::Npm => {
+            let bare = match name.strip_prefix('@') {
+                Some(rest) => match rest.split_once('/') {
+                    Some((scope, n)) if part(scope, &['-', '.', '_', '~']) => n,
+                    _ => return false,
+                },
+                None => name,
+            };
+            // A leading `-` would read as an option on the installer's command line.
+            let scope_ok = !name.starts_with("@-");
+            name.len() <= 214
+                && scope_ok
+                && !bare.starts_with(['.', '_', '-'])
+                && part(bare, &['-', '.', '_', '~'])
+        }
+        Registry::Pypi => {
+            part(name, &['-', '.', '_'])
+                && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && name.ends_with(|c: char| c.is_ascii_alphanumeric())
+        }
+    }
+}
+
+/// An exact version: no tag (`latest`), range or spaces. npm: full semver,
+/// `MAJOR.MINOR.PATCH[-pre][+build]`. PyPI: PEP 440-ish, starting with a
+/// digit.
+pub fn exact_version(registry: Registry, v: &str) -> bool {
+    if v.is_empty() || v.len() > 64 {
+        return false;
+    }
+    match registry {
+        Registry::Npm => semver(v),
+        Registry::Pypi => {
+            v.starts_with(|c: char| c.is_ascii_digit())
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_' | '!'))
+        }
+    }
+}
+
+/// `^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`
+fn semver(v: &str) -> bool {
+    let tag = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    };
+    let (rest, build) = match v.split_once('+') {
+        Some((r, b)) => (r, Some(b)),
+        None => (v, None),
+    };
+    let (core, pre) = match rest.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (rest, None),
+    };
+    let nums: Vec<&str> = core.split('.').collect();
+    nums.len() == 3
+        && nums
+            .iter()
+            .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        && pre.is_none_or(tag)
+        && build.is_none_or(tag)
 }
 
 impl Target {
     pub fn kind(&self) -> ServiceKind {
         match self {
             Self::Http { .. } => ServiceKind::Http,
-            Self::Stdio { .. } => ServiceKind::Stdio,
+            Self::Stdio { .. } | Self::Package { .. } => ServiceKind::Stdio,
+            Self::Unknown(_) => ServiceKind::Unknown,
         }
     }
 
-    /// The local HTTP URL requests are forwarded to, if this target has one.
+    /// The local HTTP URL requests are forwarded to, if this target has a
+    /// fixed one (a process-backed target gets its URL when it starts).
     pub fn http_url(&self) -> Option<&Url> {
         match self {
             Self::Http { url } => Some(url),
-            Self::Stdio { .. } => None,
+            Self::Stdio { .. } | Self::Package { .. } | Self::Unknown(_) => None,
+        }
+    }
+
+    /// Whether this target runs a child process.
+    pub fn is_process(&self) -> bool {
+        matches!(self, Self::Stdio { .. } | Self::Package { .. })
+    }
+
+    pub fn env_keys(&self) -> &[String] {
+        match self {
+            Self::Stdio { env_keys, .. } | Self::Package { env_keys, .. } => env_keys,
+            _ => &[],
+        }
+    }
+
+    /// `None` for targets without env vars.
+    pub fn env_keys_mut(&mut self) -> Option<&mut Vec<String>> {
+        match self {
+            Self::Stdio { env_keys, .. } | Self::Package { env_keys, .. } => Some(env_keys),
+            _ => None,
         }
     }
 
@@ -56,7 +329,36 @@ impl Target {
                 }
                 Ok(())
             }
-            Self::Stdio { .. } => Err(ConfigError::StdioNotSupported),
+            Self::Stdio {
+                command, env_keys, ..
+            } => {
+                if command.trim().is_empty() {
+                    return Err(ConfigError::EmptyCommand);
+                }
+                if let Some(bad) = env_keys.iter().find(|k| !valid_env_name(k)) {
+                    return Err(ConfigError::InvalidEnvName(bad.clone()));
+                }
+                Ok(())
+            }
+            Self::Package {
+                registry,
+                package,
+                version,
+                env_keys,
+                ..
+            } => {
+                if !valid_package_name(*registry, package) {
+                    return Err(ConfigError::InvalidPackage(package.clone()));
+                }
+                if !exact_version(*registry, version) {
+                    return Err(ConfigError::InvalidVersion(version.clone()));
+                }
+                if let Some(bad) = env_keys.iter().find(|k| !valid_env_name(k)) {
+                    return Err(ConfigError::InvalidEnvName(bad.clone()));
+                }
+                Ok(())
+            }
+            Self::Unknown(_) => Err(ConfigError::NeedsNewerVersion),
         }
     }
 }
@@ -80,7 +382,7 @@ impl ServerConfig {
     }
 }
 
-/// Everything in `config.json`.
+/// Everything in `config.json` (besides `version`, which only the file has).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -94,32 +396,91 @@ pub struct AppConfig {
     /// Keep the computer from idle-sleeping while signed in and serving.
     #[serde(default)]
     pub keep_awake: bool,
+    /// Shows the developer-only "Custom command" card. `MCPWARP_DEV=1`
+    /// forces it on.
+    #[serde(default)]
+    pub dev_custom_command: bool,
+}
+
+/// The file as written: `version` first, then the config.
+#[derive(Serialize)]
+struct OnDisk<'a> {
+    version: u32,
+    #[serde(flatten)]
+    cfg: &'a AppConfig,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("invalid name: {0}")]
     InvalidName(#[from] NameError),
-    #[error("local commands are not supported yet")]
-    StdioNotSupported,
+    #[error("the command is empty")]
+    EmptyCommand,
+    #[error("{0:?} can't be used as a setting name; use letters, numbers and _")]
+    InvalidEnvName(String),
+    #[error("“{0}” isn't a package name the registry accepts")]
+    InvalidPackage(String),
+    #[error("“{0}” isn't an exact version, like 1.2.3")]
+    InvalidVersion(String),
+    #[error("this server needs a newer version of mcpwarp")]
+    NeedsNewerVersion,
     #[error("only http:// addresses are supported, not {0}://")]
     UnsupportedScheme(String),
     #[error("the address has no host")]
     MissingHost,
     #[error("config file is not valid JSON: {0}")]
     Parse(#[from] serde_json::Error),
+    /// Written by a newer app (`version` above [`CONFIG_VERSION`]); left
+    /// untouched rather than read as an older shape and overwritten.
+    #[error("config file version {0} is newer than this app understands")]
+    TooNew(String),
     #[error("config file I/O: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Brings a parsed file from version `from` up to [`CONFIG_VERSION`].
+/// 1 → 2 only added fields, so it changes nothing; the next change goes
+/// here.
+fn migrate(value: Value, from: u32) -> Value {
+    match from {
+        0..=1 => value,
+        _ => value,
+    }
 }
 
 impl AppConfig {
     /// Loads `path`; a missing file is an empty config.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         match std::fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Ok(bytes) => Self::from_slice(&bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, ConfigError> {
+        let value: Value = serde_json::from_slice(bytes)?;
+        let from = match value.get("version") {
+            None => 1,
+            // Not a number this app knows how to read: assume newer.
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| ConfigError::TooNew(v.to_string()))?,
+        };
+        if from > CONFIG_VERSION {
+            return Err(ConfigError::TooNew(from.to_string()));
+        }
+        Ok(serde_json::from_value(migrate(value, from))?)
+    }
+
+    /// The JSON written to disk, with `version`.
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(OnDisk {
+            version: CONFIG_VERSION,
+            cfg: self,
+        })
+        .unwrap_or_default()
     }
 
     /// Writes `path` atomically: a temp file in the same directory, fsync,
@@ -132,7 +493,10 @@ impl AppConfig {
         std::fs::create_dir_all(dir)?;
         // Dropped on error, which removes the temp file.
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(&serde_json::to_vec_pretty(self)?)?;
+        tmp.write_all(&serde_json::to_vec_pretty(&OnDisk {
+            version: CONFIG_VERSION,
+            cfg: self,
+        })?)?;
         tmp.write_all(b"\n")?;
         tmp.as_file().sync_all()?;
         tmp.persist(path).map_err(|e| e.error)?;
@@ -143,12 +507,26 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn http(name: &str, url: &str) -> ServerConfig {
         ServerConfig {
             name: name.into(),
             target: Target::Http {
                 url: url.parse().unwrap(),
+            },
+            enabled: true,
+        }
+    }
+
+    fn stdio(name: &str, command: &str, env_keys: &[&str]) -> ServerConfig {
+        ServerConfig {
+            name: name.into(),
+            target: Target::Stdio {
+                command: command.into(),
+                args: vec![],
+                env_keys: env_keys.iter().map(|s| (*s).to_owned()).collect(),
+                cwd: None,
             },
             enabled: true,
         }
@@ -165,21 +543,26 @@ mod tests {
             http("echo", "https://127.0.0.1/mcp").validate(),
             Err(ConfigError::UnsupportedScheme(_))
         ));
-        let stdio = ServerConfig {
-            name: "fs".into(),
-            target: Target::Stdio {
-                command: "npx".into(),
-                args: vec![],
-                env: BTreeMap::new(),
-                cwd: None,
-            },
-            enabled: true,
-        };
+        let fs = stdio("fs", "npx", &["GITHUB_TOKEN", "_X1"]);
+        assert!(fs.validate().is_ok());
+        assert_eq!(fs.target.kind(), ServiceKind::Stdio);
         assert!(matches!(
-            stdio.validate(),
-            Err(ConfigError::StdioNotSupported)
+            stdio("fs", "  ", &[]).validate(),
+            Err(ConfigError::EmptyCommand)
         ));
-        assert_eq!(stdio.target.kind(), ServiceKind::Stdio);
+        assert!(matches!(
+            stdio("fs", "npx", &["1BAD"]).validate(),
+            Err(ConfigError::InvalidEnvName(_))
+        ));
+        assert!(matches!(
+            stdio("fs", "npx", &["A-B"]).validate(),
+            Err(ConfigError::InvalidEnvName(_))
+        ));
+        let unknown = Target::Unknown(json!({"type":"package"}));
+        assert!(matches!(
+            unknown.validate(),
+            Err(ConfigError::NeedsNewerVersion)
+        ));
     }
 
     #[test]
@@ -188,7 +571,10 @@ mod tests {
         let path = dir.path().join("nested/config.json");
         assert_eq!(AppConfig::load(&path).unwrap(), AppConfig::default());
         let mut cfg = AppConfig {
-            servers: vec![http("echo", "http://127.0.0.1:3000/mcp")],
+            servers: vec![
+                http("echo", "http://127.0.0.1:3000/mcp"),
+                stdio("fs", "npx", &["TOKEN"]),
+            ],
             ..AppConfig::default()
         };
         cfg.save(&path).unwrap();
@@ -197,6 +583,7 @@ mod tests {
         cfg.endpoints = Some(Endpoints::dev());
         cfg.traffic_stopped = true;
         cfg.keep_awake = true;
+        cfg.dev_custom_command = true;
         cfg.save(&path).unwrap();
         assert_eq!(AppConfig::load(&path).unwrap(), cfg);
         let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
@@ -211,33 +598,229 @@ mod tests {
         let v = serde_json::to_value(http("echo", "http://127.0.0.1:3000/mcp")).unwrap();
         assert_eq!(
             v,
-            serde_json::json!({"name":"echo","target":{"type":"http","url":"http://127.0.0.1:3000/mcp"},"enabled":true})
+            json!({"name":"echo","target":{"type":"http","url":"http://127.0.0.1:3000/mcp"},"enabled":true})
         );
-        let parsed: ServerConfig = serde_json::from_value(serde_json::json!(
+        let parsed: ServerConfig = serde_json::from_value(json!(
             {"name":"fs","target":{"type":"stdio","command":"npx"}}
         ))
         .unwrap();
         assert!(parsed.enabled);
+        // Empty optional fields are left out.
+        assert_eq!(
+            serde_json::to_value(&parsed.target).unwrap(),
+            json!({"type":"stdio","command":"npx"})
+        );
+        let full = Target::Stdio {
+            command: "node".into(),
+            args: vec!["server.js".into()],
+            env_keys: vec!["KEY".into()],
+            cwd: Some("/tmp".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&full).unwrap(),
+            json!({"type":"stdio","command":"node","args":["server.js"],"env_keys":["KEY"],"cwd":"/tmp"})
+        );
+        // A known type with bad fields is still an error.
+        assert!(
+            serde_json::from_value::<Target>(json!({"type":"http","url":"not a url"})).is_err()
+        );
+        assert!(serde_json::from_value::<Target>(json!("http")).is_err());
+    }
+
+    #[test]
+    fn v1_file_migrates_to_v2_and_round_trips() {
+        // What phase 2 wrote: no version, no dev flag.
+        let v1 = br#"{
+          "servers": [{"name":"echo","target":{"type":"http","url":"http://127.0.0.1:3000/mcp"},"enabled":false}],
+          "traffic_stopped": true,
+          "keep_awake": true
+        }"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, v1).unwrap();
+        let cfg = AppConfig::load(&path).unwrap();
+        assert_eq!(cfg.servers.len(), 1);
+        assert!(!cfg.servers[0].enabled);
+        assert!(cfg.traffic_stopped && cfg.keep_awake);
+        assert!(!cfg.dev_custom_command);
+        cfg.save(&path).unwrap();
+        let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["version"], 2);
+        assert_eq!(
+            written["servers"],
+            json!([{"name":"echo","target":{"type":"http","url":"http://127.0.0.1:3000/mcp"},"enabled":false}])
+        );
+        assert_eq!(AppConfig::load(&path).unwrap(), cfg);
+    }
+
+    #[test]
+    fn unknown_targets_survive_a_save() {
+        let newer = json!({
+            "version": 2,
+            "servers": [
+                {"name":"github","enabled":true,
+                 "target":{"type":"docker","image":"ghcr.io/github/github-mcp-server",
+                           "args":[],"env_keys":["GITHUB_PERSONAL_ACCESS_TOKEN"],
+                           "future_field":{"nested":[1,2]}}},
+                {"name":"echo","target":{"type":"http","url":"http://127.0.0.1:3000/mcp"}}
+            ]
+        });
+        let cfg = AppConfig::from_slice(newer.to_string().as_bytes()).unwrap();
+        assert!(matches!(cfg.servers[0].target, Target::Unknown(_)));
+        assert!(matches!(
+            cfg.servers[0].validate(),
+            Err(ConfigError::NeedsNewerVersion)
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        cfg.save(&path).unwrap();
+        let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["servers"][0], newer["servers"][0]);
+        // The UI sees only that it is unknown.
+        #[derive(Serialize)]
+        struct View<'a>(#[serde(serialize_with = "serialize_target_for_ui")] &'a Target);
+        assert_eq!(
+            serde_json::to_value(View(&cfg.servers[0].target)).unwrap(),
+            json!({"type":"unknown"})
+        );
+    }
+
+    #[test]
+    fn package_targets_round_trip_with_the_pinned_version() {
+        // The shapes from docs/PHASE3.md §5.
+        let doc = json!({
+            "version": 2,
+            "servers": [
+                {"name":"github","enabled":true,
+                 "target":{"type":"package","registry":"npm","package":"@modelcontextprotocol/server-github",
+                           "version":"2025.4.8","env_keys":["GITHUB_PERSONAL_ACCESS_TOKEN"]}},
+                {"name":"fetch","enabled":true,
+                 "target":{"type":"package","registry":"pypi","package":"mcp-server-fetch","version":"2025.4.7",
+                           "command":"mcp-server-fetch","args":["--ignore-robots-txt"]}}
+            ]
+        });
+        let cfg = AppConfig::from_slice(doc.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            cfg.servers[1].target,
+            Target::Package {
+                registry: Registry::Pypi,
+                package: "mcp-server-fetch".into(),
+                version: "2025.4.7".into(),
+                command: Some("mcp-server-fetch".into()),
+                args: vec!["--ignore-robots-txt".into()],
+                env_keys: vec![],
+                cwd: None,
+            }
+        );
+        for s in &cfg.servers {
+            s.validate().unwrap();
+            assert!(s.target.is_process());
+            assert_eq!(s.target.kind(), ServiceKind::Stdio);
+        }
+        assert_eq!(cfg.to_json()["servers"], doc["servers"]);
+        assert_eq!(
+            cfg.servers[0].target.env_keys(),
+            ["GITHUB_PERSONAL_ACCESS_TOKEN"]
+        );
+    }
+
+    #[test]
+    fn package_names_and_versions_are_checked() {
+        for (r, ok) in [
+            (Registry::Npm, "@modelcontextprotocol/server-everything"),
+            (Registry::Npm, "server-x"),
+            (Registry::Npm, "a.b_c~d"),
+            (Registry::Pypi, "mcp-server-fetch"),
+            (Registry::Pypi, "Mcp_Server.Fetch2"),
+        ] {
+            assert!(valid_package_name(r, ok), "{ok}");
+        }
+        for (r, bad) in [
+            (Registry::Npm, ""),
+            (Registry::Npm, "@scope"),
+            (Registry::Npm, "@/x"),
+            (Registry::Npm, ".hidden"),
+            (Registry::Npm, "a b"),
+            (Registry::Npm, "../etc"),
+            (Registry::Npm, "-rf"),
+            (Registry::Npm, "@-x/y"),
+            (Registry::Npm, "@x/-y"),
+            (Registry::Pypi, "@scope/x"),
+            (Registry::Pypi, "-x"),
+            (Registry::Pypi, "x y"),
+        ] {
+            assert!(!valid_package_name(r, bad), "{bad}");
+        }
+        for v in ["1.2.3", "2025.4.8", "1.0.0-beta.1+build", "10.20.30-rc.1"] {
+            assert!(exact_version(Registry::Npm, v), "{v}");
+        }
+        for v in [
+            "1.2", "1", "1.2.3.4", "01.2.3x", "1.2.3-", "1.2.3+", "1!2.0",
+        ] {
+            assert!(!exact_version(Registry::Npm, v), "npm {v}");
+        }
+        for v in ["1.2.3", "2025.4.8", "1!2.0", "0.6rc1", "1.0"] {
+            assert!(exact_version(Registry::Pypi, v), "{v}");
+        }
+        for v in ["", "latest", "^1.2.0", "~1", ">=1", "1.x || 2", "1 2"] {
+            assert!(!exact_version(Registry::Npm, v), "{v}");
+            assert!(!exact_version(Registry::Pypi, v), "{v}");
+        }
+        let t = |version: &str| Target::Package {
+            registry: Registry::Npm,
+            package: "x".into(),
+            version: version.into(),
+            command: None,
+            args: vec![],
+            env_keys: vec![],
+            cwd: None,
+        };
+        assert!(matches!(
+            t("latest").validate(),
+            Err(ConfigError::InvalidVersion(_))
+        ));
+        assert!(t("1.0.0").validate().is_ok());
     }
 
     #[test]
     fn switches_default_off_in_older_configs() {
-        let old: AppConfig = serde_json::from_value(serde_json::json!({
+        let old: AppConfig = serde_json::from_value(json!({
             "servers": [{"name":"echo","target":{"type":"http","url":"http://127.0.0.1:3000/mcp"}}]
         }))
         .unwrap();
         assert!(!old.traffic_stopped);
         assert!(!old.keep_awake);
         assert_eq!(old.servers.len(), 1);
-        let v = serde_json::to_value(AppConfig {
+        let v = AppConfig {
             traffic_stopped: true,
             ..AppConfig::default()
-        })
-        .unwrap();
+        }
+        .to_json();
         assert_eq!(
             v,
-            serde_json::json!({"servers": [], "traffic_stopped": true, "keep_awake": false})
+            json!({"version": 2, "servers": [], "traffic_stopped": true, "keep_awake": false,
+                   "dev_custom_command": false})
         );
+    }
+
+    #[test]
+    fn newer_files_are_refused_not_downgraded() {
+        for v in [
+            json!(3),
+            json!(u64::from(u32::MAX) + 1),
+            json!("2"),
+            json!(-1),
+        ] {
+            let file = json!({"version": v, "servers": []}).to_string();
+            assert!(
+                matches!(
+                    AppConfig::from_slice(file.as_bytes()),
+                    Err(ConfigError::TooNew(_))
+                ),
+                "{v}"
+            );
+        }
+        assert!(AppConfig::from_slice(br#"{"version":2}"#).is_ok());
     }
 
     #[test]

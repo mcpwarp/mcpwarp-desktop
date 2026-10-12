@@ -5,7 +5,7 @@
 mod state;
 mod transport;
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+use url::Url;
 use ws_mixer::{AppMessage, ConnId, Connected, DisconnectReason, Event, SendAppError};
 
 pub use state::{
@@ -23,7 +24,11 @@ pub use transport::{AppSender, BoxFuture, Connector, EventSource, TunnelClient, 
 
 use crate::config::{ConfigError, ServerConfig};
 use crate::logs::{LogBook, LogLine};
+use crate::processes::{ProcessManager, ProcessState, RunSpec};
 use crate::relay::{Relay, RelayConfig, Route, RouteTable, route_key};
+
+/// Why a process-backed server can't run when there is no manager.
+const NO_PROCESSES: &str = "Local commands can't run here.";
 
 /// How long sends pause after an `OVERLOADED` error.
 pub const OVERLOAD_PAUSE: Duration = Duration::from_secs(1);
@@ -55,6 +60,9 @@ pub struct EngineOptions {
     pub logs: LogBook,
     /// Starts with all traffic stopped (see [`EngineHandle::set_traffic_stopped`]).
     pub traffic_stopped: bool,
+    /// Runs process-backed servers. Outlives the engine: a new engine with
+    /// the same servers keeps the same children.
+    pub processes: Option<ProcessManager>,
 }
 
 enum Cmd {
@@ -67,6 +75,11 @@ enum Cmd {
     SetEnabled(String, bool, oneshot::Sender<Result<(), EngineError>>),
     /// `None`: every rejected server.
     Retry(Option<String>, oneshot::Sender<Result<(), EngineError>>),
+    SetEnvKeys(
+        String,
+        Vec<String>,
+        oneshot::Sender<Result<bool, EngineError>>,
+    ),
 }
 
 /// Cheap to clone. Dropping every handle stops the engine.
@@ -115,6 +128,8 @@ impl EngineHandle {
             routes: routes.clone(),
             logs: opts.logs.clone(),
             shut_down: false,
+            proc_states: opts.processes.as_ref().map(ProcessManager::subscribe),
+            processes: opts.processes,
             snapshot: watch::Sender::new(EngineSnapshot {
                 tunnel: TunnelState::Idle,
                 servers: Vec::new(),
@@ -186,6 +201,13 @@ impl EngineHandle {
         self.call(|tx| Cmd::Retry(None, tx)).await?
     }
 
+    /// Replaces the env var names of a process-backed server. A changed
+    /// set restarts its child (if enabled); returns whether it changed.
+    pub async fn set_env_keys(&self, name: &str, keys: Vec<String>) -> Result<bool, EngineError> {
+        let name = name.to_owned();
+        self.call(|tx| Cmd::SetEnvKeys(name, keys, tx)).await?
+    }
+
     pub fn list(&self) -> Vec<ServerView> {
         self.snapshot.borrow().servers.clone()
     }
@@ -246,6 +268,8 @@ struct Entry {
     retries: u32,
     /// When the next retry of a transient rejection is due.
     retry_at: Option<Instant>,
+    /// Where a process-backed server's bridge listens.
+    local_url: Option<Url>,
 }
 
 impl Entry {
@@ -256,7 +280,15 @@ impl Entry {
             remote_id: None,
             retries: 0,
             retry_at: None,
+            local_url: None,
         }
+    }
+
+    /// What the relay forwards to.
+    fn local_target(&self) -> Option<Url> {
+        self.local_url
+            .clone()
+            .or_else(|| self.cfg.target.http_url().cloned())
     }
 
     /// Whether this server should be registered with the tunnel.
@@ -301,7 +333,16 @@ struct Engine {
     logs: LogBook,
     /// Set by `Shutdown`; `Start` is ignored from then on.
     shut_down: bool,
+    processes: Option<ProcessManager>,
+    proc_states: Option<watch::Receiver<BTreeMap<String, ProcessState>>>,
     snapshot: watch::Sender<EngineSnapshot>,
+}
+
+async fn proc_changed(rx: &mut Option<watch::Receiver<BTreeMap<String, ProcessState>>>) -> bool {
+    match rx {
+        Some(r) => r.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
 }
 
 async fn next_event(events: &mut Option<Box<dyn EventSource>>) -> Option<Event> {
@@ -357,9 +398,14 @@ async fn wake_at(until: Option<Instant>) {
 
 impl Engine {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+        for idx in 0..self.servers.len() {
+            self.ensure_process(idx).await;
+        }
+        self.publish();
         loop {
             let next_retry = self.servers.iter().filter_map(|s| s.retry_at).min();
             tokio::select! {
+                alive = proc_changed(&mut self.proc_states) => if !alive { self.proc_states = None },
                 cmd = rx.recv() => match cmd {
                     Some(cmd) => self.on_cmd(cmd).await,
                     None => break,
@@ -496,7 +542,76 @@ impl Engine {
                 self.publish();
                 let _ = reply.send(r);
             }
+            Cmd::SetEnvKeys(name, keys, reply) => {
+                let r = self.set_env_keys(&name, keys).await;
+                self.publish();
+                let _ = reply.send(r);
+            }
         }
+    }
+
+    /// Starts (or keeps) the child of an enabled process-backed server and
+    /// points its route at the bridge.
+    async fn ensure_process(&mut self, idx: usize) {
+        let entry = &mut self.servers[idx];
+        if !entry.cfg.enabled || matches!(entry.state, ServerState::Failed { .. }) {
+            return;
+        }
+        let Some(spec) = RunSpec::from_target(&entry.cfg.target) else {
+            return;
+        };
+        let Some(pm) = self.processes.clone() else {
+            entry.state = ServerState::Failed {
+                message: NO_PROCESSES.into(),
+            };
+            return;
+        };
+        let name = entry.cfg.name.clone();
+        match pm.ensure(&name, spec).await {
+            Ok(url) => {
+                let entry = &mut self.servers[idx];
+                entry.local_url = Some(url.clone());
+                self.routes
+                    .update_server(&name, |r| r.target = Some(url.clone()));
+            }
+            Err(e) => {
+                tracing::error!(error = %e, name, "could not start the server's process");
+                let entry = &mut self.servers[idx];
+                entry.local_url = None;
+                entry.state = ServerState::Failed {
+                    message: e.to_string(),
+                };
+            }
+        }
+    }
+
+    fn stop_process(&mut self, idx: usize) {
+        let entry = &mut self.servers[idx];
+        entry.local_url = None;
+        if entry.cfg.target.is_process()
+            && let Some(pm) = &self.processes
+        {
+            tokio::spawn(pm.stop(&entry.cfg.name));
+        }
+    }
+
+    async fn set_env_keys(&mut self, name: &str, keys: Vec<String>) -> Result<bool, EngineError> {
+        let idx = self
+            .find(name)
+            .ok_or_else(|| EngineError::NotFound(name.to_owned()))?;
+        let Some(env_keys) = self.servers[idx].cfg.target.env_keys_mut() else {
+            return Ok(false);
+        };
+        if let Some(bad) = keys.iter().find(|k| !crate::config::valid_env_name(k)) {
+            return Err(ConfigError::InvalidEnvName(bad.clone()).into());
+        }
+        if *env_keys == keys {
+            return Ok(false);
+        }
+        *env_keys = keys;
+        // A different spec: `ensure` replaces the child.
+        self.ensure_process(idx).await;
+        Ok(true)
     }
 
     async fn retry(&mut self, name: Option<&str>) -> Result<(), EngineError> {
@@ -531,8 +646,11 @@ impl Engine {
         let state = initial_state(&cfg);
         let entry = Entry::new(cfg, state);
         self.logs.push(&entry.cfg.name, "Added");
-        let register = entry.wants_registration().then(|| entry.service_ref());
         self.servers.push(entry);
+        let idx = self.servers.len() - 1;
+        self.ensure_process(idx).await;
+        let entry = &self.servers[idx];
+        let register = entry.wants_registration().then(|| entry.service_ref());
         if let Some(r) = register {
             self.send_register(vec![r]).await;
         }
@@ -543,6 +661,7 @@ impl Engine {
         let idx = self
             .find(name)
             .ok_or_else(|| EngineError::NotFound(name.to_owned()))?;
+        self.stop_process(idx);
         let entry = self.servers.remove(idx);
         self.routes.remove_server(name);
         self.logs.clear(name);
@@ -564,6 +683,7 @@ impl Engine {
         if enabled {
             entry.state = initial_state(&entry.cfg);
             self.logs.push(name, "Resumed");
+            self.ensure_process(idx).await;
             if self.servers[idx].wants_registration() {
                 let r = self.servers[idx].service_ref();
                 self.send_register(vec![r]).await;
@@ -573,6 +693,7 @@ impl Engine {
             entry.retry_at = None;
             self.routes.update_server(name, |r| r.enabled = false);
             self.logs.push(name, "Paused");
+            self.stop_process(idx);
             self.send_unregister(vec![name.to_owned()]).await;
         }
         Ok(())
@@ -742,7 +863,7 @@ impl Engine {
                                 Route {
                                     name: s.name.clone(),
                                     public_path,
-                                    target: entry.cfg.target.http_url().cloned(),
+                                    target: entry.local_target(),
                                     enabled: true,
                                 },
                             );
@@ -995,6 +1116,7 @@ impl Engine {
     }
 
     fn publish(&self) {
+        let procs = self.proc_states.as_ref().map(|r| r.borrow().clone());
         let snap = EngineSnapshot {
             tunnel: self.tunnel.clone(),
             servers: self
@@ -1005,6 +1127,18 @@ impl Engine {
                     target: s.cfg.target.clone(),
                     enabled: s.cfg.enabled,
                     state: s.state.clone(),
+                    process: s.cfg.target.is_process().then(|| {
+                        procs
+                            .as_ref()
+                            .and_then(|p| p.get(&s.cfg.name).cloned())
+                            .unwrap_or(
+                                if s.cfg.enabled && !matches!(s.state, ServerState::Failed { .. }) {
+                                    ProcessState::Starting
+                                } else {
+                                    ProcessState::Stopped
+                                },
+                            )
+                    }),
                 })
                 .collect(),
         };

@@ -1,0 +1,347 @@
+//! The process layer against the real `fake-mcp` binary. Every test stops
+//! its child (or waits for it to exit) before returning.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use stdio_bridge::{
+    BridgeConfig, BridgeEvent, Endpoint, EventSink, LaunchSpec, StdioServer, StopTimings,
+};
+
+const FAKE: &str = env!("CARGO_BIN_EXE_fake-mcp");
+const LIMIT: Duration = Duration::from_secs(10);
+
+type Events = Arc<Mutex<Vec<BridgeEvent>>>;
+
+fn recorder() -> (EventSink, Events) {
+    let got: Events = Arc::default();
+    let g = got.clone();
+    (Arc::new(move |e| g.lock().unwrap().push(e)), got)
+}
+
+fn spec(args: &[&str]) -> LaunchSpec {
+    LaunchSpec {
+        program: FAKE.into(),
+        args: args.iter().map(|s| (*s).to_owned()).collect(),
+        ..LaunchSpec::default()
+    }
+}
+
+struct Client {
+    port: u16,
+    path: String,
+}
+
+impl Client {
+    fn new(ep: &Endpoint) -> Self {
+        let url = ep.url();
+        let path = url
+            .strip_prefix(&format!("http://127.0.0.1:{}", ep.port()))
+            .unwrap()
+            .to_owned();
+        Self {
+            port: ep.port(),
+            path,
+        }
+    }
+
+    /// Response headers within [`LIMIT`].
+    async fn post(&self, body: &Value, session: Option<&str>) -> Response<Incoming> {
+        let send = async {
+            let sock = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
+                .await
+                .unwrap();
+            let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(sock))
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+            let mut b = Request::post(&self.path)
+                .header("host", format!("127.0.0.1:{}", self.port))
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream");
+            if let Some(s) = session {
+                b = b.header("mcp-session-id", s);
+            }
+            tx.send_request(b.body(Full::new(Bytes::from(body.to_string()))).unwrap())
+                .await
+                .unwrap()
+        };
+        tokio::time::timeout(LIMIT, send)
+            .await
+            .expect("response headers in time")
+    }
+}
+
+/// The SSE messages of a whole response.
+async fn messages(r: Response<Incoming>) -> Vec<Value> {
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = tokio::time::timeout(LIMIT, r.into_body().collect())
+        .await
+        .expect("the stream ends")
+        .unwrap()
+        .to_bytes();
+    String::from_utf8_lossy(&body)
+        .split("\n\n")
+        .filter_map(|ev| ev.strip_prefix("event: message\ndata: "))
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect()
+}
+
+fn tool(id: u64, name: &str, args: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}})
+}
+
+async fn handshake(c: &Client) -> String {
+    let r = c
+        .post(
+            &json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+                "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"it","version":"1"}}}),
+            None,
+        )
+        .await;
+    let sid = r.headers()["mcp-session-id"].to_str().unwrap().to_owned();
+    let m = messages(r).await;
+    assert_eq!(m[0]["result"]["serverInfo"]["name"], "fake-mcp");
+    sid
+}
+
+fn quick() -> StopTimings {
+    StopTimings {
+        eof_grace: Duration::from_millis(300),
+        term_grace: Duration::from_millis(300),
+    }
+}
+
+#[tokio::test]
+async fn round_trip_through_a_real_child_and_a_clean_stop() {
+    let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
+    let (sink, events) = recorder();
+    // A clean stop is the point here: room for a loaded machine to see EOF
+    // before SIGTERM.
+    let timings = StopTimings {
+        eof_grace: Duration::from_secs(5),
+        term_grace: Duration::from_secs(2),
+    };
+    let server = StdioServer::start(&spec(&["--stdout-noise"]), &ep, timings, sink).unwrap();
+    assert!(server.pid() > 0);
+    let c = Client::new(&ep);
+    let sid = handshake(&c).await;
+    let m = messages(
+        c.post(&tool(1, "echo", json!({"text":"hi"})), Some(&sid))
+            .await,
+    )
+    .await;
+    assert_eq!(m[0]["result"]["content"][0]["text"], "hi");
+
+    let exit = tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
+    // Closing stdin was enough: a clean exit, no signal.
+    assert_eq!(
+        (exit.code, exit.signal.as_deref()),
+        (Some(0), None),
+        "{exit:?}"
+    );
+    let r = c.post(&tool(2, "echo", json!({})), Some(&sid)).await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let events = events.lock().unwrap();
+    assert!(matches!(events[0], BridgeEvent::Spawned { .. }));
+    assert!(events.contains(&BridgeEvent::Stderr("fake-mcp starting".into())));
+    assert!(events.contains(&BridgeEvent::StdoutNoise("fake-mcp v1 starting up".into())));
+    assert!(matches!(events.last(), Some(BridgeEvent::Exited(_))));
+}
+
+#[tokio::test]
+async fn child_death_answers_in_flight_requests_with_an_error() {
+    let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
+    let (sink, _) = recorder();
+    let mut server = StdioServer::start(&spec(&[]), &ep, quick(), sink).unwrap();
+    let c = Client::new(&ep);
+    let a = handshake(&c).await;
+    let b = handshake(&c).await;
+    let slow_call = tool(1, "slow", json!({"ms": 10_000}));
+    let slow = c.post(&slow_call, Some(&a));
+    let die = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c.post(&tool(2, "exit", json!({"code": 3})), Some(&b)).await
+    };
+    let (slow, die) = tokio::join!(slow, die);
+    for (r, id) in [(slow, 1), (die, 2)] {
+        let m = messages(r).await;
+        assert_eq!(m.last().unwrap()["id"], id);
+        assert_eq!(m.last().unwrap()["error"]["code"], -32603);
+    }
+    let exit = tokio::time::timeout(LIMIT, server.wait()).await.unwrap();
+    assert_eq!(exit.code, Some(3));
+    let r = c.post(&tool(3, "echo", json!({})), Some(&a)).await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(r.headers().contains_key("retry-after"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ignoring_eof_gets_sigterm() {
+    let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
+    let (sink, _) = recorder();
+    let server = StdioServer::start(&spec(&["--ignore-eof"]), &ep, quick(), sink).unwrap();
+    handshake(&Client::new(&ep)).await;
+    let started = Instant::now();
+    let exit = tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
+    assert_eq!(exit.signal.as_deref(), Some("SIGTERM"), "{exit:?}");
+    assert!(started.elapsed() >= Duration::from_millis(300));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ignoring_sigterm_too_gets_sigkill() {
+    let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
+    let (sink, _) = recorder();
+    let server = StdioServer::start(
+        &spec(&["--ignore-eof", "--ignore-sigterm"]),
+        &ep,
+        quick(),
+        sink,
+    )
+    .unwrap();
+    handshake(&Client::new(&ep)).await;
+    let started = Instant::now();
+    let exit = tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
+    assert_eq!(exit.signal.as_deref(), Some("SIGKILL"), "{exit:?}");
+    assert!(started.elapsed() >= Duration::from_millis(600));
+}
+
+#[cfg(unix)]
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// The pid fake-mcp prints for its grandchild, waiting for the line.
+#[cfg(unix)]
+async fn grandchild_pid(events: &Events) -> i32 {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let found = events.lock().unwrap().iter().find_map(|e| match e {
+            BridgeEvent::Stderr(l) => l.strip_prefix("grandchild ").map(|p| p.parse().unwrap()),
+            _ => None,
+        });
+        if let Some(pid) = found {
+            return pid;
+        }
+        assert!(Instant::now() < deadline, "no grandchild pid on stderr");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_child_that_closes_stdout_is_stopped() {
+    let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
+    let (sink, events) = recorder();
+    let mut server = StdioServer::start(&spec(&["--close-stdout"]), &ep, quick(), sink).unwrap();
+    let exit = tokio::time::timeout(LIMIT, server.wait())
+        .await
+        .expect("stopped instead of lingering");
+    // It ignored stdin EOF (it's sleeping), so SIGTERM ended it.
+    assert_eq!(exit.signal.as_deref(), Some("SIGTERM"), "{exit:?}");
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, BridgeEvent::Exited(_)))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_whole_group_goes_including_grandchildren() {
+    let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
+    let (sink, events) = recorder();
+    let server = StdioServer::start(&spec(&["--grandchild"]), &ep, quick(), sink).unwrap();
+    handshake(&Client::new(&ep)).await;
+    let grandchild = grandchild_pid(&events).await;
+    assert!(alive(grandchild));
+    tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive(grandchild) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!alive(grandchild), "grandchild {grandchild} survived");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_crash_takes_the_grandchildren_too() {
+    let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
+    let (sink, events) = recorder();
+    let mut server = StdioServer::start(&spec(&["--grandchild"]), &ep, quick(), sink).unwrap();
+    let c = Client::new(&ep);
+    let sid = handshake(&c).await;
+    let grandchild = grandchild_pid(&events).await;
+    messages(
+        c.post(&tool(1, "exit", json!({"code": 9})), Some(&sid))
+            .await,
+    )
+    .await;
+    let exit = tokio::time::timeout(LIMIT, server.wait()).await.unwrap();
+    assert_eq!(exit.code, Some(9));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive(grandchild) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!alive(grandchild), "grandchild {grandchild} survived");
+}
+
+#[tokio::test]
+async fn stderr_floods_are_rate_limited() {
+    let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
+    let (sink, events) = recorder();
+    let server = StdioServer::start(&spec(&["--stderr-flood"]), &ep, quick(), sink).unwrap();
+    handshake(&Client::new(&ep)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
+    let events = events.lock().unwrap();
+    let lines: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            BridgeEvent::Stderr(l) => Some(l),
+            _ => None,
+        })
+        .collect();
+    assert!(lines.len() < 400, "{}", lines.len());
+    assert!(
+        lines.iter().any(|l| l.ends_with(" lines skipped)")),
+        "{:?}",
+        &lines[lines.len().saturating_sub(3)..]
+    );
+}
+
+#[tokio::test]
+async fn exit_codes_and_spawn_errors_are_reported() {
+    let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
+    let (sink, events) = recorder();
+    let mut server =
+        StdioServer::start(&spec(&["--exit-on-start", "7"]), &ep, quick(), sink).unwrap();
+    let exit = tokio::time::timeout(LIMIT, server.wait()).await.unwrap();
+    assert_eq!((exit.code, exit.signal), (Some(7), None));
+    assert!(events.lock().unwrap().contains(&BridgeEvent::Stderr(
+        "fake-mcp: exiting with 7 as asked".into()
+    )));
+
+    let missing = LaunchSpec {
+        program: "/definitely/not/here".into(),
+        ..LaunchSpec::default()
+    };
+    let err = StdioServer::start(&missing, &ep, quick(), stdio_bridge::no_events())
+        .err()
+        .expect("a spawn error");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+}

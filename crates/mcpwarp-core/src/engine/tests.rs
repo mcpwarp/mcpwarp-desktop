@@ -7,6 +7,8 @@ use ws_mixer::test_util::PeerEvent;
 use ws_mixer::{Phase, Stream, TokenError};
 
 use crate::config::Target;
+use crate::processes::RestartPolicy;
+use crate::processes::tests::{Act, FakeLauncher, manager, until};
 
 const URL_ECHO: &str = "https://echo-alice.tunnel.mcpwarp.io/mcp";
 const URL_FILES: &str = "https://files-alice.tunnel.mcpwarp.io/mcp";
@@ -129,6 +131,14 @@ impl Harness {
 
     /// Not started.
     fn spawn(servers: Vec<ServerConfig>, traffic_stopped: bool) -> Self {
+        Self::spawn_with(servers, traffic_stopped, None)
+    }
+
+    fn spawn_with(
+        servers: Vec<ServerConfig>,
+        traffic_stopped: bool,
+        processes: Option<ProcessManager>,
+    ) -> Self {
         let (sent_tx, sent) = mpsc::unbounded_channel();
         let fake = Arc::new(Fake {
             events: Mutex::new(None),
@@ -145,6 +155,7 @@ impl Harness {
             relay: RelayConfig::default(),
             logs: LogBook::default(),
             traffic_stopped,
+            processes,
         });
         Self { h, fake, sent }
     }
@@ -406,19 +417,14 @@ async fn local_add_remove_pause_resume() {
         t.h.add(http("Bad_Name", 3001, true)).await,
         Err(EngineError::InvalidConfig(_))
     ));
-    let stdio = ServerConfig {
-        name: "fs".into(),
-        target: Target::Stdio {
-            command: "npx".into(),
-            args: vec![],
-            env: Default::default(),
-            cwd: None,
-        },
+    let unknown = ServerConfig {
+        name: "pkg".into(),
+        target: Target::Unknown(json!({"type": "package"})),
         enabled: true,
     };
     assert!(matches!(
-        t.h.add(stdio).await,
-        Err(EngineError::InvalidConfig(ConfigError::StdioNotSupported))
+        t.h.add(unknown).await,
+        Err(EngineError::InvalidConfig(ConfigError::NeedsNewerVersion))
     ));
     t.h.add(http("later", 3002, false)).await.unwrap();
     t.assert_nothing_sent();
@@ -1136,6 +1142,262 @@ fn disconnect_classification() {
         TunnelState::Closed {
             fatal: false,
             hint: None
+        }
+    );
+}
+
+fn stdio(name: &str, enabled: bool) -> ServerConfig {
+    ServerConfig {
+        name: name.into(),
+        target: Target::Stdio {
+            command: "fake".into(),
+            args: vec![],
+            env_keys: vec![],
+            cwd: None,
+        },
+        enabled,
+    }
+}
+
+fn process(s: &EngineSnapshot, name: &str) -> Option<ProcessState> {
+    s.servers
+        .iter()
+        .find(|v| v.name == name)
+        .and_then(|v| v.process.clone())
+}
+
+fn running(s: &EngineSnapshot, name: &str) -> Option<u32> {
+    match process(s, name) {
+        Some(ProcessState::Running { pid, .. }) => Some(pid),
+        _ => None,
+    }
+}
+
+fn quick_policy() -> RestartPolicy {
+    RestartPolicy {
+        running_after: Duration::from_millis(20),
+        ..RestartPolicy::default()
+    }
+}
+
+#[tokio::test]
+async fn a_process_server_is_served_through_its_bridge_and_survives_an_engine_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Mcp);
+    let pm = manager(l.clone(), dir.path(), quick_policy());
+    let mut t = Harness::spawn_with(
+        vec![stdio("files", true), http("echo", 3000, true)],
+        false,
+        Some(pm.clone()),
+    );
+    t.h.start().await.unwrap();
+    let snap = t.wait(|s| running(s, "files").is_some()).await;
+    assert_eq!(
+        snap.servers[1].process, None,
+        "HTTP servers have no process"
+    );
+    let pid = running(&snap, "files").unwrap();
+
+    t.connect(1, false);
+    let reg = t.next_sent().await;
+    assert_eq!(names(&reg, "register"), ["files", "echo"]);
+    assert_eq!(reg["mcpwarp"]["services"][0]["kind"], "stdio");
+    t.app(
+        1,
+        registered(
+            json!([{"name":"files","id":"srv_1","url":URL_FILES}]),
+            json!([]),
+        ),
+    );
+    t.wait(|s| active(s, "files")).await;
+    let bridge_url =
+        t.h.routes()
+            .get("files-alice.tunnel.mcpwarp.io")
+            .unwrap()
+            .target
+            .unwrap();
+    assert!(bridge_url.as_str().starts_with("http://127.0.0.1:"));
+    assert!(bridge_url.path().ends_with("/mcp"));
+
+    // A public POST reaches the child; SSE streams back with a session.
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})
+    .to_string();
+    let (stream, mut peer) = Stream::new_in_memory(3);
+    peer.write(
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: files-alice.tunnel.mcpwarp.io\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    peer.close();
+    t.ev(Event::Stream(stream));
+    let raw = tokio::time::timeout(Duration::from_secs(5), peer.read_to_end())
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+    let lower = text.to_ascii_lowercase();
+    assert!(lower.contains("mcp-session-id: "), "{text}");
+    assert!(lower.contains("content-type: text/event-stream"), "{text}");
+    assert!(text.contains("fake-mcp"), "{text}");
+
+    // An endpoint change in Settings: a new engine, same servers, same child.
+    t.h.shutdown().await.unwrap();
+    let servers = t.h.list().iter().map(|s| s.config()).collect();
+    let mut t2 = Harness::spawn_with(servers, false, Some(pm.clone()));
+    t2.h.start().await.unwrap();
+    let snap = t2.wait(|s| running(s, "files").is_some()).await;
+    assert_eq!(running(&snap, "files"), Some(pid), "same child");
+    assert_eq!(l.launches(), 1);
+    t2.connect(1, false);
+    t2.next_sent().await;
+    t2.app(
+        1,
+        registered(
+            json!([{"name":"files","id":"srv_1","url":URL_FILES}]),
+            json!([]),
+        ),
+    );
+    t2.wait(|s| active(s, "files")).await;
+    assert_eq!(
+        t2.h.routes()
+            .get("files-alice.tunnel.mcpwarp.io")
+            .unwrap()
+            .target
+            .unwrap(),
+        bridge_url
+    );
+    pm.shutdown().await;
+    assert_eq!(l.live(), 0);
+}
+
+#[tokio::test]
+async fn pause_resume_remove_and_env_changes_start_and_stop_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = manager(l.clone(), dir.path(), quick_policy());
+    let mut t = Harness::spawn_with(vec![stdio("files", true)], false, Some(pm.clone()));
+    t.h.start().await.unwrap();
+    t.wait(|s| running(s, "files").is_some()).await;
+    t.connect(1, false);
+    t.next_sent().await;
+
+    // Stop all traffic cuts the tunnel, not the children.
+    t.h.set_traffic_stopped(true).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(l.live(), 1);
+    assert!(running(&t.h.snapshot(), "files").is_some());
+    t.h.set_traffic_stopped(false).await.unwrap();
+
+    t.h.set_enabled("files", false).await.unwrap();
+    assert_eq!(
+        process(&t.h.snapshot(), "files"),
+        Some(ProcessState::Stopped)
+    );
+    assert!(until(Duration::from_secs(5), || l.live() == 0).await);
+
+    t.h.set_enabled("files", true).await.unwrap();
+    assert!(
+        until(Duration::from_secs(5), || l.live() == 1
+            && l.launches() == 2)
+        .await
+    );
+    t.wait(|s| running(s, "files").is_some()).await;
+
+    // New env names: a new spec, so a new child.
+    assert!(
+        t.h.set_env_keys("files", vec!["TOKEN".into()])
+            .await
+            .unwrap()
+    );
+    assert!(
+        until(Duration::from_secs(5), || l.live() == 1
+            && l.launches() == 3)
+        .await
+    );
+    assert!(
+        !t.h.set_env_keys("files", vec!["TOKEN".into()])
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        t.h.set_env_keys("files", vec!["no-dash".into()]).await,
+        Err(EngineError::InvalidConfig(ConfigError::InvalidEnvName(_)))
+    ));
+    assert_eq!(
+        t.h.list()[0].config().target.env_keys(),
+        ["TOKEN".to_owned()]
+    );
+
+    t.h.remove("files").await.unwrap();
+    assert!(until(Duration::from_secs(5), || l.live() == 0).await);
+    assert!(pm.states().is_empty());
+    pm.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_public_url_answers_503_while_the_child_is_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    // Never attaches a bridge: stays "starting" from the endpoint's view.
+    let l = FakeLauncher::new(Act::Forever);
+    let policy = RestartPolicy {
+        running_after: Duration::from_secs(3600),
+        ..RestartPolicy::default()
+    };
+    let pm = manager(l.clone(), dir.path(), policy);
+    let mut t = Harness::spawn_with(vec![stdio("files", true)], false, Some(pm.clone()));
+    // Enabled with no state yet, or the manager's first state: Starting.
+    assert!(matches!(
+        process(&t.h.snapshot(), "files"),
+        Some(ProcessState::Starting)
+    ));
+    t.h.start().await.unwrap();
+    t.connect(1, false);
+    t.next_sent().await;
+    t.app(
+        1,
+        registered(
+            json!([{"name":"files","id":"srv_1","url":URL_FILES}]),
+            json!([]),
+        ),
+    );
+    t.wait(|s| active(s, "files")).await;
+    assert_eq!(
+        process(&t.h.snapshot(), "files"),
+        Some(ProcessState::Starting)
+    );
+    let (stream, mut peer) = Stream::new_in_memory(3);
+    peer.write(
+        b"POST /mcp HTTP/1.1\r\nHost: files-alice.tunnel.mcpwarp.io\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .unwrap();
+    peer.close();
+    t.ev(Event::Stream(stream));
+    let raw = tokio::time::timeout(Duration::from_secs(5), peer.read_to_end())
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+    assert!(text.starts_with("http/1.1 503 "), "{text}");
+    assert!(text.contains("retry-after: 1"), "{text}");
+    assert!(text.contains("the server is starting."), "{text}");
+    pm.shutdown().await;
+}
+
+#[tokio::test]
+async fn without_a_process_manager_a_command_server_fails_visibly() {
+    let mut t = Harness::new(vec![stdio("files", true)]).await;
+    t.connect(1, false);
+    t.wait(|s| s.tunnel == TunnelState::Connected).await;
+    t.assert_nothing_sent();
+    assert_eq!(
+        t.state("files"),
+        ServerState::Failed {
+            message: NO_PROCESSES.into()
         }
     );
 }

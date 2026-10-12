@@ -8,6 +8,7 @@ mod errors;
 mod events;
 mod logging;
 mod normalize;
+mod runtimes;
 mod state;
 mod tray;
 
@@ -59,8 +60,16 @@ pub fn run() {
             commands::server_remove,
             commands::server_set_enabled,
             commands::server_retry,
+            commands::server_restart,
+            commands::server_set_env,
+            commands::features,
+            commands::runtimes_status,
             commands::server_probe_http,
             commands::server_discover_http,
+            commands::package_lookup,
+            commands::package_suggest,
+            commands::package_test,
+            commands::package_test_cancel,
             commands::snapshot,
             commands::tunnel_status,
             commands::tunnel_reconnect,
@@ -97,10 +106,20 @@ pub fn run() {
 
             let config_path = app.path().app_config_dir()?.join("config.json");
             tracing::info!(path = %config_path.display(), "config");
+            let data_dir = app.path().app_data_dir()?;
+            let cache_dir = app.path().app_cache_dir()?;
+            let (runtimes, runtimes_dir) = runtimes::resolve(app.handle());
+            tracing::info!(
+                dir = ?runtimes_dir,
+                node = ?runtimes.node.as_ref().map(|n| &n.version),
+                uv = ?runtimes.uv.as_ref().map(|u| &u.version),
+                "bundled runtimes"
+            );
             app.manage(tray::build(app.handle())?);
             let handle = app.handle().clone();
-            let state =
-                tauri::async_runtime::block_on(async { AppState::new(&handle, config_path) })?;
+            let state = tauri::async_runtime::block_on(async {
+                AppState::new(&handle, config_path, data_dir, cache_dir, runtimes)
+            })?;
             app.manage(state);
 
             let handle = app.handle().clone();

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, type ServerView } from "$lib/api";
   import { shortLocal } from "$lib/normalize";
+  import { packageLabel } from "$lib/packages";
   import { app } from "$lib/state.svelte";
   import { serverStatus } from "$lib/words";
   import CopyButton from "./CopyButton.svelte";
@@ -10,7 +11,13 @@
   let {
     server,
     onlogs,
-  }: { server: ServerView; onlogs: (name: string, returnFocus?: HTMLElement) => void } = $props();
+    onsettings,
+  }: {
+    server: ServerView;
+    onlogs: (name: string, returnFocus?: HTMLElement) => void;
+    /** Opens the env settings of a server that runs on this computer. */
+    onsettings: (name: string) => void;
+  } = $props();
 
   const uid = $props.id();
   let confirming = $state(false);
@@ -28,7 +35,21 @@
 
   const status = $derived(serverStatus(server, app.tunnel));
   const publicUrl = $derived(server.state.state === "active" ? server.state.url : null);
-  const local = $derived(server.target.type === "http" ? shortLocal(server.target.url) : server.target.command);
+  const local = $derived(
+    server.target.type === "http"
+      ? shortLocal(server.target.url)
+      : server.target.type === "stdio"
+        ? `command · ${server.target.command.split(/[\\/]/).pop()}`
+        : server.target.type === "package"
+          ? packageLabel(server.target)
+          : "unknown kind",
+  );
+  const localTitle = $derived(
+    server.target.type === "package"
+      ? `${server.target.package} ${server.target.version}, on this computer`
+      : "On this computer",
+  );
+  const hasSettings = $derived(server.target.type === "stdio" || server.target.type === "package");
   const online = $derived(status.tone === "ok");
   const tunnelUp = $derived(app.tunnel.state === "connected");
 
@@ -54,6 +75,17 @@
     busy = true;
     await app.retry(server.name);
     busy = false;
+  }
+
+  async function restart() {
+    busy = true;
+    await app.restart(server.name);
+    busy = false;
+  }
+
+  function act(target: "dashboard" | "upgrade" | "logs", el: HTMLElement) {
+    if (target === "logs") onlogs(server.name, el);
+    else app.openTarget(target);
   }
 
   async function keep(refocus: boolean) {
@@ -150,6 +182,15 @@
         aria-label="Logs for {server.name}"
         onclick={(e) => onlogs(server.name, e.currentTarget)}>Logs</button
       >
+      {#if hasSettings}
+        <button
+          class="btn small quiet"
+          type="button"
+          aria-label="Settings for {server.name}"
+          disabled={busy}
+          onclick={() => onsettings(server.name)}>Settings</button
+        >
+      {/if}
       <button
         class="btn small quiet"
         type="button"
@@ -162,7 +203,7 @@
   </div>
 
   <div class="route">
-    <span class="local mono" title="On this computer">{local}</span>
+    <span class="local mono" title={localTitle}>{local}</span>
     <span class="warp" class:on={online} aria-hidden="true"><i></i></span>
     {#if publicUrl}
       <span class="pill">
@@ -174,7 +215,7 @@
     {/if}
   </div>
 
-  {#if status.detail || status.action || status.retry}
+  {#if status.detail || status.action || status.retry || status.restart}
     <div class="detail">
       {#if status.detail}<p>{status.detail}</p>{/if}
       {#if status.action}
@@ -182,12 +223,14 @@
           class="btn small"
           type="button"
           disabled={confirming}
-          onclick={() => app.openTarget(status.action!.target)}
+          onclick={(e) => act(status.action!.target, e.currentTarget)}
         >
           {status.action.label}
         </button>
       {/if}
-      {#if status.retry}
+      {#if status.restart}
+        <button class="btn small" type="button" disabled={busy || confirming} onclick={restart}>Try again</button>
+      {:else if status.retry}
         <button
           class="btn small"
           type="button"

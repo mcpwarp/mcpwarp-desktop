@@ -124,6 +124,10 @@ disabled → 503, no target → 502. Forward to the local target with hop-by-hop
 headers stripped, `Host` rewritten to the target, no response-body deadline
 (SSE must stream), compression off. Inbound path equal to the public URL path
 (`/mcp`) maps to the target's path; otherwise pass the path through.
+While waiting for response headers and while streaming the response, the
+relay waits on the stream's close notification (`closed()`: reset or
+connection loss, never a half-close) and on it drops the local request at
+once.
 Timeouts: 5 s connect, 30 s response headers. Use `hyper` 1.x for the local
 HTTP client and a small hand-rolled HTTP/1.1 head parser (`httparse`) on the
 stream side.
@@ -131,16 +135,18 @@ stream side.
 ## Local model
 
 ```rust
-enum Target { Http { url: Url }, Stdio { command, args, env, cwd } } // Stdio = phase 3
+enum Target { Http { url: Url }, Stdio { command, args, env_keys, cwd }, Package { registry, package, version, command, args, env_keys, cwd }, Unknown(serde_json::Value) } // Stdio/Package = phase 3 (env values in the keychain, version pinned); Unknown = written by a newer app, kept as is
 struct ServerConfig { name: String, target: Target, enabled: bool }
 enum ServerState { Pending, Active { id, url }, Rejected { code, message }, DisabledRemote { reason }, DisabledLocal, Failed }
 ```
 
 Config persists as JSON in the Tauri app-config dir
 (`~/Library/Application Support/io.mcpwarp.desktop/config.json` on macOS),
-atomic write. Secrets never go there. Besides `servers` and `endpoints` it
-holds two switches, both `false` when missing (older configs):
-`traffic_stopped` (the kill switch, below) and `keep_awake`.
+atomic write. Secrets never go there. Fields: `version` (written as 2;
+missing = 1; a newer version is refused, not overwritten), `servers`,
+`endpoints`, and three switches, all `false` when missing (older configs):
+`traffic_stopped` (the kill switch, below), `keep_awake` and
+`dev_custom_command` (shows the developer-only "Custom command" card).
 
 ### Stop all traffic (kill switch)
 
@@ -183,12 +189,20 @@ Commands (UI → Rust): `auth_status`, `auth_begin_device_flow` (returns
 `auth_cancel`, `auth_use_pat(token)`, `auth_logout`, `servers_list`,
 `server_add(name, target)`, `server_remove(name)`, `server_set_enabled(name, bool)`,
 `server_retry(name)` (register a rejected server again),
+`server_restart(name)` (restart a server's process, clear "Keeps stopping"),
+`server_set_env(name, env, renames?)` (env values to the keychain, names to the
+config; `null` deletes one), `features` (`{dev_custom_command, runtimes}`),
+`runtimes_status` (bundled Node.js/uv: `{node, uv}` each `{present, version, path}`, plus `debug_build`),
 `server_probe_http(url)` (POST initialize to see if it speaks MCP),
 `server_discover_http(input)` (takes what the user typed; with no path, probes
 `/mcp` then `/` and returns `{url, result, tried}` for the first that speaks
 MCP, else for `/mcp`; a typed path is probed as is),
-`snapshot` (auth, tunnel, servers, pending notices and `keep_awake` in one
-read), `tunnel_status`, `tunnel_reconnect` (close the tunnel and dial again;
+`package_lookup(registry?, input)`, `package_suggest(registry, text)` (npm
+search for the Package field's autocomplete; `[]` for PyPI),
+`package_test(test_id, spec)`,
+`package_test_cancel(test_id)` (PHASE3.md §5),
+`snapshot` (auth, tunnel, servers, pending notices, `keep_awake` and
+`features` in one read), `tunnel_status`, `tunnel_reconnect` (close the tunnel and dial again;
 a no-op while traffic is stopped), `traffic_set_stopped(stopped)` (the kill
 switch; rolled back if saving fails, applied unsaved if the config couldn't
 be read), `settings_get`, `settings_set(urls)`,
@@ -204,8 +218,9 @@ UI leaves them out, so env values are never copied into `config.json`.
 
 Events (Rust → UI): `auth:changed`, `tunnel:state` (Idle/Dialing/Connected/
 Backoff{retry_in}/Closed{fatal, hint}/SignedOut/Stopped), `servers:changed`
-(`{tunnel, servers}`, the full list), `server:log` (`{seq, name, ts, line}`)
+(`{tunnel, servers}`, the full list), `server:log` (`{seq, name, ts, line, source}`, source `app`|`stderr`|`stdout`)
 — bounded ring buffer in Rust, `keep_awake:changed` (`{enabled, held}`),
+`package:progress` (`{test_id, name, phase, line?}`, PHASE3.md §5),
 `notice` (a message for a dismissible banner, e.g. the config couldn't be
 read or a tray action failed).
 
@@ -227,7 +242,8 @@ at any time.
 - Empty state: "Add a server" with cards. This phase ships only
   "Running on my computer" (URL or port; probe shows green/red before saving).
 - Server row: name, status dot, public URL, Copy button, and inline buttons
-  (Connect / Pause or Resume / Logs / Remove). Remove asks first with an
+  (Connect / Pause or Resume / Logs / Settings for servers that run here /
+  Remove). Remove asks first with an
   inline confirmation in the same spot. Plain words, no protocol jargon.
 - Tray icon with connection state (a hollow red ring while traffic is
   stopped), Open, Pause all servers, Stop all traffic / Start traffic and
@@ -236,6 +252,15 @@ at any time.
   "Start traffic", server rows read "Stopped", and "Staying awake" shows
   only while the keep-awake assertion is actually held.
 - macOS first; code must compile for Windows and Linux but needs no polish.
+
+## Phase 3: "From a package" servers
+
+Design lives in [PHASE3.md](PHASE3.md): the `stdio-bridge` crate (one child
+process exposed as Streamable HTTP on loopback, so the relay is unchanged),
+the `ProcessManager` supervisor in `mcpwarp-core`, bundled Node/uv
+runtimes, the package install and test flow, config v2 and the contract
+additions. It supersedes the `Target::Stdio` line under "Local model"
+(env values move to the keychain; a `Package` target is added).
 
 ## Rules for every agent on this repo
 

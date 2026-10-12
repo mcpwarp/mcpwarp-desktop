@@ -15,18 +15,27 @@
 //! kill switch agree; every runtime is spawned with it. Keep awake: the
 //! assertion follows [`should_hold`], re-evaluated by
 //! [`AppState::reconcile_keep_awake`] whenever one of its inputs changes.
+//!
+//! Child processes: one [`ProcessManager`] for the app's lifetime, shared
+//! by every runtime, so an endpoint restart keeps children running. Stop
+//! all traffic leaves them alone; Quit stops them alongside the tunnel.
+//! It gets the bundled [`Runtimes`] resolved at startup.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use mcpwarp_core::auth::{AuthConfig, AuthManager, AuthStatus, KeyringStore};
-use mcpwarp_core::config::{AppConfig, ConfigError};
+use mcpwarp_core::config::{AppConfig, ConfigError, Target};
 use mcpwarp_core::engine::{
     EngineHandle, EngineOptions, ServerState, ServerView, TunnelState, WsMixerConnector,
 };
 use mcpwarp_core::logs::LogBook;
+use mcpwarp_core::processes::{
+    Dirs, KeychainSecrets, PackageRef, ProcessLauncher, ProcessManager, Runtimes,
+};
 use mcpwarp_core::relay::RelayConfig;
 use mcpwarp_core::settings::Endpoints;
 use serde::Serialize;
@@ -38,6 +47,7 @@ use crate::awake::{Awake, should_hold};
 use crate::events::{self, AuthChanged, FlowOutcome};
 use crate::tray::Tray;
 
+const TOO_NEW: &str = "This settings file was made by a newer mcpwarp.";
 const KEEP_AWAKE_FAILED: &str = "Couldn't keep this computer awake on this system.";
 const TRAFFIC_STOP_UNSAVED: &str = "Traffic stopped, but the setting can't be saved because the settings file couldn't be read. It will start again next launch.";
 
@@ -58,6 +68,12 @@ pub struct Runtime {
 pub struct AppState {
     rt: RwLock<Arc<Runtime>>,
     logs: LogBook,
+    processes: ProcessManager,
+    /// The bundled Node.js and uv, resolved once at startup.
+    runtimes: Runtimes,
+    /// Serialises add / remove / set-env, which pair keychain and config
+    /// writes for one name.
+    servers_lock: tokio::sync::Mutex<()>,
     config_path: PathBuf,
     config: tokio::sync::Mutex<AppConfig>,
     /// The config existed but couldn't be read, so saving would overwrite
@@ -83,6 +99,22 @@ pub struct AppSnapshot {
     pub servers: Vec<ServerView>,
     pub notices: Vec<String>,
     pub keep_awake: KeepAwakeView,
+    pub features: Features,
+}
+
+/// What this build or setup turns on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Features {
+    /// The developer-only "Custom command" source: `MCPWARP_DEV=1` or
+    /// `dev_custom_command` in `config.json`.
+    pub dev_custom_command: bool,
+    /// Both bundled runtimes (Node.js and uv) are in this copy.
+    pub runtimes: bool,
+}
+
+/// `MCPWARP_DEV=1` (or `true`) forces developer features on.
+pub fn dev_env(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim(), "1" | "true"))
 }
 
 /// The keep-awake setting and whether the assertion is held right now.
@@ -150,11 +182,31 @@ impl AppState {
     /// Loads the config and builds the first runtime. Must run inside the
     /// async runtime. Credentials are loaded later (see [`Self::boot`]) so
     /// a keychain prompt cannot block window creation.
-    pub fn new(app: &AppHandle, config_path: PathBuf) -> Result<Self, String> {
+    pub fn new(
+        app: &AppHandle,
+        config_path: PathBuf,
+        data_dir: PathBuf,
+        cache_dir: PathBuf,
+        runtimes: Runtimes,
+    ) -> Result<Self, String> {
         let (config, notice, config_read_failed) = load_config(&config_path);
         let endpoints = effective_endpoints(config.endpoints.as_ref());
         let logs = LogBook::default();
+        // Sweeps children a previous run left behind before any start.
+        let processes = ProcessManager::new(
+            Arc::new(ProcessLauncher::default()),
+            Dirs {
+                run: data_dir.join("run"),
+                servers: data_dir.join("servers"),
+                data: data_dir,
+                cache: cache_dir,
+            },
+            Arc::new(KeychainSecrets::new(KeyringStore)),
+            logs.clone(),
+        )
+        .with_runtimes(runtimes.clone());
         let auth = new_auth(&endpoints)?;
+        let referenced = packages_of(&config.servers);
         let rt = spawn_runtime(
             app,
             endpoints,
@@ -162,10 +214,14 @@ impl AppState {
             config.servers.clone(),
             config.traffic_stopped,
             logs.clone(),
+            processes.clone(),
         );
         let state = Self {
             rt: RwLock::new(Arc::new(rt)),
             logs,
+            processes,
+            runtimes,
+            servers_lock: tokio::sync::Mutex::new(()),
             config_path,
             config: tokio::sync::Mutex::new(config),
             config_read_failed,
@@ -178,14 +234,87 @@ impl AppState {
             shut_down: AtomicBool::new(false),
             awake: Awake::new(),
         };
+        // A config moved aside or from a newer app: its servers aren't
+        // known, so their installs must not be collected.
+        let config_trusted = notice.is_none();
         if let Some(n) = notice {
             state.notify(app, n);
+        }
+        tauri::async_runtime::spawn(forward_progress(app.clone(), state.processes.clone()));
+        // Installs left by servers removed while mcpwarp wasn't running.
+        if config_trusted {
+            let pm = state.processes.clone();
+            tauri::async_runtime::spawn(async move {
+                pm.gc_installs(referenced).await;
+            });
         }
         Ok(state)
     }
 
+    /// Removes package installs no saved server uses, in the background.
+    pub fn collect_installs(&self) {
+        let referenced = packages_of(
+            &self
+                .rt()
+                .engine
+                .list()
+                .iter()
+                .map(|s| s.config())
+                .collect::<Vec<_>>(),
+        );
+        let pm = self.processes.clone();
+        tauri::async_runtime::spawn(async move {
+            pm.gc_installs(referenced).await;
+        });
+    }
+
     pub fn rt(&self) -> Arc<Runtime> {
         self.rt.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn processes(&self) -> &ProcessManager {
+        &self.processes
+    }
+
+    pub fn runtimes(&self) -> &Runtimes {
+        &self.runtimes
+    }
+
+    pub async fn servers_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.servers_lock.lock().await
+    }
+
+    /// Replaces a server's env values in the keychain; empty deletes them.
+    pub async fn save_env(&self, name: &str, env: &BTreeMap<String, String>) -> Result<(), String> {
+        let secrets = self.processes.secrets().clone();
+        let (name, env) = (name.to_owned(), env.clone());
+        tauri::async_runtime::spawn_blocking(move || secrets.save_env(&name, &env))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| {
+                tracing::warn!(error = %e, "saving server settings");
+                crate::errors::secrets(&e)
+            })
+    }
+
+    pub async fn load_env(&self, name: &str) -> Result<BTreeMap<String, String>, String> {
+        let secrets = self.processes.secrets().clone();
+        let name = name.to_owned();
+        tauri::async_runtime::spawn_blocking(move || secrets.load_env(&name))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| {
+                tracing::warn!(error = %e, "reading server settings");
+                crate::errors::secrets(&e)
+            })
+    }
+
+    pub async fn features(&self) -> Features {
+        let flag = self.config.lock().await.dev_custom_command;
+        Features {
+            dev_custom_command: flag || dev_env(std::env::var("MCPWARP_DEV").ok().as_deref()),
+            runtimes: self.runtimes.complete(),
+        }
     }
 
     /// Held by every command that changes state, so a runtime restart
@@ -215,12 +344,14 @@ impl AppState {
         }
         let engine = rt.engine.snapshot();
         let keep_awake = self.keep_awake().await;
+        let features = self.features().await;
         AppSnapshot {
             auth: rt.auth.status(),
             tunnel: engine.tunnel,
             servers: engine.servers,
             notices: std::mem::take(&mut *self.notices.lock().unwrap_or_else(|e| e.into_inner())),
             keep_awake,
+            features,
         }
     }
 
@@ -570,6 +701,7 @@ impl AppState {
             servers,
             traffic_stopped,
             self.logs.clone(),
+            self.processes.clone(),
         ));
         *self.rt.write().unwrap_or_else(|e| e.into_inner()) = rt.clone();
         tracing::info!("runtime restarted with new endpoints");
@@ -612,9 +744,22 @@ impl AppState {
                     let _cfg = self.config.lock().await;
                     self.awake.release().await;
                 }
-                match tokio::time::timeout(SHUTDOWN_TIMEOUT, rt.engine.shutdown()).await {
-                    Ok(_) => tracing::info!("tunnel closed"),
-                    Err(_) => tracing::warn!("tunnel did not close within {SHUTDOWN_TIMEOUT:?}"),
+                // A package test (its installer or its child) stops too;
+                // the manager's shutdown waits for it inside the bound.
+                self.processes.cancel_tests();
+                // The tunnel and the children go at the same time, in one
+                // bound.
+                let both = async { tokio::join!(rt.engine.shutdown(), self.processes.shutdown()) };
+                match tokio::time::timeout(SHUTDOWN_TIMEOUT, both).await {
+                    Ok(_) => tracing::info!("tunnel closed and servers stopped"),
+                    Err(_) => {
+                        // Out of time: kill what is left now, by pidfile.
+                        let killed = self.processes.kill_leftovers();
+                        tracing::warn!(
+                            ?killed,
+                            "tunnel or servers did not stop within {SHUTDOWN_TIMEOUT:?}"
+                        );
+                    }
                 }
                 self.shut_down.store(true, Ordering::SeqCst);
             })
@@ -713,6 +858,16 @@ fn load_config(path: &Path) -> (AppConfig, Option<String>, bool) {
             };
             (AppConfig::default(), Some(notice), still_in_place)
         }
+        Err(e @ ConfigError::TooNew(_)) => {
+            tracing::error!(error = %e, path = %path.display(), "config from a newer app");
+            (
+                AppConfig::default(),
+                Some(format!(
+                    "{TOO_NEW} Changes won't be saved until you update mcpwarp."
+                )),
+                true,
+            )
+        }
         Err(e) => {
             tracing::error!(error = %e, path = %path.display(), "could not read config");
             (
@@ -733,6 +888,7 @@ fn spawn_runtime(
     servers: Vec<mcpwarp_core::config::ServerConfig>,
     traffic_stopped: bool,
     logs: LogBook,
+    processes: ProcessManager,
 ) -> Runtime {
     let connector = WsMixerConnector {
         url: endpoints.connect_url.clone(),
@@ -745,6 +901,7 @@ fn spawn_runtime(
         relay: RelayConfig::default(),
         logs,
         traffic_stopped,
+        processes: Some(processes),
     });
     let forwarder = tauri::async_runtime::spawn(forward(app.clone(), auth.clone(), engine.clone()));
     Runtime {
@@ -818,6 +975,40 @@ async fn forward(app: AppHandle, auth: AuthManager, engine: EngineHandle) {
     }
 }
 
+/// The package installs `servers` run from.
+fn packages_of(servers: &[mcpwarp_core::config::ServerConfig]) -> Vec<PackageRef> {
+    servers
+        .iter()
+        .filter_map(|s| match &s.target {
+            Target::Package {
+                registry,
+                package,
+                version,
+                ..
+            } => Some(PackageRef {
+                registry: *registry,
+                package: package.clone(),
+                version: version.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `package:progress`, for the app's lifetime: the manager outlives runtimes.
+async fn forward_progress(app: AppHandle, processes: ProcessManager) {
+    let mut rx = processes.subscribe_progress();
+    loop {
+        match rx.recv().await {
+            Ok(p) => {
+                let _ = app.emit(events::PACKAGE_PROGRESS, p);
+            }
+            Err(RecvError::Lagged(n)) => tracing::debug!(n, "progress forwarder lagged"),
+            Err(RecvError::Closed) => break,
+        }
+    }
+}
+
 /// Emits the end of a device flow.
 pub fn emit_flow(app: &AppHandle, status: AuthStatus, outcome: FlowOutcome) {
     let _ = app.emit(
@@ -883,6 +1074,21 @@ mod tests {
         assert!(notice.contains("won't be saved until you restart"));
     }
 
+    #[test]
+    fn a_file_from_a_newer_app_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = br#"{"version":3,"servers":[{"name":"x","target":{"type":"teleport"}}]}"#;
+        std::fs::write(&path, original).unwrap();
+        let (cfg, notice, read_failed) = load_config(&path);
+        assert_eq!(cfg, AppConfig::default());
+        assert!(read_failed, "saves are refused");
+        assert!(notice.unwrap().starts_with(TOO_NEW));
+        assert!(asides(dir.path()).is_empty(), "not moved aside");
+        assert!(write_config(&path, &cfg, read_failed, "servers").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
     #[cfg(unix)]
     #[test]
     fn saves_are_refused_after_a_read_error() {
@@ -927,6 +1133,23 @@ mod tests {
         assert_eq!(next.auth_url, Endpoints::default().auth_url);
         assert_eq!(apply_edit(Some(&dev), None), None);
         assert_eq!(apply_edit(None, Some(UrlEdit::default())), None);
+    }
+
+    #[test]
+    fn dev_flag_from_the_environment() {
+        assert!(dev_env(Some("1")));
+        assert!(dev_env(Some("true")));
+        assert!(!dev_env(Some("0")));
+        assert!(!dev_env(Some("")));
+        assert!(!dev_env(None));
+        assert_eq!(
+            serde_json::to_value(Features {
+                dev_custom_command: true,
+                runtimes: false,
+            })
+            .unwrap(),
+            serde_json::json!({"dev_custom_command": true, "runtimes": false})
+        );
     }
 
     #[test]

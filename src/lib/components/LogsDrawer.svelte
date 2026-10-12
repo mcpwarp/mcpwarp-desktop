@@ -16,7 +16,9 @@
   let stick = $state(true);
 
   const lines = $derived(app.logs[name] ?? []);
-  const text = $derived(lines.map((l) => `${time(l.ts)}  ${l.line}`).join("\n"));
+  const text = $derived(
+    lines.map((l) => `${time(l.ts)}  ${l.source === "app" ? "" : `[${l.source}] `}${l.line}`).join("\n"),
+  );
 
   $effect(() => {
     app.loadLogs(name);
@@ -73,7 +75,11 @@
   </header>
   <div class="log selectable" bind:this={scroller} {onscroll}>
     {#each lines as l (l.seq)}
-      <div class="ln"><span class="ts">{time(l.ts)}</span><span class="msg">{l.line}</span></div>
+      <div class="ln {l.source}">
+        <span class="ts">{time(l.ts)}</span>
+        {#if l.source !== "app"}<span class="src" title="From the server's {l.source}">{l.source}</span>{/if}
+        <span class="msg">{l.line}</span>
+      </div>
     {:else}
       <p class="none">Nothing yet. Requests to this server show up here as they happen.</p>
     {/each}
@@ -152,6 +158,26 @@
   .msg {
     white-space: pre-wrap;
     word-break: break-word;
+  }
+  /* mcpwarp's own lines read normally; the server's output is dimmed and tagged. */
+  .ln.app .msg {
+    font-family: var(--font-body);
+    font-size: 12.5px;
+  }
+  .ln.stderr .msg,
+  .ln.stdout .msg {
+    color: var(--ink-2);
+  }
+  .src {
+    flex: none;
+    width: 6ch;
+    color: var(--muted);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .ln.stderr .src {
+    color: color-mix(in srgb, var(--bad) 70%, var(--muted));
   }
   .none {
     padding: 18px;

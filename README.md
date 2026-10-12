@@ -1,5 +1,7 @@
 # mcpwarp desktop
 
+[![ci](https://github.com/mcpwarp/mcpwarp-desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/mcpwarp/mcpwarp-desktop/actions/workflows/ci.yml)
+
 Desktop app that gives local MCP servers a public, OAuth-protected URL
 through the mcpwarp tunnel. Tauri 2 + Svelte 5, Rust core in-process.
 See `docs/ARCHITECTURE.md` for the design.

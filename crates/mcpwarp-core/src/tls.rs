@@ -16,7 +16,16 @@ pub(crate) fn client_config() -> Result<rustls::ClientConfig, rustls::Error> {
 
 /// A reqwest client on [`client_config`].
 pub(crate) fn http_client() -> Result<reqwest::Client, reqwest::Error> {
-    let builder = reqwest::Client::builder()
+    build(reqwest::Client::builder())
+}
+
+/// For loopback endpoints (the bridge): never through the user's proxy.
+pub(crate) fn loopback_client() -> Result<reqwest::Client, reqwest::Error> {
+    build(reqwest::Client::builder().no_proxy())
+}
+
+fn build(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, reqwest::Error> {
+    let builder = builder
         .user_agent(concat!("mcpwarp-desktop/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30));

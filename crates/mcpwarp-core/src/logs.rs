@@ -10,6 +10,19 @@ use tokio::sync::broadcast;
 /// Lines kept per server.
 pub const LOG_CAPACITY: usize = 500;
 
+/// Who wrote a line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogSource {
+    /// mcpwarp itself: requests, lifecycle.
+    #[default]
+    App,
+    /// The server process's stderr.
+    Stderr,
+    /// The server process's stdout: non-MCP output and MCP log messages.
+    Stdout,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LogLine {
     /// Increases by one per line across all servers, so a reader can merge
@@ -19,6 +32,7 @@ pub struct LogLine {
     /// Unix milliseconds.
     pub ts: u64,
     pub line: String,
+    pub source: LogSource,
 }
 
 #[derive(Default)]
@@ -52,8 +66,12 @@ impl LogBook {
     }
 
     pub fn push(&self, name: &str, line: impl Into<String>) {
+        self.push_from(name, LogSource::App, line);
+    }
+
+    pub fn push_from(&self, name: &str, source: LogSource, line: impl Into<String>) {
         let line = line.into();
-        tracing::debug!(server = name, "{}", line);
+        tracing::debug!(server = name, ?source, "{}", line);
         let mut book = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         book.next_seq += 1;
         let entry = LogLine {
@@ -64,6 +82,7 @@ impl LogBook {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or_default(),
             line,
+            source,
         };
         let buf = book.lines.entry(name.to_owned()).or_default();
         if buf.len() == self.capacity {
@@ -104,7 +123,12 @@ mod tests {
         for i in 0..5 {
             book.push("a", format!("l{i}"));
         }
-        book.push("b", "other");
+        book.push_from("b", LogSource::Stderr, "other");
+        assert_eq!(book.lines("b")[0].source, LogSource::Stderr);
+        assert_eq!(
+            serde_json::to_value(&book.lines("b")[0]).unwrap()["source"],
+            "stderr"
+        );
         let lines: Vec<String> = book.lines("a").into_iter().map(|l| l.line).collect();
         assert_eq!(lines, ["l2", "l3", "l4"]);
         let seqs: Vec<u64> = book.lines("a").into_iter().map(|l| l.seq).collect();

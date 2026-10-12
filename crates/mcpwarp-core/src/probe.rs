@@ -166,13 +166,7 @@ pub(crate) async fn probe_with(client: &reqwest::Client, url: &str) -> ProbeResu
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let message = if content_type.starts_with("text/event-stream") {
-        first_sse_message(resp).await
-    } else {
-        read_capped(resp)
-            .await
-            .and_then(|b| serde_json::from_slice(&b).ok())
-    };
+    let message = read_message(resp, &content_type).await;
 
     let result = match message.as_ref().and_then(server_info) {
         Some(info) => ProbeResult::Ok(info),
@@ -222,20 +216,42 @@ fn server_info(msg: &Value) -> Option<McpServerInfo> {
     })
 }
 
-async fn read_capped(mut resp: reqwest::Response) -> Option<Vec<u8>> {
+/// The whole body, or `None` past `cap` bytes.
+pub(crate) async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     while let Ok(Some(chunk)) = resp.chunk().await {
         buf.extend_from_slice(&chunk);
-        if buf.len() > MAX_PROBE_BODY {
+        if buf.len() > cap {
             return None;
         }
     }
     Some(buf)
 }
 
-/// The first `data:` event that parses as JSON-RPC.
-async fn first_sse_message(mut resp: reqwest::Response) -> Option<Value> {
+/// The JSON-RPC message in a response body, plain JSON or SSE.
+async fn read_message(resp: reqwest::Response, content_type: &str) -> Option<Value> {
+    read_message_capped(resp, content_type, MAX_PROBE_BODY).await
+}
+
+async fn read_message_capped(
+    resp: reqwest::Response,
+    content_type: &str,
+    cap: usize,
+) -> Option<Value> {
+    if content_type.starts_with("text/event-stream") {
+        sse_response(resp, cap).await
+    } else {
+        read_capped(resp, cap)
+            .await
+            .and_then(|b| serde_json::from_slice(&b).ok())
+    }
+}
+
+/// The first `data:` event that is a JSON-RPC response (a result or an
+/// error); notifications and requests sent before it are skipped.
+async fn sse_response(mut resp: reqwest::Response, cap: usize) -> Option<Value> {
     let mut buf = String::new();
+    let mut seen = 0usize;
     loop {
         while let Some(end) = buf.find("\n\n").or_else(|| buf.find("\r\n\r\n")) {
             let event: String = buf.drain(..end).collect();
@@ -247,16 +263,262 @@ async fn first_sse_message(mut resp: reqwest::Response) -> Option<Value> {
             buf = buf.trim_start_matches(['\r', '\n']).to_owned();
             if let Ok(v) = serde_json::from_str::<Value>(&data.join("\n"))
                 && v.get("jsonrpc").is_some()
+                && (v.get("result").is_some() || v.get("error").is_some())
             {
                 return Some(v);
             }
         }
         let chunk = resp.chunk().await.ok()??;
+        seen += chunk.len();
         buf.push_str(&String::from_utf8_lossy(&chunk));
-        if buf.len() > MAX_PROBE_BODY {
+        if seen > cap {
             return None;
         }
     }
+}
+
+/// How long [`probe_tools`] waits for each answer.
+#[derive(Clone, Copy, Debug)]
+pub struct ToolsTimeouts {
+    /// For the `initialize` result. The package test uses its own, shorter
+    /// `processes::package_test::HELLO_TIMEOUT`.
+    pub hello: Duration,
+    /// For each `tools/list` page.
+    pub list: Duration,
+}
+
+impl Default for ToolsTimeouts {
+    fn default() -> Self {
+        Self {
+            hello: Duration::from_secs(60),
+            list: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Where [`probe_tools`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolsPhase {
+    /// `initialize`.
+    Hello,
+    /// `tools/list`.
+    Listing,
+}
+
+/// What a server offers, from [`probe_tools`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ToolsInfo {
+    pub info: McpServerInfo,
+    pub tools: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolsError {
+    /// It answered, but not like an MCP server.
+    NotMcp {
+        detail: String,
+    },
+    /// Nothing answered.
+    Unreachable {
+        detail: String,
+    },
+    Timeout {
+        phase: ToolsPhase,
+    },
+}
+
+/// `tools/list` pages followed through `nextCursor`, at most.
+pub const MAX_TOOL_PAGES: usize = 10;
+/// A tool list can be large (schemas); this is per page.
+const MAX_TOOLS_BODY: usize = 8 * 1024 * 1024;
+
+/// `initialize`, `notifications/initialized`, `tools/list` (following
+/// `nextCursor`, at most [`MAX_TOOL_PAGES`] pages), then `DELETE` of the
+/// session. For the package test step, through the bridge's loopback
+/// endpoint. `on_phase` is told before each step.
+pub async fn probe_tools(
+    url: &str,
+    timeouts: ToolsTimeouts,
+    mut on_phase: impl FnMut(ToolsPhase),
+) -> Result<ToolsInfo, ToolsError> {
+    let client = crate::tls::loopback_client().map_err(|e| ToolsError::Unreachable {
+        detail: e.to_string(),
+    })?;
+    on_phase(ToolsPhase::Hello);
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": PROBE_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "mcpwarp-desktop", "version": env!("CARGO_PKG_VERSION")},
+        },
+    });
+    let (session, msg) = rpc(&client, url, &init, None, timeouts.hello, MAX_PROBE_BODY)
+        .await
+        .map_err(|e| e.into_tools(ToolsPhase::Hello))?;
+    let info = match msg.as_ref().and_then(server_info) {
+        Some(i) => i,
+        None => {
+            return Err(ToolsError::NotMcp {
+                detail: match msg {
+                    Some(m) if m.get("error").is_some() => {
+                        format!("JSON-RPC error: {}", m["error"])
+                    }
+                    Some(_) => "unexpected answer to initialize".into(),
+                    None => "no JSON-RPC answer to initialize".into(),
+                },
+            });
+        }
+    };
+    let result = list_tools(&client, url, session.as_deref(), timeouts, &mut on_phase).await;
+    if let Some(id) = session {
+        let _ = client
+            .delete(url)
+            .timeout(Duration::from_secs(2))
+            .header("mcp-session-id", id)
+            .send()
+            .await;
+    }
+    result.map(|tools| ToolsInfo { info, tools })
+}
+
+async fn list_tools(
+    client: &reqwest::Client,
+    url: &str,
+    session: Option<&str>,
+    timeouts: ToolsTimeouts,
+    on_phase: &mut impl FnMut(ToolsPhase),
+) -> Result<Vec<String>, ToolsError> {
+    let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    // Best effort: a 202 with no body, nothing to read.
+    let mut req = client
+        .post(url)
+        .timeout(timeouts.list)
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .body(initialized.to_string());
+    if let Some(s) = session {
+        req = req.header("mcp-session-id", s);
+    }
+    let _ = req.send().await;
+    on_phase(ToolsPhase::Listing);
+    let mut tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    for page in 0..MAX_TOOL_PAGES {
+        let mut params = json!({});
+        if let Some(c) = &cursor {
+            params["cursor"] = json!(c);
+        }
+        let body =
+            json!({"jsonrpc": "2.0", "id": 2 + page, "method": "tools/list", "params": params});
+        let (_, msg) = rpc(client, url, &body, session, timeouts.list, MAX_TOOLS_BODY)
+            .await
+            .map_err(|e| e.into_tools(ToolsPhase::Listing))?;
+        let Some(result) = msg.as_ref().and_then(|m| m.get("result")) else {
+            return Err(ToolsError::NotMcp {
+                detail: match msg {
+                    Some(m) if m.get("error").is_some() => {
+                        format!("JSON-RPC error: {}", m["error"])
+                    }
+                    _ => "no answer to tools/list".into(),
+                },
+            });
+        };
+        let Some(list) = result.get("tools").and_then(Value::as_array) else {
+            return Err(ToolsError::NotMcp {
+                detail: "tools/list answered without a tool list".into(),
+            });
+        };
+        tools.extend(
+            list.iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                .map(str::to_owned),
+        );
+        cursor = result
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(tools)
+}
+
+enum RpcError {
+    Timeout,
+    Http(String),
+    Status(u16),
+}
+
+impl RpcError {
+    fn into_tools(self, phase: ToolsPhase) -> ToolsError {
+        match self {
+            Self::Timeout => ToolsError::Timeout { phase },
+            Self::Http(detail) => ToolsError::Unreachable { detail },
+            Self::Status(s) => ToolsError::NotMcp {
+                detail: format!("HTTP {s}"),
+            },
+        }
+    }
+}
+
+/// One JSON-RPC request; the session id from the response headers and
+/// the response message.
+async fn rpc(
+    client: &reqwest::Client,
+    url: &str,
+    body: &Value,
+    session: Option<&str>,
+    timeout: Duration,
+    cap: usize,
+) -> Result<(Option<String>, Option<Value>), RpcError> {
+    // reqwest's own timeout a little later than ours, so a stream that's
+    // still pinging at the deadline reads as a timeout below, not as a
+    // body that ended without an answer.
+    let mut req = client
+        .post(url)
+        .timeout(timeout + Duration::from_secs(5))
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .body(body.to_string());
+    if let Some(s) = session {
+        req = req.header("mcp-session-id", s);
+    }
+    let send = async {
+        let resp = req.send().await.map_err(|e| {
+            if e.is_timeout() {
+                RpcError::Timeout
+            } else {
+                RpcError::Http(error_chain(&e))
+            }
+        })?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(RpcError::Status(status));
+        }
+        let session = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        Ok((session, read_message_capped(resp, &content_type, cap).await))
+    };
+    // The client's timeout also covers the body, but a stream that keeps
+    // sending pings must not outlive it either.
+    tokio::time::timeout(timeout, send)
+        .await
+        .unwrap_or(Err(RpcError::Timeout))
 }
 
 fn error_chain(e: &dyn std::error::Error) -> String {

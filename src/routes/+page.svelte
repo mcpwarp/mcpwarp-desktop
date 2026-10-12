@@ -9,10 +9,13 @@
   import AddServerSheet from "$lib/components/AddServerSheet.svelte";
   import SettingsSheet from "$lib/components/SettingsSheet.svelte";
   import LogsDrawer from "$lib/components/LogsDrawer.svelte";
+  import ServerSettingsSheet from "$lib/components/ServerSettingsSheet.svelte";
 
   /** The Add server sheet, and the step it opens on. */
-  let adding = $state<"choose" | "form" | null>(null);
+  let adding = $state<"choose" | "form" | "command" | "package" | null>(null);
   let settingsOpen = $state(false);
+  /** The server whose Settings (env values) sheet is open. */
+  let serverSettings = $state<string | null>(null);
   let logsFor = $state<string | null>(null);
   let logsReturn = $state<HTMLElement | undefined>();
   let failed = $state<string | null>(null);
@@ -21,20 +24,24 @@
     app.init().catch((e) => (failed = String(e)));
   });
 
-  // A server removed elsewhere closes its logs.
+  // A server removed elsewhere closes its logs and settings.
   $effect(() => {
     if (logsFor && !app.serverNames.includes(logsFor)) logsFor = null;
+    if (serverSettings && !app.serverNames.includes(serverSettings)) serverSettings = null;
   });
   // Signing out closes whatever was open.
   $effect(() => {
     if (app.needsSignIn) {
       adding = null;
       logsFor = null;
+      serverSettings = null;
     }
   });
+
+  const settingsServer = $derived(app.servers.find((s) => s.name === serverSettings) ?? null);
 </script>
 
-<div class="app" inert={adding !== null || settingsOpen || logsFor !== null}>
+<div class="app" inert={adding !== null || settingsOpen || logsFor !== null || serverSettings !== null}>
   <div class="content">
     {#each app.banners as b (b)}
       <div class="banner" role="alert">
@@ -49,7 +56,11 @@
     {:else if app.needsSignIn}
       <SignIn />
     {:else if app.servers.length === 0}
-      <EmptyState onadd={() => (adding = "form")} />
+      <EmptyState
+        onadd={() => (adding = "form")}
+        onpackage={() => (adding = "package")}
+        oncommand={() => (adding = "command")}
+      />
     {:else}
       <main class="list" in:fade={{ duration: 140 }}>
         <header class="top">
@@ -67,6 +78,7 @@
                 logsReturn = el;
                 logsFor = n;
               }}
+              onsettings={(n) => (serverSettings = n)}
             />
           {/each}
         </ul>
@@ -94,6 +106,9 @@
 {/if}
 {#if logsFor}
   <LogsDrawer name={logsFor} returnFocus={logsReturn} onclose={() => (logsFor = null)} />
+{/if}
+{#if settingsServer}
+  <ServerSettingsSheet server={settingsServer} onclose={() => (serverSettings = null)} />
 {/if}
 
 <style>

@@ -2,11 +2,19 @@
 //! Every command returns a user-readable error string. Commands that change
 //! state hold [`AppState::guard`] for their whole run.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use mcpwarp_core::auth::AuthStatus;
-use mcpwarp_core::config::{ServerConfig, Target};
-use mcpwarp_core::engine::{ServerView, TunnelState};
+use mcpwarp_core::config::{
+    Registry, ServerConfig, Target, exact_version, valid_env_name, valid_package_name,
+};
+use mcpwarp_core::engine::{EngineError, ServerView, TunnelState};
 use mcpwarp_core::logs::LogLine;
 use mcpwarp_core::probe::{self, Discovery, ProbeResult};
+use mcpwarp_core::processes::packages::input::{self, Parsed};
+use mcpwarp_core::processes::packages::{NO_RUNTIME, registry};
+use mcpwarp_core::processes::{Lookup, PackageTestResult, SecretStore, Suggestion, TestSpec};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -15,7 +23,10 @@ use tauri_plugin_opener::OpenerExt;
 use crate::errors;
 use crate::events::FlowOutcome;
 use crate::normalize;
-use crate::state::{AppSnapshot, AppState, KeepAwakeView, SettingsView, UrlEdit, emit_flow};
+use crate::runtimes::RuntimesStatus;
+use crate::state::{
+    AppSnapshot, AppState, Features, KeepAwakeView, SettingsView, UrlEdit, emit_flow,
+};
 
 type Res<T> = Result<T, String>;
 
@@ -28,19 +39,247 @@ pub struct DeviceFlowView {
 }
 
 /// What `server_add` accepts. The URL may be anything `normalize::local_url`
-/// understands (a port, `host:port`, a full URL).
-#[derive(Clone, Debug, Deserialize)]
+/// understands (a port, `host:port`, a full URL). A custom command's or a
+/// package's env values go to the keychain, their names to the config.
+#[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum TargetInput {
-    Http { url: String },
+    Http {
+        url: String,
+    },
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// `version` left out (or a tag) is resolved to the latest exact one
+    /// before saving.
+    Package(PackageInput),
+}
+
+/// A package as the form describes it: `server_add`'s package target and
+/// `package_test`'s spec.
+#[derive(Clone, Deserialize)]
+pub struct PackageInput {
+    pub registry: Registry,
+    pub package: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// `package_test` only: install, don't start (Add without a test).
+    #[serde(default)]
+    pub install_only: bool,
+}
+
+impl std::fmt::Debug for PackageInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Package")
+            .field("registry", &self.registry)
+            .field("package", &self.package)
+            .field("version", &self.version)
+            .field("command", &self.command)
+            .field("args", &self.args.len())
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("cwd", &self.cwd)
+            .finish()
+    }
+}
+
+/// Env values and arguments may hold secrets: only names and counts show.
+impl std::fmt::Debug for TargetInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http { url } => f.debug_struct("Http").field("url", url).finish(),
+            Self::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => f
+                .debug_struct("Stdio")
+                .field("command", command)
+                .field("args", &args.len())
+                .field("env", &env.keys().collect::<Vec<_>>())
+                .field("cwd", cwd)
+                .finish(),
+            Self::Package(p) => p.fmt(f),
+        }
+    }
+}
+
+fn env_values(env: BTreeMap<String, String>) -> Res<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for (k, v) in env {
+        let k = k.trim().to_owned();
+        if !valid_env_name(&k) {
+            return Err(bad_env_name(&k));
+        }
+        values.insert(k, v);
+    }
+    Ok(values)
+}
+
+fn working_folder(cwd: Option<&str>) -> Res<Option<std::path::PathBuf>> {
+    match cwd.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) if std::path::Path::new(c).is_absolute() => Ok(Some(c.into())),
+        Some(_) => Err("The working folder must be a full path.".into()),
+        None => Ok(None),
+    }
+}
+
+fn trimmed(s: Option<String>) -> Option<String> {
+    s.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+impl PackageInput {
+    fn checked_package(&self) -> Res<String> {
+        let package = self.package.trim().to_owned();
+        if package.is_empty() {
+            return Err("Enter the package name.".into());
+        }
+        if !valid_package_name(self.registry, &package) {
+            return Err(format!(
+                "“{package}” isn't a {} package name.",
+                registry_label(self.registry)
+            ));
+        }
+        Ok(package)
+    }
+
+    /// The test step's spec.
+    fn into_test_spec(self) -> Res<TestSpec> {
+        Ok(TestSpec {
+            registry: Some(self.registry),
+            package: self.checked_package()?,
+            version: trimmed(self.version),
+            command: trimmed(self.command),
+            env: env_values(self.env)?,
+            cwd: working_folder(self.cwd.as_deref())?,
+            args: self.args,
+            install_only: self.install_only,
+        })
+    }
+
+    /// The target to save (with `version` resolved by the caller) and the
+    /// env values for the keychain.
+    fn into_target(self, version: String) -> Res<(Target, BTreeMap<String, String>)> {
+        let package = self.checked_package()?;
+        let values = env_values(self.env)?;
+        let cwd = working_folder(self.cwd.as_deref())?;
+        Ok((
+            Target::Package {
+                registry: self.registry,
+                package,
+                version,
+                command: trimmed(self.command),
+                args: self.args,
+                env_keys: values.keys().cloned().collect(),
+                cwd,
+            },
+            values,
+        ))
+    }
+}
+
+fn registry_label(r: Registry) -> &'static str {
+    match r {
+        Registry::Npm => "npm",
+        Registry::Pypi => "PyPI",
+    }
+}
+
+/// The exact version to save: the one asked for if it's exact, else the
+/// registry's latest (`latest(registry, package)` asks it). Returns the
+/// registry's spelling of the name too.
+async fn resolve_version<F, Fut>(p: &PackageInput, latest: F) -> Res<(String, String)>
+where
+    F: FnOnce(Registry, String) -> Fut,
+    Fut: std::future::Future<Output = Lookup>,
+{
+    let package = p.checked_package()?;
+    if let Some(v) = p.version.as_deref().map(str::trim)
+        && exact_version(p.registry, v)
+    {
+        return Ok((package, v.to_owned()));
+    }
+    match latest(p.registry, package).await {
+        Lookup::Found(f) => Ok((f.package, f.version)),
+        Lookup::Missing(m) => Err(m.detail),
+    }
+}
+
+/// Deletes a removed server's env values. Every target but a plain URL may
+/// have some, including one from a newer app (`Unknown`). Returns whether
+/// it looked.
+pub(crate) async fn forget_env(
+    secrets: Arc<dyn SecretStore>,
+    name: &str,
+    target: &Target,
+) -> Res<bool> {
+    if matches!(target, Target::Http { .. }) {
+        return Ok(false);
+    }
+    let name = name.to_owned();
+    tauri::async_runtime::spawn_blocking(move || secrets.save_env(&name, &BTreeMap::new()))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| errors::secrets(&e))?;
+    Ok(true)
+}
+
+fn bad_env_name(name: &str) -> String {
+    format!("“{name}” can't be used as a setting name. Use letters, numbers and _.")
 }
 
 impl TargetInput {
-    pub fn into_target(self) -> Res<Target> {
+    /// The target to save and the env values for the keychain.
+    pub fn into_target(self) -> Res<(Target, BTreeMap<String, String>)> {
         match self {
-            Self::Http { url } => Ok(Target::Http {
-                url: normalize::local_url(&url)?,
-            }),
+            Self::Http { url } => Ok((
+                Target::Http {
+                    url: normalize::local_url(&url)?,
+                },
+                BTreeMap::new(),
+            )),
+            Self::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => {
+                let command = command.trim().to_owned();
+                if command.is_empty() {
+                    return Err("Enter the command to run.".into());
+                }
+                let values = env_values(env)?;
+                let cwd = working_folder(cwd.as_deref())?;
+                Ok((
+                    Target::Stdio {
+                        command,
+                        args,
+                        env_keys: values.keys().cloned().collect(),
+                        cwd,
+                    },
+                    values,
+                ))
+            }
+            Self::Package(p) => {
+                let version = trimmed(p.version.clone())
+                    .filter(|v| exact_version(p.registry, v))
+                    .ok_or("Choose a version first.")?;
+                p.into_target(version)
+            }
         }
     }
 }
@@ -143,22 +382,68 @@ pub async fn snapshot(state: State<'_, AppState>) -> Res<AppSnapshot> {
 }
 
 /// If saving fails after the engine changed, the change is undone so the
-/// app and `config.json` agree.
+/// app and `config.json` agree. Env values are written to the keychain
+/// first and deleted again if the add doesn't stick.
 #[tauri::command]
 pub async fn server_add(state: State<'_, AppState>, name: String, target: TargetInput) -> Res<()> {
+    // Resolved before taking any lock: it may ask the registry.
+    let target = match target {
+        TargetInput::Package(mut p) => {
+            if !state.features().await.runtimes {
+                return Err(NO_RUNTIME.into());
+            }
+            let pm = state.processes();
+            let (package, version) = resolve_version(&p, |registry, package| async move {
+                pm.lookup(registry, &package, None).await
+            })
+            .await?;
+            p.package = package;
+            p.version = Some(version);
+            TargetInput::Package(p)
+        }
+        t => t,
+    };
     let _guard = state.guard().await;
+    let _servers = state.servers_lock().await;
+    if matches!(target, TargetInput::Stdio { .. }) && !state.features().await.dev_custom_command {
+        return Err("Custom commands are turned off.".into());
+    }
+    let (target, env) = target.into_target()?;
     let cfg = ServerConfig {
         name: name.trim().to_owned(),
-        target: target.into_target()?,
+        target,
         enabled: true,
     };
     let name = cfg.name.clone();
     let engine = state.rt().engine.clone();
-    engine.add(cfg).await.map_err(errors::engine)?;
+    cfg.validate()
+        .map_err(|e| errors::engine(EngineError::InvalidConfig(e)))?;
+    // A keychain item under this name belongs to the existing server.
+    if engine.list().iter().any(|s| s.name == name) {
+        return Err(errors::engine(EngineError::Duplicate(name)));
+    }
+    if !env.is_empty() {
+        state.save_env(&name, &env).await?;
+    }
+    let undo_env = || async {
+        if !env.is_empty()
+            && let Err(e) = state.save_env(&name, &BTreeMap::new()).await
+        {
+            tracing::error!(error = %e, name, "could not delete the settings of an unsaved add");
+        }
+    };
+    if let Err(e) = engine.add(cfg).await {
+        // A duplicate's keychain item is the existing server's: keep it.
+        if !matches!(e, EngineError::Duplicate(_)) {
+            undo_env().await;
+        }
+        return Err(errors::engine(e));
+    }
     if let Err(e) = state.persist_servers().await {
         if let Err(re) = engine.remove(&name).await {
             tracing::error!(error = %re, name, "could not undo an unsaved add");
         }
+        undo_env().await;
         return Err(format!("{e} “{name}” was not added."));
     }
     Ok(())
@@ -167,6 +452,7 @@ pub async fn server_add(state: State<'_, AppState>, name: String, target: Target
 #[tauri::command]
 pub async fn server_remove(state: State<'_, AppState>, name: String) -> Res<()> {
     let _guard = state.guard().await;
+    let _servers = state.servers_lock().await;
     let engine = state.rt().engine.clone();
     let before = engine
         .list()
@@ -182,7 +468,221 @@ pub async fn server_remove(state: State<'_, AppState>, name: String) -> Res<()> 
         }
         return Err(format!("{e} “{name}” was kept."));
     }
+    // Config first, then the keychain.
+    if let Some(cfg) = &before
+        && let Err(e) = forget_env(state.processes().secrets().clone(), &name, &cfg.target).await
+    {
+        tracing::warn!(error = %e, name, "could not delete a removed server's settings");
+    }
+    // The last server using a package takes its install along.
+    if before.is_some_and(|c| matches!(c.target, Target::Package { .. })) {
+        state.collect_installs();
+    }
     Ok(())
+}
+
+/// What `package_lookup` returns: the registry's answer and what was read
+/// from the input (`null` when it couldn't be read).
+#[derive(Clone, Debug, Serialize)]
+pub struct LookupView {
+    #[serde(flatten)]
+    pub lookup: Lookup,
+    pub parsed: Option<Parsed>,
+}
+
+/// `input` is what the user typed or pasted: a name, `name@version`, a
+/// command line or a JSON snippet. `registry` is the form's toggle; what
+/// the input itself says (`npx`, `uvx`, a scope) wins over it.
+#[tauri::command]
+pub async fn package_lookup(
+    state: State<'_, AppState>,
+    registry: Option<Registry>,
+    input: String,
+) -> Res<LookupView> {
+    let parsed = match input::parse(&input) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(LookupView {
+                lookup: Lookup::Missing(registry::Missing {
+                    found: false,
+                    reason: registry::MissReason::Invalid,
+                    detail: e.message,
+                }),
+                parsed: None,
+            });
+        }
+    };
+    let reg = parsed.registry.or(registry).unwrap_or(Registry::Npm);
+    let lookup = state
+        .processes()
+        .lookup(reg, &parsed.package, parsed.version.as_deref())
+        .await;
+    Ok(LookupView {
+        lookup,
+        parsed: Some(parsed),
+    })
+}
+
+/// Autocomplete for the Package field: npm's search for `text`, at most
+/// eight, MCP packages first. Always empty for PyPI (no public search) and
+/// when npm can't be reached.
+#[tauri::command]
+pub async fn package_suggest(
+    state: State<'_, AppState>,
+    registry: Registry,
+    text: String,
+) -> Res<Vec<Suggestion>> {
+    Ok(state.processes().suggest(registry, &text).await)
+}
+
+/// Installs (or reuses) the package and, unless `install_only`, starts it
+/// once and lists its tools. `test_id` is minted by the UI; progress comes
+/// as `package:progress` with it. One test at a time: a new one cancels
+/// the one running.
+#[tauri::command]
+pub async fn package_test(
+    state: State<'_, AppState>,
+    test_id: String,
+    spec: PackageInput,
+) -> Res<PackageTestResult> {
+    // First, so a cancel sent while the checks below run isn't lost; the
+    // guard ends the test however this returns.
+    let guard = state.processes().begin_test(&test_id);
+    if !state.features().await.runtimes {
+        return Err(NO_RUNTIME.into());
+    }
+    let spec = spec.into_test_spec()?;
+    Ok(state
+        .processes()
+        .test_package(&test_id, spec, guard.cancel_signal())
+        .await)
+}
+
+/// Stops a running test; its result comes back `cancelled`. An id that
+/// isn't the running test does nothing.
+#[tauri::command]
+pub fn package_test_cancel(state: State<'_, AppState>, test_id: String) {
+    state.processes().cancel_test(&test_id);
+}
+
+/// Restarts a server's process now and clears "Keeps stopping". A no-op
+/// for servers without one.
+#[tauri::command]
+pub async fn server_restart(state: State<'_, AppState>, name: String) -> Res<()> {
+    let _guard = state.guard().await;
+    if !state.rt().engine.list().iter().any(|s| s.name == name) {
+        return Err(errors::engine(EngineError::NotFound(name)));
+    }
+    state.processes().restart(&name);
+    Ok(())
+}
+
+/// Upserts env values (`null` deletes one): values to the keychain, names
+/// to the config, then the process restarts if it runs. Values never come
+/// back to the UI. Undone if saving the config fails.
+#[tauri::command]
+pub async fn server_set_env(
+    state: State<'_, AppState>,
+    name: String,
+    env: BTreeMap<String, Option<String>>,
+    renames: Option<BTreeMap<String, String>>,
+) -> Res<()> {
+    let _guard = state.guard().await;
+    let _servers = state.servers_lock().await;
+    let engine = state.rt().engine.clone();
+    let server = engine
+        .list()
+        .into_iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| errors::engine(EngineError::NotFound(name.clone())))?;
+    if !server.target.is_process() {
+        return Err("Only servers that run on this computer have settings.".into());
+    }
+    let old_keys = server.target.env_keys().to_vec();
+    let old = state.load_env(&name).await?;
+    let current: BTreeMap<String, String> = old
+        .iter()
+        .filter(|(k, _)| old_keys.contains(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut next = apply_renames(&current, renames.unwrap_or_default())?;
+    for (k, v) in env {
+        let k = k.trim().to_owned();
+        if !valid_env_name(&k) {
+            return Err(bad_env_name(&k));
+        }
+        match v {
+            Some(v) => next.insert(k, v),
+            None => next.remove(&k),
+        };
+    }
+    let keys: Vec<String> = next.keys().cloned().collect();
+    let mut sorted_old = old_keys.clone();
+    sorted_old.sort();
+    if next == current && keys == sorted_old {
+        // Nothing changed: no write, no restart.
+        return Ok(());
+    }
+    state.save_env(&name, &next).await?;
+    let restore = || async {
+        if let Err(e) = state.save_env(&name, &old).await {
+            tracing::error!(error = %e, name, "could not restore a server's settings");
+        }
+    };
+    let changed = match engine.set_env_keys(&name, keys).await {
+        Ok(c) => c,
+        Err(e) => {
+            restore().await;
+            return Err(errors::engine(e));
+        }
+    };
+    if let Err(e) = state.persist_servers().await {
+        if changed && let Err(re) = engine.set_env_keys(&name, old_keys).await {
+            tracing::error!(error = %re, name, "could not undo unsaved settings");
+        }
+        restore().await;
+        return Err(format!("{e} “{name}” keeps its old settings."));
+    }
+    // New names already gave it a new process; new values need a restart.
+    if !changed {
+        state.processes().restart(&name);
+    }
+    Ok(())
+}
+
+/// Moves saved values to new names (`{old: new}`): the UI never has the
+/// values, so a rename can't be sent as a delete plus a set.
+fn apply_renames(
+    current: &BTreeMap<String, String>,
+    renames: BTreeMap<String, String>,
+) -> Res<BTreeMap<String, String>> {
+    let mut next = current.clone();
+    let mut moved = Vec::new();
+    // All removed first, then all set, so swapping two names works.
+    for (from, to) in renames {
+        let to = to.trim().to_owned();
+        if !valid_env_name(&to) {
+            return Err(bad_env_name(&to));
+        }
+        if let Some(v) = current.get(&from) {
+            next.remove(&from);
+            moved.push((to, v.clone()));
+        }
+    }
+    next.extend(moved);
+    Ok(next)
+}
+
+#[tauri::command]
+pub async fn features(state: State<'_, AppState>) -> Res<Features> {
+    Ok(state.features().await)
+}
+
+/// The bundled Node.js and uv: whether each is in this copy, its version
+/// and where it is.
+#[tauri::command]
+pub fn runtimes_status(state: State<'_, AppState>) -> RuntimesStatus {
+    RuntimesStatus::from(state.runtimes())
 }
 
 #[tauri::command]
@@ -379,15 +879,233 @@ mod tests {
     fn target_input_is_normalised() {
         let t: TargetInput =
             serde_json::from_value(serde_json::json!({"type": "http", "url": "3000"})).unwrap();
+        let (target, env) = t.into_target().unwrap();
         assert_eq!(
-            t.into_target().unwrap().http_url().unwrap().as_str(),
+            target.http_url().unwrap().as_str(),
             "http://127.0.0.1:3000/mcp"
         );
+        assert!(env.is_empty());
         assert!(
-            serde_json::from_value::<TargetInput>(
-                serde_json::json!({"type": "stdio", "command": "npx"})
-            )
-            .is_err()
+            serde_json::from_value::<TargetInput>(serde_json::json!({"type": "package"})).is_err()
+        );
+    }
+
+    #[test]
+    fn removing_a_server_forgets_its_settings() {
+        use mcpwarp_core::processes::MemorySecrets;
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::default());
+        let one = BTreeMap::from([("K".to_owned(), "v".to_owned())]);
+        let targets = [
+            (
+                "web",
+                Target::Http {
+                    url: "http://127.0.0.1:3000/mcp".parse().unwrap(),
+                },
+            ),
+            (
+                "cmd",
+                Target::Stdio {
+                    command: "npx".into(),
+                    args: vec![],
+                    env_keys: vec!["K".into()],
+                    cwd: None,
+                },
+            ),
+            (
+                "pkg",
+                Target::Unknown(serde_json::json!({"type": "package"})),
+            ),
+        ];
+        tauri::async_runtime::block_on(async {
+            for (name, target) in &targets {
+                secrets.save_env(name, &one).unwrap();
+                let looked = forget_env(secrets.clone(), name, target).await.unwrap();
+                let left = secrets.load_env(name).unwrap();
+                match target {
+                    Target::Http { .. } => assert!(!looked && left == one, "{name}"),
+                    _ => assert!(looked && left.is_empty(), "{name}"),
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn custom_commands_split_names_from_values() {
+        let t: TargetInput = serde_json::from_value(serde_json::json!({
+            "type": "stdio", "command": " npx ",
+            "args": ["-y", "", "@modelcontextprotocol/server-everything"],
+            "env": {" TOKEN ": "s3cret", "B": ""}
+        }))
+        .unwrap();
+        let (target, env) = t.into_target().unwrap();
+        assert_eq!(
+            target,
+            Target::Stdio {
+                command: "npx".into(),
+                // Kept as sent, like `node ""`: the UI already drops blank lines.
+                args: vec![
+                    "-y".into(),
+                    "".into(),
+                    "@modelcontextprotocol/server-everything".into()
+                ],
+                env_keys: vec!["B".into(), "TOKEN".into()],
+                cwd: None,
+            }
+        );
+        assert_eq!(env["TOKEN"], "s3cret");
+        // Values never reach the config, nor a debug print.
+        assert!(!serde_json::to_string(&target).unwrap().contains("s3cret"));
+        let input: TargetInput = serde_json::from_value(serde_json::json!({
+            "type": "stdio", "command": "x", "args": ["--key=hunter2"], "env": {"T": "s3cret"}
+        }))
+        .unwrap();
+        let shown = format!("{input:?}");
+        assert!(
+            !shown.contains("s3cret") && !shown.contains("hunter2"),
+            "{shown}"
+        );
+
+        let bad = |v: serde_json::Value| {
+            serde_json::from_value::<TargetInput>(v)
+                .unwrap()
+                .into_target()
+                .unwrap_err()
+        };
+        assert_eq!(
+            bad(serde_json::json!({"type":"stdio","command":"  "})),
+            "Enter the command to run."
+        );
+        assert!(
+            bad(serde_json::json!({"type":"stdio","command":"x","env":{"A-B":"1"}}))
+                .contains("A-B")
+        );
+        assert!(
+            bad(serde_json::json!({"type":"stdio","command":"x","cwd":"rel/dir"}))
+                .contains("full path")
+        );
+    }
+
+    #[test]
+    fn package_targets_pin_a_version_and_split_names_from_values() {
+        let t: TargetInput = serde_json::from_value(serde_json::json!({
+            "type": "package", "registry": "npm", "package": " @modelcontextprotocol/server-github ",
+            "version": "2025.4.8", "args": ["--x"], "env": {"GITHUB_TOKEN": "ghp_s3cret"}
+        }))
+        .unwrap();
+        let shown = format!("{t:?}");
+        assert!(!shown.contains("ghp_s3cret"), "{shown}");
+        let (target, env) = t.into_target().unwrap();
+        assert_eq!(
+            target,
+            Target::Package {
+                registry: Registry::Npm,
+                package: "@modelcontextprotocol/server-github".into(),
+                version: "2025.4.8".into(),
+                command: None,
+                args: vec!["--x".into()],
+                env_keys: vec!["GITHUB_TOKEN".into()],
+                cwd: None,
+            }
+        );
+        assert_eq!(env["GITHUB_TOKEN"], "ghp_s3cret");
+        let bad = |v: serde_json::Value| {
+            serde_json::from_value::<TargetInput>(v)
+                .unwrap()
+                .into_target()
+                .unwrap_err()
+        };
+        // server_add resolves the version first; unresolved never saves.
+        assert_eq!(
+            bad(
+                serde_json::json!({"type":"package","registry":"pypi","package":"x","version":"latest"})
+            ),
+            "Choose a version first."
+        );
+        assert!(
+            bad(serde_json::json!({"type":"package","registry":"pypi","package":"@a/b","version":"1.0"}))
+                .contains("isn't a PyPI package name")
+        );
+        let spec: PackageInput = serde_json::from_value(serde_json::json!({
+            "registry": "pypi", "package": "mcp-server-fetch", "version": " ",
+            "env": {"A-B": "1"}
+        }))
+        .unwrap();
+        assert!(spec.into_test_spec().unwrap_err().contains("A-B"));
+        let spec: PackageInput = serde_json::from_value(serde_json::json!({
+            "registry": "pypi", "package": "mcp-server-fetch", "version": " ", "install_only": true
+        }))
+        .unwrap();
+        let s = spec.into_test_spec().unwrap();
+        assert_eq!((s.version, s.install_only), (None, true));
+    }
+
+    #[test]
+    fn renaming_a_setting_keeps_its_value() {
+        let s = |a: &str| a.to_owned();
+        let current = BTreeMap::from([(s("TOKEN"), s("t")), (s("A"), s("a")), (s("B"), s("b"))]);
+        let next = apply_renames(
+            &current,
+            BTreeMap::from([
+                (s("TOKEN"), s(" GITHUB_TOKEN ")),
+                (s("A"), s("B")),
+                (s("B"), s("A")),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            next,
+            BTreeMap::from([
+                (s("GITHUB_TOKEN"), s("t")),
+                (s("A"), s("b")),
+                (s("B"), s("a"))
+            ]),
+            "a swap works too"
+        );
+        // A name with no saved value moves nothing; a bad new name is refused.
+        assert_eq!(
+            apply_renames(&current, BTreeMap::from([(s("X"), s("Y"))])).unwrap(),
+            current
+        );
+        assert!(apply_renames(&current, BTreeMap::from([(s("A"), s("1x"))])).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolving_keeps_an_exact_version_without_asking() {
+        let p: PackageInput = serde_json::from_value(serde_json::json!({
+            "registry": "npm", "package": "server-x", "version": "1.2.3"
+        }))
+        .unwrap();
+        // An exact version never asks the registry.
+        let never = |_: Registry, _: String| async { panic!("asked the registry") };
+        assert_eq!(
+            resolve_version(&p, never).await.unwrap(),
+            ("server-x".into(), "1.2.3".into())
+        );
+        // Otherwise the registry's answer counts: its spelling and version,
+        // or its words for a miss.
+        let latest = PackageInput { version: None, ..p };
+        let found = |r: Registry, pkg: String| async move {
+            assert_eq!((r, pkg.as_str()), (Registry::Npm, "server-x"));
+            Lookup::Found(registry::Found {
+                found: true,
+                registry: Registry::Npm,
+                package: "server-x".into(),
+                version: "2.0.0".into(),
+                latest: "2.0.0".into(),
+                versions: vec![],
+                description: None,
+                homepage: None,
+                bins: None,
+            })
+        };
+        assert_eq!(
+            resolve_version(&latest, found).await.unwrap(),
+            ("server-x".into(), "2.0.0".into())
+        );
+        let offline = |r: Registry, _: String| async move { registry::unavailable(r) };
+        assert_eq!(
+            resolve_version(&latest, offline).await.unwrap_err(),
+            "Can't check npm right now (offline?)."
         );
     }
 

@@ -1,0 +1,293 @@
+# Installers (docs/RELEASING.md): macOS arm64 DMG, Windows x64 NSIS + MSI,
+# Linux x64 deb + AppImage (docs/PHASE3.md §9, decision 4; no macOS x86_64).
+#
+# A `v*` tag push builds into one draft GitHub release, with the Apple
+# signing secrets from the `release` environment (unsigned while they don't
+# exist). A manual run builds unsigned and uploads workflow artifacts only.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+    working-directory: mcpwarp-desktop
+
+jobs:
+  # One job checks the inputs and creates the draft, so the three builds
+  # upload into the same release instead of racing to create one each.
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      ws_mixer_ref: ${{ steps.ws-mixer.outputs.ref }}
+      version: ${{ steps.version.outputs.version }}
+      release_id: ${{ steps.release.outputs.id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: mcpwarp-desktop
+          persist-credentials: false
+
+      # Releases build against the ws-mixer commit committed here, never a branch.
+      - name: ws-mixer ref
+        id: ws-mixer
+        run: |
+          if [ ! -f ws-mixer.ref ]; then
+            echo "::error::ws-mixer.ref is missing"; exit 1
+          fi
+          ref=$(tr -d '[:space:]' < ws-mixer.ref)
+          if ! echo "$ref" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::ws-mixer.ref must hold one 40-character commit SHA, got '$ref'"; exit 1
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Version
+        id: version
+        run: |
+          conf=$(jq -r .version src-tauri/tauri.conf.json)
+          pkg=$(jq -r .version package.json)
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -1)
+          if [ -z "$crate" ] && grep -q '^version.workspace = true' src-tauri/Cargo.toml; then
+            crate=$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/^version *= *"|"$/,"");print;exit}' Cargo.toml)
+          fi
+          echo "tauri.conf.json $conf, package.json $pkg, Cargo $crate"
+          if [ "$conf" != "$pkg" ] || [ "$conf" != "$crate" ]; then
+            echo "::error::versions differ: tauri.conf.json $conf, package.json $pkg, Cargo $crate"; exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_NAME" != "v$conf" ]; then
+            echo "::error::tag $GITHUB_REF_NAME doesn't match the app version v$conf"; exit 1
+          fi
+          echo "version=$conf" >> "$GITHUB_OUTPUT"
+
+      - name: Draft release
+        id: release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          # Releases for this tag, as "<draft> <id>" lines.
+          releases() {
+            gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+              --jq ".[] | select(.tag_name == \"$tag\") | \"\(.draft) \(.id)\""
+          }
+          find_id() {
+            releases | awk '$1 == "true" { print $2; exit }'
+          }
+          if releases | grep -q '^false '; then
+            echo "::error::$tag is already published; bump the version instead of rebuilding a published release"; exit 1
+          fi
+          id=$(find_id)
+          if [ -z "$id" ]; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+              --title "mcpwarp $VERSION" --notes "Draft: check the installers, then publish."
+            id=$(find_id)
+            # The list can lag a moment behind the create.
+            if [ -z "$id" ]; then
+              sleep 2
+              id=$(find_id)
+            fi
+          fi
+          if [ -z "$id" ]; then
+            echo "::error::couldn't find the draft release for $tag"; exit 1
+          fi
+          echo "release $tag: id $id"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.stage }})
+    needs: prepare
+    # The Apple secrets live in this environment, so only tag runs see them.
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            stage: darwin-arm64
+            bundles: app,dmg
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            stage: win32-x64
+            bundles: nsis,msi
+          # The oldest supported runner: the app binary's glibc floor is the
+          # build machine's (2.35 on 22.04), above Node's own 2.28. It moves
+          # up when this image changes.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            stage: linux-x64
+            bundles: deb,appimage
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: mcpwarp-desktop
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mcpwarp/ws-mixer-rust
+          ref: ${{ needs.prepare.outputs.ws_mixer_ref }}
+          token: ${{ secrets.WS_MIXER_TOKEN || github.token }}
+          path: ws-mixer-rust
+          persist-credentials: false
+
+      - name: Tauri system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential file libssl-dev libxdo-dev xdg-utils \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, 2026-10
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          version: 11
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: mcpwarp-desktop/src-tauri/runtimes/cache/
+          key: runtimes-${{ matrix.stage }}-${{ hashFiles('mcpwarp-desktop/scripts/runtimes.lock.json') }}
+
+      - run: pnpm install --frozen-lockfile
+
+      # Signing secrets (tag runs only). The Tauri CLI treats a variable that
+      # is set but empty as set (`var_os`): an empty APPLE_SIGNING_IDENTITY
+      # makes it run `codesign -s ""`, empty APPLE_ID/APPLE_PASSWORD/
+      # APPLE_TEAM_ID make it try to notarize. Missing secrets expand to "",
+      # so they are never put in `env:` directly; only the non-empty ones are
+      # exported here.
+      - name: Signing secrets (macOS)
+        if: runner.os == 'macOS' && github.event_name == 'push'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "::notice::No Apple signing secrets: building an unsigned app."
+            exit 0
+          fi
+          trap 'rm -f "$RUNNER_TEMP/certificate.p12"' EXIT
+          # The certificate goes into a keychain of our own, before anything
+          # signs: scripts/sign-runtimes.sh (node, uv, uvx) runs ahead of
+          # `tauri build`, and Tauri then finds the identity in the same keychain.
+          keychain="$RUNNER_TEMP/mcpwarp-signing.keychain-db"
+          keychain_password=$(openssl rand -hex 24)
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$keychain_password" "$keychain"
+          # Prepended to the search list codesign uses (word splitting intended).
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$keychain"
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+          # Notarization only with all three; Tauri skips it (with a warning)
+          # when none are set.
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            {
+              echo "APPLE_ID=$APPLE_ID"
+              echo "APPLE_PASSWORD=$APPLE_PASSWORD"
+              echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
+            } >> "$GITHUB_ENV"
+          else
+            echo "::warning::APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID incomplete: the app is signed but not notarized."
+          fi
+
+      # Order: stage and sign the runtimes (sign-runtimes.sh runs inside
+      # `pnpm runtimes` when APPLE_SIGNING_IDENTITY is set), then `tauri build`
+      # signs the app around them and notarizes. The beforeBuildCommand runs
+      # `pnpm runtimes` again; on a staged tree it only re-signs.
+      - name: Stage (and sign) the bundled runtimes
+        run: pnpm runtimes --target ${{ matrix.target }}
+
+      # Windows signing is not configured yet. When it is: a code-signing
+      # certificate (or Azure Trusted Signing) through `bundle.windows`
+      # (`certificateThumbprint`/`signCommand`) in tauri.windows.conf.json,
+      # with its secrets in the `release` environment, exported here the
+      # same way as the Apple ones.
+      # - name: Signing secrets (Windows)
+      #   if: runner.os == 'Windows' && github.event_name == 'push'
+      #   run: ...
+
+      # Tag runs upload into the draft `prepare` made; manual runs keep the
+      # installers as workflow artifacts.
+      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          projectPath: mcpwarp-desktop
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          uploadUpdaterJson: false
+          uploadWorkflowArtifacts: ${{ github.event_name == 'workflow_dispatch' }}
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      # Resources keep their mode in both formats (the bundler copies with
+      # fs::copy and writes the deb's tar with the user exec bit kept); this
+      # checks it on the real artifacts.
+      - name: Exec bits survive in the deb and the AppImage (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          bundle=target/${{ matrix.target }}/release/bundle
+          bins="runtimes/node/bin/node runtimes/node/bin/npm runtimes/node/bin/npx runtimes/uv/uv runtimes/uv/uvx"
+          deb=$(printf '%s\n' "$bundle"/deb/*.deb | head -1)
+          listing=$(dpkg-deb -c "$deb")
+          for b in $bins; do
+            line=$(echo "$listing" | grep " \./usr/lib/mcpwarp/$b\$") || { echo "missing in deb: $b"; exit 1; }
+            echo "$line"
+            case "$line" in -rwxr-xr-x*) ;; *) echo "not executable in deb: $b"; exit 1 ;; esac
+          done
+          appimage=$(realpath "$(printf '%s\n' "$bundle"/appimage/*.AppImage | head -1)")
+          chmod +x "$appimage"
+          dir=$(mktemp -d)
+          (cd "$dir" && "$appimage" --appimage-extract >/dev/null)
+          for b in $bins; do
+            f="$dir/squashfs-root/usr/lib/mcpwarp/$b"
+            test -x "$f" || { echo "not executable in AppImage: $b"; exit 1; }
+            ls -l "$f"
+          done
+          "$dir/squashfs-root/usr/lib/mcpwarp/runtimes/node/bin/node" --version
+          rm -rf "$dir"
+
+      - name: Remove the signing keychain (macOS)
+        if: always() && runner.os == 'macOS' && env.SIGNING_KEYCHAIN != ''
+        run: security delete-keychain "$SIGNING_KEYCHAIN"

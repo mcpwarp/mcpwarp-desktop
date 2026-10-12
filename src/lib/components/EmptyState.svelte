@@ -1,7 +1,11 @@
 <script lang="ts">
   import SourceCards from "./SourceCards.svelte";
 
-  let { onadd }: { onadd: () => void } = $props();
+  let {
+    onadd,
+    onpackage,
+    oncommand,
+  }: { onadd: () => void; onpackage?: () => void; oncommand?: () => void } = $props();
 </script>
 
 <section class="empty">
@@ -9,7 +13,7 @@
   <p class="lead">Pick where your MCP server comes from. mcpwarp gives it an address Claude, ChatGPT and other clients can reach.</p>
 
   <div class="cards">
-    <SourceCards onlocal={onadd} />
+    <SourceCards onlocal={onadd} {onpackage} {oncommand} />
   </div>
 </section>
 

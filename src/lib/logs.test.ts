@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { LogLine } from "./api";
 import { appendLog, mergeLogs } from "./logs";
 
-const line = (seq: number): LogLine => ({ seq, name: "echo", ts: seq, line: `l${seq}` });
+const line = (seq: number): LogLine => ({ seq, name: "echo", ts: seq, line: `l${seq}`, source: "app" });
 
 describe("mergeLogs", () => {
   it("keeps lines that arrived while fetching, once", () => {

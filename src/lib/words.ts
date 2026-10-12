@@ -1,6 +1,6 @@
 // Plain words for states. No protocol jargon reaches the screen.
 
-import type { ServerView, TunnelState } from "./api";
+import type { Exit, ProcessState, ServerView, TunnelState } from "./api";
 
 /** `stopped`: all traffic stopped by the user (a hollow red dot). */
 export type Tone = "ok" | "busy" | "idle" | "bad" | "stopped";
@@ -10,10 +10,72 @@ export interface Status {
   tone: Tone;
   /** A second line explaining the state, if useful. */
   detail?: string;
-  /** A fix the user can take. */
-  action?: { label: string; target: "dashboard" | "upgrade" };
+  /** A fix the user can take. `logs` opens the row's logs. */
+  action?: { label: string; target: "dashboard" | "upgrade" | "logs" };
   /** Offer "Try again" (the tunnel rejected it; the cause may be fixed). */
   retry?: boolean;
+  /** Offer "Try again" that starts the server's process again. */
+  restart?: boolean;
+}
+
+/** "(exit code 1)", "(the system stopped it)". */
+export function exitWords(e: Exit | null): string {
+  if (!e) return "";
+  if (e.code !== null) return `(exit code ${e.code})`;
+  if (e.signal) return "(the system stopped it)";
+  return "";
+}
+
+function waitWords(ms: number): string {
+  const secs = Math.max(1, Math.ceil(ms / 1000));
+  // Whole minutes only, so 90 s never reads "2 min".
+  return secs < 60 || secs % 60 !== 0 ? `${secs} s` : `${secs / 60} min`;
+}
+
+/** Words for a process that isn't running; `null` when it is. */
+export function processStatus(p: ProcessState): Status | null {
+  switch (p.state) {
+    case "running":
+      return null;
+    case "installing":
+      return {
+        word: "Installing…",
+        tone: "busy",
+        detail: "Downloading the package. The first time can take a minute.",
+      };
+    case "starting":
+      return { word: "Starting…", tone: "busy" };
+    case "restarting": {
+      const why = exitWords(p.last_exit);
+      return {
+        word: `Restarting in ${waitWords(p.in_ms)}`,
+        tone: "busy",
+        detail: `It stopped unexpectedly${why ? ` ${why}` : ""}. mcpwarp is starting it again.`,
+      };
+    }
+    case "crashed":
+      if (p.gave_up && p.last_exit) {
+        return {
+          word: "Keeps stopping",
+          tone: "bad",
+          detail: "It stopped 5 times in a few minutes, so mcpwarp stopped trying. The logs may say why.",
+          action: { label: "Open logs", target: "logs" },
+          restart: true,
+        };
+      }
+      if (p.gave_up) return { word: "Couldn't start", tone: "bad", detail: p.message, restart: true };
+      {
+        const why = p.message || "Check your internet connection.";
+        return {
+          word: "Couldn't install",
+          tone: "bad",
+          detail: p.retry_in_ms !== null ? `${why} Trying again in ${waitWords(p.retry_in_ms)}.` : why,
+          restart: true,
+        };
+      }
+    case "stopped":
+      return { word: "Stopped", tone: "idle" };
+  }
 }
 
 const REJECTION: Record<string, string> = {
@@ -25,6 +87,18 @@ const REJECTION: Record<string, string> = {
 };
 
 export function serverStatus(s: ServerView, tunnel: TunnelState): Status {
+  if (s.target.type === "unknown") {
+    return {
+      word: "Needs a newer version of mcpwarp",
+      tone: "bad",
+      detail: "A newer mcpwarp added this server. Update mcpwarp to run it here.",
+    };
+  }
+  // A process that isn't running says so first, traffic stopped or not.
+  if (s.enabled && s.process && s.state.state !== "failed") {
+    const p = processStatus(s.process);
+    if (p) return p;
+  }
   // With traffic stopped, the last word from the tunnel no longer applies;
   // states set on this computer still do.
   if (tunnel.state === "stopped" && s.state.state !== "disabled_local" && s.state.state !== "failed") {

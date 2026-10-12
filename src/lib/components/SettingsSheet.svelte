@@ -1,6 +1,7 @@
 <script lang="ts">
   import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
-  import { api, errorText, type UrlEdit, type UrlSet } from "$lib/api";
+  import { api, errorText, type RuntimesStatus, type UrlEdit, type UrlSet } from "$lib/api";
+  import { runtimesLine } from "$lib/runtimes";
   import { app } from "$lib/state.svelte";
   import Sheet from "./Sheet.svelte";
 
@@ -34,10 +35,21 @@
       app.settings.web_url === app.settings.defaults.web_url,
   );
 
+  let runtimes = $state<RuntimesStatus | null>(null);
+  let runtimesFailed = $state(false);
+  const runtimesText = $derived(runtimesFailed ? "unknown" : runtimesLine(runtimes));
+
   $effect(() => {
     isEnabled()
       .then((v) => (launchAtLogin = v))
       .catch(() => (launchAtLogin = false));
+  });
+
+  $effect(() => {
+    api
+      .runtimesStatus()
+      .then((r) => (runtimes = r))
+      .catch(() => (runtimesFailed = true));
   });
 
   async function setLaunch(on: boolean) {
@@ -162,6 +174,13 @@
           onchange={onAwakeChange}
         />
       </label>
+      <div class="line">
+        <span>
+          Runtimes
+          <span class="hint block">Built-in tools for servers from npm and PyPI.</span>
+        </span>
+        <span class="hint selectable">{runtimesText}</span>
+      </div>
     </section>
 
     <details>

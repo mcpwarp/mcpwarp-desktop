@@ -1,6 +1,15 @@
 <script lang="ts">
   // Where a server comes from. Shared by the empty state and the Add server sheet.
-  let { onlocal }: { onlocal: () => void } = $props();
+  import { app } from "$lib/state.svelte";
+
+  let {
+    onlocal,
+    onpackage,
+    oncommand,
+  }: { onlocal: () => void; onpackage?: () => void; oncommand?: () => void } = $props();
+
+  // Packages need both bundled runtimes.
+  const packages = $derived(app.features.runtimes && onpackage !== undefined);
 </script>
 
 <div class="cards">
@@ -16,16 +25,17 @@
     <span class="desc">A server you already started, at a port like 3000.</span>
   </button>
 
-  <button class="card soon" type="button" disabled>
+  <button class="card" class:live={packages} class:soon={!packages} type="button" disabled={!packages} onclick={onpackage}>
     <span class="glyph" aria-hidden="true">
       <svg viewBox="0 0 32 32" width="28" height="28">
         <path d="M16 4l11 6v12l-11 6-11-6V10z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
         <path d="M5 10l11 6 11-6M16 16v12" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+        {#if packages}<circle cx="16" cy="16" r="3" fill="var(--warp)" />{/if}
       </svg>
     </span>
     <span class="name">From a package</span>
     <span class="desc">Install a server from npm or PyPI and run it here.</span>
-    <span class="tag">Coming soon</span>
+    {#if !packages}<span class="tag">Not in this build</span>{/if}
   </button>
 
   <button class="card soon" type="button" disabled>
@@ -41,6 +51,19 @@
     <span class="desc">Choose a ready-made server and set it up in a click.</span>
     <span class="tag">Coming soon</span>
   </button>
+
+  {#if app.features.dev_custom_command && oncommand}
+    <button class="card dev" type="button" onclick={oncommand}>
+      <span class="glyph" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="28" height="28">
+          <rect x="4" y="6" width="24" height="20" rx="3" fill="none" stroke="currentColor" stroke-width="2" />
+          <path d="M9 13l4 3-4 3M15 20h7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </span>
+      <span class="name">Custom command</span>
+      <span class="desc">Run a program on this computer. For developers.</span>
+    </button>
+  {/if}
 </div>
 
 <style>
@@ -74,6 +97,14 @@
     background: transparent;
     border-style: dashed;
     color: var(--muted);
+  }
+  .dev {
+    background: transparent;
+    border-style: dashed;
+    transition: border-color 140ms;
+  }
+  .dev:hover {
+    border-color: var(--warp);
   }
   .glyph {
     color: var(--ink-2);

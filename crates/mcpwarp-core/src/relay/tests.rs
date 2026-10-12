@@ -2,6 +2,7 @@ use super::*;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -17,6 +18,28 @@ const HOST: &str = "echo-alice.tunnel.mcpwarp.io";
 struct Upstream {
     /// Released by the test to let the SSE handler send its second event.
     sse_gate: Mutex<Option<mpsc::Receiver<()>>>,
+    /// Connections the server has finished serving.
+    closed_conns: AtomicUsize,
+    conn_closed: tokio::sync::Notify,
+    /// Signalled when a `/stall` request reaches the handler.
+    stall_entered: tokio::sync::Notify,
+}
+
+impl Upstream {
+    fn closed_conns(&self) -> usize {
+        self.closed_conns.load(Ordering::SeqCst)
+    }
+
+    /// Waits until the server has seen a connection end.
+    async fn conn_closed(&self) {
+        loop {
+            let notified = self.conn_closed.notified();
+            if self.closed_conns() > 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 type Resp = hyper::Response<http_body_util::Either<Full<Bytes>, RelayBody>>;
@@ -71,6 +94,12 @@ async fn handle(state: Arc<Upstream>, req: hyper::Request<Incoming>) -> Result<R
             tokio::time::sleep(Duration::from_secs(5)).await;
             Ok(hyper::Response::new(Either::Left(Full::new(Bytes::new()))))
         }
+        // Holds its headers far longer than any test waits.
+        "/stall" => {
+            state.stall_entered.notify_one();
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            Ok(hyper::Response::new(Either::Left(Full::new(Bytes::new()))))
+        }
         "/empty" => Ok(hyper::Response::builder()
             .status(204)
             .header("connection", "x-private")
@@ -111,10 +140,13 @@ async fn upstream() -> (SocketAddr, Arc<Upstream>) {
         while let Ok((sock, _)) = listener.accept().await {
             let st = st.clone();
             tokio::spawn(async move {
-                let svc = service_fn(move |req| handle(st.clone(), req));
+                let s = st.clone();
+                let svc = service_fn(move |req| handle(s.clone(), req));
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(sock), svc)
                     .await;
+                st.closed_conns.fetch_add(1, Ordering::SeqCst);
+                st.conn_closed.notify_waiters();
             });
         }
     });
@@ -552,40 +584,117 @@ fn uri_mapping() {
     }
 }
 
-#[tokio::test]
-async fn idle_sse_reset_mid_response_frees_the_task() {
+/// Starts an SSE request whose upstream goes idle after the first event
+/// until `gate` is released, and waits for that first event. The peer has
+/// half-closed after the request, as the tunnel does. Also returns a clone
+/// of the relay: holding it keeps the connection pool alive, so a closed
+/// upstream connection means the request was dropped, not the pool.
+async fn idle_sse() -> (
+    PeerHandle,
+    tokio::task::JoinHandle<()>,
+    Arc<Upstream>,
+    mpsc::Sender<()>,
+    Vec<u8>,
+    Relay,
+) {
     let (addr, state) = upstream().await;
-    // Never released: the upstream stays idle after the first event.
-    let (_gate_tx, gate_rx) = mpsc::channel(1);
+    let (gate_tx, gate_rx) = mpsc::channel(1);
     *state.sse_gate.lock().unwrap() = Some(gate_rx);
-    let cfg = RelayConfig {
-        reset_check_interval: Duration::from_millis(50),
-        ..RelayConfig::default()
-    };
-    let (relay, _) = relay_for(Some(addr), true, cfg);
+    let (relay, _) = relay_for(Some(addr), true, RelayConfig::default());
+    let pool = relay.clone();
     let (stream, mut peer) = Stream::new_in_memory(1);
     peer.write(format!("GET /sse HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
         .unwrap();
     peer.close();
-    let r = relay.clone();
-    let task = tokio::spawn(async move { r.serve(stream).await });
+    let task = tokio::spawn(async move { relay.serve(stream).await });
     let mut got = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !String::from_utf8_lossy(&got).contains("data: first") {
-            match peer.recv().await {
-                Some(PeerEvent::Data(d)) => got.extend_from_slice(&d),
-                other => panic!("stream ended early: {other:?}"),
-            }
-        }
-    })
-    .await
-    .expect("first event");
+    read_until(&mut peer, &mut got, "data: first").await;
+    (peer, task, state, gate_tx, got, pool)
+}
+
+#[tokio::test]
+async fn idle_sse_reset_stops_the_relay_and_the_upstream() {
+    let (peer, task, state, _gate, _, _pool) = idle_sse().await;
+    assert_eq!(state.closed_conns(), 0);
 
     // The public client went away: the tunnel resets the stream.
     peer.reset(ws_mixer::ErrorCode::CANCEL, "client gone");
     tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .expect("relay task ended after the reset")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), state.conn_closed())
+        .await
+        .expect("local connection closed after the reset");
+}
+
+#[tokio::test]
+async fn idle_sse_connection_loss_stops_the_relay_and_the_upstream() {
+    let (peer, task, state, _gate, _, _pool) = idle_sse().await;
+    assert_eq!(state.closed_conns(), 0);
+
+    drop(peer);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("relay task ended after the connection loss")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), state.conn_closed())
+        .await
+        .expect("local connection closed after the connection loss");
+}
+
+#[tokio::test]
+async fn reset_while_waiting_for_headers_stops_the_relay_and_the_upstream() {
+    let (addr, state) = upstream().await;
+    let (relay, logs) = relay_for(Some(addr), true, RelayConfig::default());
+    // Keeps the pool alive past the task (see `idle_sse`).
+    let _pool = relay.clone();
+    let (stream, peer) = Stream::new_in_memory(1);
+    peer.write(format!("GET /stall HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .unwrap();
+    peer.close();
+    let task = tokio::spawn(async move { relay.serve(stream).await });
+
+    // The request reached the upstream, which now sits on its headers.
+    tokio::time::timeout(Duration::from_secs(5), state.stall_entered.notified())
+        .await
+        .expect("request reached the upstream");
+    assert!(!task.is_finished());
+    assert_eq!(state.closed_conns(), 0);
+
+    peer.reset(ws_mixer::ErrorCode::CANCEL, "client gone");
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("relay task ended after the reset")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), state.conn_closed())
+        .await
+        .expect("local connection closed after the reset");
+    assert!(logs.lines("echo").is_empty(), "no response was logged");
+}
+
+#[tokio::test]
+async fn half_closed_peer_still_gets_the_whole_response() {
+    let (mut peer, task, state, gate, mut got, _pool) = idle_sse().await;
+
+    // The peer half-closed long ago; an idle response must survive that.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!task.is_finished(), "relay stopped on a half-close");
+    assert_eq!(state.closed_conns(), 0);
+
+    gate.send(()).await.unwrap();
+    let rest = tokio::time::timeout(Duration::from_secs(10), peer.read_to_end())
+        .await
+        .unwrap()
+        .unwrap();
+    got.extend_from_slice(&rest);
+    assert_eq!(
+        String::from_utf8_lossy(&parse_response(&got).body),
+        "id: 0\ndata: first\n\nid: 1\ndata: second\n\n"
+    );
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("relay task finished")
         .unwrap();
 }
 

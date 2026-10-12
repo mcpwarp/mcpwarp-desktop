@@ -3,7 +3,8 @@ use serde::Serialize;
 use std::time::Duration;
 use ws_mixer::{DisconnectReason, ErrorCode, TokenError};
 
-use crate::config::{ServerConfig, Target};
+use crate::config::{ServerConfig, Target, serialize_target_for_ui};
+use crate::processes::ProcessState;
 
 /// Tunnel connection state, as the UI shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -73,9 +74,13 @@ pub enum ServerState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ServerView {
     pub name: String,
+    #[serde(serialize_with = "serialize_target_for_ui")]
     pub target: Target,
     pub enabled: bool,
+    /// Tunnel registration.
     pub state: ServerState,
+    /// The child process, for process-backed servers; `None` for HTTP ones.
+    pub process: Option<ProcessState>,
 }
 
 impl ServerView {

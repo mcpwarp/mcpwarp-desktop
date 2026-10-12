@@ -1,0 +1,1362 @@
+# Phase 3: "From a package" servers
+
+Design for running MCP servers from npm and PyPI on the user's computer and
+giving them a public URL through the existing tunnel. Read
+[ARCHITECTURE.md](ARCHITECTURE.md) first. This doc supersedes the
+`Target::Stdio` line in its "Local model" section.
+
+Fixed and not reopened here: Rust core, no sidecar for our own logic, Node 24
+LTS and uv bundled in the app (not downloaded at first run), Svelte 5 runes,
+macOS first, Windows/Linux must compile, non-technical users, plain words.
+
+## 0. What changes, in one picture
+
+```
+public client ──tunnel──> relay (unchanged) ──HTTP──> stdio-bridge 127.0.0.1:<port>/<token>/mcp
+                                                          │  JSON-RPC over stdin/stdout
+                                                          ▼
+                                            child process (node … / uv tool exe)
+                                                          │  stderr
+                                                          ▼
+                                                    LogBook (existing)
+```
+
+- New crate `crates/stdio-bridge`: one child process exposed as a Streamable
+  HTTP endpoint. No Tauri dependency, no mcpwarp-core dependency.
+- New module `mcpwarp-core::processes`: the `ProcessManager` (supervisor,
+  restart policy, package installs). Lives next to `LogBook`, outside the
+  engine, so a runtime restart (endpoint change) does not restart children.
+- The relay is unchanged. The engine sets `Route.target` to the bridge URL
+  instead of `Target::http_url()` for stdio/package servers.
+- Tauri layer: resolves bundled runtime paths, passes them into core, new
+  commands and one new event.
+
+### Spec input that shapes the bridge
+
+MCP revision **2026-07-28** (current) removed protocol sessions, the GET
+stream, SSE resumability and the `initialize` handshake from Streamable HTTP;
+every request carries its version in `_meta`, and server-to-client requests
+moved inside results (MRTR). Revisions **2025-03-26 … 2025-11-25** have
+`Mcp-Session-Id`, GET SSE, server requests on SSE, and `initialize`.
+Today's stdio servers (TS and Python SDKs) mostly speak the 2025 revisions;
+public clients will be mixed for a while.
+
+Decision: the bridge is a **transport bridge, not a protocol translator**. It
+implements the 2025-06-18/2025-11-25 Streamable HTTP shape on the public side
+(sessions, GET SSE) and passes stateless 2026-style requests through
+untouched. It never rewrites message bodies except JSON-RPC `id`s and
+progress tokens. A 2026 client talking to a 2025-only child negotiates down
+(or fails) exactly as it would against that server directly.
+
+## 1. `crates/stdio-bridge`
+
+### Layers
+
+| Layer | Type | Job |
+|---|---|---|
+| Pipe | `Bridge::new(rd: impl AsyncRead, wr: impl AsyncWrite, cfg)` | JSON-RPC framing, id mapping, sessions, HTTP endpoint. Knows nothing about processes. |
+| Process | `ChildProcess::spawn(LaunchSpec)` | Spawn with a process group / job object, stdin/stdout/stderr pipes, graceful stop, exit status. |
+| Glue | `StdioServer::start(LaunchSpec, cfg) -> StdioServerHandle` | Pipe + Process + listener; emits `BridgeEvent`s (`Spawned{pid}`, `Exited{code, signal, uptime}`, `Stderr(line)`, `StdoutNoise(line)`). |
+
+The pipe layer over an arbitrary byte pair lets core tests run the bridge
+against an in-process fake server over `tokio::io::duplex`, with no
+processes.
+
+### HTTP endpoint
+
+- `hyper` 1.x server (`http1` + `server` features; already in the workspace
+  as dev-deps of core), bound to `127.0.0.1:0`. One listener per enabled
+  server; the port lives as long as the server stays enabled (child restarts
+  keep the port, so the route never goes stale). Pause closes it; Resume
+  binds a new port and the engine updates the route.
+- Path is `/<token>/mcp`, `token` = 128-bit random hex minted per listener.
+  The relay maps the public `/mcp` to the target path, so the token is
+  invisible to public clients. Any other path → 404.
+- `Host` must equal `127.0.0.1:<port>` exactly (the relay already rewrites
+  `Host` to the target authority). Anything else → 403. Together with the
+  token this blocks DNS rebinding and other local processes or users finding
+  the endpoint.
+- `Origin` is deliberately not checked, although 2025-11-25 says servers
+  MUST: the only caller is the relay, which forwards the public client's
+  `Origin` (browser clients send their own), so any allow-list would be
+  arbitrary, and the attack the rule exists for (DNS rebinding) is already
+  blocked by the loopback bind, the exact `Host` match and the token.
+- POST body cap 16 MiB → 413. `Content-Type` other than `application/json`
+  → 415. JSON arrays (batches, dropped in 2025-06-18) → 400 with a JSON-RPC
+  error.
+
+### Session model
+
+**One child process, shared by all public sessions.** Rejected: one process
+per session (stateless 2026 clients have no session to key on, every new
+conversation would pay a cold start and RAM, and N copies of a browser or
+database server is surprising).
+
+| Situation | Bridge does |
+|---|---|
+| `initialize`, child not yet initialized | Forward it (id rewritten). Cache request params and result. Mint `Mcp-Session-Id` (128-bit random hex) on the response. |
+| `initialize`, child already initialized | Do not forward. Answer from the cached result with the caller's `id`; mint a new session id. |
+| `notifications/initialized` from a 2nd+ session | Swallow, 202. |
+| Request with a known session id | Forward; touch the session. |
+| Request with an unknown session id | 404 (spec: client must re-initialize). |
+| Request without a session id, `_meta["io.modelcontextprotocol/protocolVersion"]` present (2026 stateless) | Forward as the anonymous session. |
+| Request without a session id, otherwise (non-initialize) | 400 "missing session". |
+| `DELETE` with a session id | Drop the session, 204. The child is untouched. |
+| Child exits | All sessions end. Next request with an old id → 404, so clients re-initialize against the new child, and the cache is rebuilt from the first new `initialize`. |
+| Session idle 30 min (no request, no GET stream) | Evicted (404 later). Cap 32 sessions; the least recently used is evicted beyond that. |
+
+Known limits, documented and accepted: the child sees the first client's
+`clientInfo`/capabilities and negotiated version; later sessions get that
+cached version. Servers that hold per-client state across sessions are rare
+for stdio (they were built for one client).
+
+### Correlation and routing
+
+- **Client → child requests:** the bridge replaces `id` with its own `u64`
+  (monotonic) and keeps `bridge_id → (session, original id, sink)`. The
+  child's response is looked up by `bridge_id`, its `id` restored, and it is
+  written to that request's sink. An unknown id from the child → log, drop.
+- **Progress tokens:** `params._meta.progressToken` is rewritten to
+  `b<bridge_id>` and mapped back on `notifications/progress`, since two
+  sessions can pick the same token.
+- **Child → client notifications:** `notifications/progress` and
+  `notifications/cancelled` go to the session owning the request.
+  `notifications/message` (logging) goes to all sessions and is also copied
+  to the log book. `*/list_changed` and `resources/updated` go to all
+  sessions' GET streams.
+- **Child → client requests** (sampling, elicitation, roots/list): `id`
+  rewritten into a second map. Routed to the POST SSE stream of the one
+  in-flight request if exactly one session has requests in flight, else to
+  the most recently active session's GET stream. If there's nowhere to send
+  it, the bridge answers the child with JSON-RPC error `-32603` "no client
+  connected". `ping` from the child is answered by the bridge itself.
+- **Client → child responses** (POST body is a JSON-RPC response): mapped
+  back to the child's id, written to stdin, 202.
+
+### Response mode
+
+Requests are answered with `200 text/event-stream` as soon as the message is
+written to stdin; the final response ends the stream. Clients must support
+SSE, and SSE-always means (a) progress and server requests can interleave,
+(b) the relay's 30 s response-header timeout never fires on slow tools. If
+the client's `Accept` lacks `text/event-stream`, the bridge waits and answers
+`application/json`. Notifications and responses from clients → 202.
+
+SSE events are `event: message\ndata: <compact json>\n\n`. A `: ping`
+comment goes out every 15 s on idle streams (public proxies drop idle
+connections at ~100 s). No event ids and no `Last-Event-ID` resumption
+(optional in 2025, removed in 2026).
+
+`MCP-Protocol-Version` is passed through as is and not enforced; the child
+decides.
+
+### Cancellation
+
+- Client sends `notifications/cancelled` (2025): `requestId` rewritten,
+  forwarded, pending entry dropped, the SSE stream ended.
+- Client drops the POST SSE stream: for a 2026 request (version in `_meta`),
+  that is the cancellation signal by spec, so the bridge sends
+  `notifications/cancelled` to the child. For a 2025 session, disconnect is
+  not a cancellation by spec: the request keeps running and its response is
+  discarded.
+
+### Framing, size limits, backpressure
+
+- stdout: newline-delimited JSON, `\r` trimmed, line cap 16 MiB. An oversize
+  line is discarded up to the next newline and logged ("message too large").
+  Non-JSON lines (servers that print banners to stdout, a common bug) are
+  logged as `(stdout) …` and ignored, not fatal. A top-level array from the
+  child is split into messages.
+- stdin: `serde_json::to_vec` (escapes newlines) + `\n`, written by one
+  writer task fed by a bounded channel (64). POST handlers await capacity, so
+  a slow child pushes back on HTTP.
+- The stdout reader never awaits a consumer. Each sink has a byte budget:
+  8 MiB per POST stream, 1 MiB per GET stream. Over budget → that stream is
+  closed (POST: pending entry dropped; GET: client reopens). One slow client
+  cannot stall the child or other sessions.
+- Max 256 in-flight requests per bridge → 503 beyond.
+
+### Process death
+
+1. Every pending client request gets a JSON-RPC error on its stream,
+   `{"code":-32603,"message":"The server stopped while handling this request."}`,
+   then the stream ends.
+2. GET streams close. Pending child→client requests are dropped. Sessions
+   and the initialize cache are cleared.
+3. While no child runs (restarting, crashed, installing) the bridge answers
+   POST with `503` + `Retry-After: <s>` and a plain-text reason. Requests are
+   never queued for a child that isn't there yet. Writes into a freshly
+   spawned child are fine without waiting: the stdin pipe buffers until the
+   server reads.
+
+### stderr
+
+Split into lines, lossy UTF-8, 4 KiB line cap, pushed to `LogBook` with
+`source: "stderr"`. Rate limit 100 lines/s with a burst of 200; the overflow
+becomes one `(… 312 lines skipped)` line. Without it a chatty server floods
+the 500-line ring and the `server:log` IPC stream. Stdout noise (non-MCP
+lines) goes through the same cap and limit. Terminal escapes (CSI
+colours and cursor moves, OSC titles and links) are stripped here, as are
+they from stdout noise, MCP log messages and installer lines
+(`stdio_bridge::strip_ansi`), so logs, details and "last words" read clean;
+a line that was only escapes is dropped. The UI never strips.
+
+### Spawning and graceful stop
+
+Uses [`process-wrap`](https://github.com/watchexec/process-wrap) (tokio
+flavour): `ProcessGroup::leader()` on Unix, `JobObject` +
+`CreationFlags(CREATE_NO_WINDOW)` on Windows, `KillOnDrop` everywhere.
+`npm`/`node` and `uv` spawn grandchildren, so we always kill the group, never
+just the pid. Rejected: plain `tokio::process` (leaks grandchildren);
+`command-group` (superseded by process-wrap).
+
+| Step | macOS / Linux | Windows |
+|---|---|---|
+| 1 | close stdin (well-behaved stdio servers exit on EOF) | close stdin |
+| 2 | wait 2 s | wait 2 s |
+| 3 | `SIGTERM` to the process group | `TerminateJobObject` (no usable console-ctrl event without a shared console) |
+| 4 | wait 2 s, then `SIGKILL` to the group | — |
+
+4 s at most per child, all children in parallel, inside the existing 5 s
+`SHUTDOWN_TIMEOUT`.
+
+If the app itself dies: Windows job objects use `KILL_ON_JOB_CLOSE`, so the
+tree dies with us. Linux: `PR_SET_PDEATHSIG(SIGKILL)` on the direct child via
+`pre_exec`. macOS has no equivalent, so every spawn writes
+`<app_data>/run/<name>.<generation>.json` `{pid, pgid, start_time, exe}`
+(one file per run, so a predecessor still stopping after Pause → Resume
+never deletes the new child's file). At startup the
+manager kills leftover groups whose pid and start time still match (checked
+with `sysinfo`, so a reused pid is never killed), then deletes the file. If
+Quit runs out of `SHUTDOWN_TIMEOUT`, the same sweep kills what is left.
+
+### rmcp (official Rust SDK): use it or not
+
+**Not in the product.** At most a dev-dependency for one conformance test.
+
+| | rmcp | hand-rolled |
+|---|---|---|
+| Data path | Typed models: a proxy has to implement `ServerHandler` and `ClientHandler` per method. Unknown methods and fields (vendor extensions, 2026's `server/discover`, tasks) need an rmcp release first. | `serde_json::Value` passthrough; only `id`, `method`, `progressToken` are looked at. |
+| Session semantics | `StreamableHttpService` + `SessionManager` assume one handler instance per session; `legacy_session_mode` (default on) shows it is mid-move to 2026 stateless. Our model (N sessions → 1 child, cached handshake, id rewriting) fights it. | Exactly what we need, about 1.5–2k LOC. |
+| Size and deps | Pulls axum/tower, SSE helpers, schemars and macros; we already ship hyper 1 + httparse. | No new HTTP stack. |
+| Maturity | 0.x with frequent breaking changes, tracking a spec that just changed shape. | We own the churn, but it's small. |
+| Stdio client (`TokioChildProcess`) | Thin; it doesn't kill process groups or job objects. | process-wrap does. |
+
+Its value would be as an independent client test. Not added in 3a: its
+dependency tree risks pulling a second rustls provider (aws-lc-rs) into the
+graph, which the stack rules forbid.
+
+## 2. Supervisor (`mcpwarp-core::processes`)
+
+### Ownership
+
+```rust
+pub struct ProcessManager { /* cheap clone, like LogBook */ }
+impl ProcessManager {
+    /// 3a: no runtimes yet (3b adds them); `Launcher` is the seam tests use.
+    pub fn new(launcher: Arc<dyn Launcher>, dirs: Dirs, secrets: Arc<dyn SecretStore>, logs: LogBook) -> Self;
+    /// Starts (or keeps) the child for `name`; returns the bridge URL at once
+    /// (the listener binds before install/spawn).
+    pub async fn ensure(&self, name: &str, spec: RunSpec) -> Result<Url, ProcessError>;
+    /// Pause / remove: gone from the states at once; the future resolves when the process has exited.
+    pub fn stop(&self, name: &str) -> impl Future<Output = ()> + Send + 'static;
+    pub fn restart(&self, name: &str);         // user "Try again"; clears the crash-loop cap
+    pub fn subscribe(&self) -> watch::Receiver<BTreeMap<String, ProcessState>>;
+    pub async fn shutdown(&self);              // quit; bounded by the caller
+}
+```
+
+Created once in `AppState::new` and passed into `EngineOptions`; it survives
+`AppState::restart`. On add/enable the engine calls `ensure` and stores the
+URL in `Entry.local_url`; `Route.target` comes from `local_url` for
+stdio/package servers and from `Target::http_url()` for HTTP. The engine
+subscribes to process states and merges them into `ServerView.process` on
+publish. `ensure` with an identical spec is a no-op, so a new engine after an
+endpoint change does not bounce children.
+
+Rejected: supervisor inside the engine (an endpoint change would restart
+every child); supervisor in the bridge crate (it needs config, secrets and
+the install logic that belong to core).
+
+### When a child runs
+
+**A child runs if and only if its server is enabled locally**, whatever the
+sign-in, tunnel or kill-switch state. Started at app start (from config), on
+add, on Resume. Stopped on Pause, Remove, Pause all and Quit.
+
+- **Stop all traffic does not stop children.** It closes the tunnel, which
+  already cuts the only public path in; relay tasks in flight are aborted as
+  today. Children are request-driven and idle without traffic, and killing
+  them would add a multi-second, failure-prone step to a switch that must
+  cut first and never fail. Rejected: kill children too (slower switch,
+  restart cost and lost state on resume, and it doesn't add safety since the
+  bridge only listens on loopback behind a random path).
+- **Pause stops the child.** Paused = "not serving", so free the RAM.
+- **Disabled on the dashboard:** the child keeps running (the relay answers
+  503). Rejected: stopping it, because the dashboard can flip it back any
+  time and a cold start (or install) would then delay the first request.
+- **Registration is independent of the process.** A restarting child doesn't
+  unregister; the bridge answers 503 meanwhile. Rejected: register only
+  while Running (dashboard flapping on every crash).
+
+### Restart policy
+
+| Rule | Value |
+|---|---|
+| Restart on any exit while enabled, including exit code 0 | yes (a stdio server never exits by itself) |
+| Backoff | 1 s, 2 s, 5 s, 10 s, 30 s (cap) |
+| Backoff reset | after 60 s of uptime |
+| Crash-loop cap | 5 exits with uptime < 60 s within 10 min → `Crashed{gave_up: true}`, no more automatic restarts |
+| Spawn error (missing runtime, ENOENT, EACCES) | `Crashed{gave_up: true}` at once; retrying won't help |
+| Install error, network (offline, DNS, refused/reset connection) | `Crashed{gave_up: false, retry_in}`: 30 s, 1 min, 5 min (cap), indefinitely |
+| Install error, the installer refused (`E404`/`ETARGET`, no solution, a failed build, the 10 min timeout) | the same backoff, but `Crashed{gave_up: true}` after 3 tries ("mcpwarp couldn't install … after 3 tries. The logs say why.") |
+| User "Try again" / Pause then Resume / config edit | clears the cap, starts now |
+
+### States (core, serialised to the UI)
+
+```rust
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ProcessState {
+    Installing { phase: ProgressPhase },              // downloading | installing (resolving only happens in the test step)
+    Starting,                                          // spawned, < 1 s alive
+    Running { pid: u32, since_ms: u64 },
+    Restarting { in_ms: u64, attempt: u32, last_exit: Exit },
+    Crashed { last_exit: Option<Exit>, message: String, gave_up: bool, retry_in_ms: Option<u64> },
+    Stopped,
+}
+pub struct Exit { code: Option<i32>, signal: Option<String>, uptime_ms: u64 }
+```
+
+`ServerState` (tunnel registration) is unchanged. `ServerView` gains
+`process: Option<ProcessState>` (`None` for HTTP servers). Two orthogonal
+axes are simpler than folding process states into `ServerState`, and the UI
+picks words from both (§6).
+
+Lifecycle lines in the log book (`source: "app"`): `Installing
+@scope/pkg 1.2.3`, `Starting`, `Stopped (exit code 1) after 3 s`,
+`Restarting in 5 s`, `Gave up after 5 quick stops`. Arguments and env
+values are never logged.
+
+### Targets
+
+```rust
+pub enum Target {
+    Http { url: Url },
+    /// Developer-only "Custom command". Runs `command` as given; `node`, `npx`,
+    /// `npm`, `uv`, `uvx` as a bare name resolve to the bundled runtimes.
+    Stdio { command: String, args: Vec<String>, env_keys: Vec<String>, cwd: Option<PathBuf> },
+    Package { registry: Registry, package: String, version: String,
+              command: Option<String>, args: Vec<String>, env_keys: Vec<String>, cwd: Option<PathBuf> },
+}
+pub enum Registry { Npm, Pypi }
+```
+
+Change from ARCHITECTURE.md: `env: BTreeMap<String,String>` becomes
+`env_keys: Vec<String>`; values live in the keychain (§4). `Package` stores
+intent, never resolved runtime paths: the app bundle path changes on update
+and under App Translocation, so the `RunSpec` (absolute program + args + env)
+is resolved at every start. No saved config has a `stdio` target today
+(`server_add` rejects it), so the revision is free.
+
+## 3. Bundled runtimes
+
+### Pins (current at time of writing, all at least two weeks old)
+
+| Runtime | Version | Source |
+|---|---|---|
+| Node.js | 24.21.0 (LTS "Krypton", 2026-09-07) | `https://nodejs.org/dist/v24.21.0/` + `SHASUMS256.txt`/`.sig` |
+| uv | 0.12.19 (2026-09-25) | `https://github.com/astral-sh/uv/releases/download/0.12.19/` + per-asset `.sha256` |
+
+Re-checked 2026-10-11 for 3b: 24.21.0 is still the newest 24.x. uv moved
+from 0.12.18 to 0.12.19, the newest release at least two weeks old
+(0.12.20–0.12.24 and 0.13.0 are 2026-09-28 or later); take those in a later
+bump. The pins live in `scripts/runtimes.lock.json`.
+
+### Artifacts per target
+
+| Rust target | Node archive | uv archive |
+|---|---|---|
+| `aarch64-apple-darwin` | `node-v24.21.0-darwin-arm64.tar.gz` | `uv-aarch64-apple-darwin.tar.gz` |
+| `x86_64-apple-darwin` | `node-v24.21.0-darwin-x64.tar.gz` | `uv-x86_64-apple-darwin.tar.gz` |
+| `x86_64-pc-windows-msvc` | `node-v24.21.0-win-x64.zip` | `uv-x86_64-pc-windows-msvc.zip` |
+| `aarch64-pc-windows-msvc` | `node-v24.21.0-win-arm64.zip` | `uv-aarch64-pc-windows-msvc.zip` |
+| `x86_64-unknown-linux-gnu` | `node-v24.21.0-linux-x64.tar.gz` | `uv-x86_64-unknown-linux-gnu.tar.gz` |
+| `aarch64-unknown-linux-gnu` | `node-v24.21.0-linux-arm64.tar.gz` | `uv-aarch64-unknown-linux-gnu.tar.gz` |
+
+`.tar.gz` and `.zip` only: macOS bsdtar, Windows 10+ `tar.exe` (bsdtar,
+reads zip) and GNU tar all extract them without `xz`.
+
+### Build script
+
+`scripts/runtimes.mjs` (plain Node 24, no deps; Node is already required to
+build the UI). Rejected: a Rust `xtask` (more code for the same job); shell
+scripts (two dialects for Windows).
+
+| pnpm script | Does |
+|---|---|
+| `pnpm runtimes` = `node scripts/runtimes.mjs fetch [--target <t>]` | `<t>` is a stage name (`darwin-arm64`, `win32-x64`, `linux-x64`) or a Rust triple; else `TAURI_ENV_TARGET_TRIPLE` (the Tauri CLI sets it for `beforeBuildCommand`, confirmed in the config reference), else the host. Downloads into `src-tauri/runtimes/cache/`, checks sha256 against `scripts/runtimes.lock.json` (a mismatch deletes the download and exits 1, which fails `tauri build`), extracts each archive into its own new folder, copies only what's needed (below), refuses symlinks in the result, signs (macOS, `scripts/sign-runtimes.sh`, a no-op without `APPLE_SIGNING_IDENTITY`), writes `src-tauri/runtimes/<os>-<arch>/`. Idempotent: does nothing if the stage's `runtimes.json` matches the lock. |
+| `node scripts/runtimes.mjs check [--target <t>]` (or `--check`) | Reports what is staged, with sizes; exits 1 if `<t>` is missing or doesn't match the lock. |
+| `pnpm runtimes:update --node <v> --uv <v>` | Rewrites the lock from upstream: Node `SHASUMS256.txt`, verified with `gpgv` against the keyring Node publishes for it (`nodejs/release-keys`, `gpg-only-active-keys/pubring.kbx`, pinned in the script to commit `481637f8…` and its sha256, so a keyring change is a reviewed diff too; the user's own keyring is never touched; `--no-gpg` skips it), checksums checked against `^[0-9a-f]{64}$`, uv `.sha256` files. Version bumps are a reviewed lock-file diff. |
+
+One stage per target, `src-tauri/runtimes/<os>-<arch>/` (Node's platform
+names). `tauri.conf.json` has `"beforeBuildCommand": "pnpm runtimes && pnpm build"`;
+the resource mapping is per OS, in the platform config files Tauri merges
+into it (one arch per OS in phase 3, §9 decision 4):
+
+```json
+// tauri.macos.conf.json (windows: runtimes/win32-x64/, linux: runtimes/linux-x64/)
+"bundle": { "resources": { "runtimes/darwin-arm64/": "runtimes/" } }
+```
+
+`.gitignore`: `/src-tauri/runtimes/cache/`, `/src-tauri/runtimes/*/*`,
+`!/src-tauri/runtimes/*/.keep`. The committed `.keep` in each of the three
+stage folders keeps the resource path valid on a fresh clone (tauri-build
+fails on a missing one), so `cargo test --workspace` and `pnpm tauri dev`
+work without downloads (the app then reports the runtimes missing, §3
+Resolution). tauri-build copies resources into `target/<profile>/` on every
+build, so `tauri dev` finds them through the Resource dir too.
+
+Rejected: `externalBin`. It takes single executables with a target-triple
+suffix next to the main binary; Node needs its `lib/node_modules/npm` tree.
+Also rejected: universal macOS builds (both arches' runtimes, about +170 MB);
+ship one DMG per arch (the Tauri CI matrix already does this).
+
+### Stage layout (bundle `Resources/runtimes/`)
+
+```
+runtimes.json      {"v":1,"target":"darwin-arm64",
+                    "node":{"version":"24.21.0","sha256":"…","exe":"node/bin/node",
+                            "npm_cli":"node/lib/node_modules/npm/bin/npm-cli.js",
+                            "npx_cli":"node/lib/node_modules/npm/bin/npx-cli.js",
+                            "npm":"node/bin/npm","npx":"node/bin/npx"},
+                    "uv":{"version":"0.12.19","sha256":"…","exe":"uv/uv","uvx":"uv/uvx"}}
+node/bin/node      (Windows: node/node.exe, npm at node/node_modules/npm)
+node/bin/npm  node/bin/npx   shims (Windows: node/npm.cmd, node/npx.cmd from upstream)
+node/lib/node_modules/npm/…
+node/LICENSE
+uv/uv  uv/uvx      (Windows: uv.exe uvx.exe; uvw.exe is left out)
+.keep
+```
+
+Copied rather than pruned: the node binary, npm and Node's `LICENSE`; so
+`include/` (64 MB), `share/`, `CHANGELOG.md`, `README.md`, corepack and the
+upstream `bin/npm`, `bin/npx`, `bin/corepack` symlinks never reach the
+stage (resource copying is not guaranteed to keep symlinks; the script
+refuses any). mcpwarp itself never calls `npm`/`npx` by name, but servers,
+npm lifecycle scripts and wrappers do (`sh -c 'npx …'`), so the stage has
+regular-file shims in their place, on the child's `PATH` through the node
+bin dir: `node/bin/npm` and `node/bin/npx` are executable `#!/bin/sh`
+scripts that take their folder from `${0%/*}` (`dirname` only for a
+slash-less `$0`, so a `PATH` without `/usr/bin` still works) and
+`exec "$bin/node" "$bin/../lib/node_modules/npm/bin/{npm,npx}-cli.js" "$@"`;
+on Windows upstream's `npm.cmd`/`npx.cmd` are copied next to `node.exe`
+(they find `node.exe` and `node_modules\npm` beside themselves). Unlike
+upstream's `npm.cmd`, which hands over to a globally installed npm under
+the npm prefix when there is one, the Unix shim always runs the bundled
+npm. `Runtimes::load` counts Node as present only when both launchers
+exist and are executable, and `runtimes.mjs` restages when they're missing,
+lack the exec bit or differ from what the script writes. npm's own
+`docs/` and `man/` are dropped (`npm help` is never called); npm 11.19.0
+ships no test folders. uv's archives carry no license
+file, so there is no `uv/LICENSE-*`. Paths come from `runtimes.json`, so
+Rust has no per-OS layout logic.
+
+### Resolution at runtime
+
+The Tauri layer (`src-tauri/src/runtimes.rs`) picks the first folder with a
+`runtimes.json`, in debug builds only: `MCPWARP_RUNTIMES_DIR` (tests, dev),
+then `src-tauri/runtimes/<os>-<arch>` (so a fresh `pnpm runtimes` wins over
+a stale copy tauri-build left in `target/debug/runtimes`); then
+`app.path().resolve("runtimes", BaseDirectory::Resource)`. A debug app
+built on another machine has no such source folder and uses its
+resources. `mcpwarp_core::processes::Runtimes::load` reads the
+manifest into `Runtimes { node: Option<Node{version, exe, npm_cli, npx_cli}>, uv: Option<Uv{version, uv, uvx}> }`
+with absolute paths, checking each file exists (and, on Unix, is
+executable) and that no manifest path leaves the folder. Resolved once at
+startup, logged (`bundled runtimes dir=… node=… uv=…`) and handed to the
+`ProcessManager` (`with_runtimes`). A runtime that's missing is `None`;
+custom commands then fall back to the system's tools (3a behaviour, below);
+package servers go to
+`Crashed{gave_up:true, message:"This copy of mcpwarp is missing its Node.js/Python tools. Reinstall mcpwarp."}`,
+and `server_add`/`package_test` for a package refuse with that message.
+
+In a custom command, a bare `node`, `npm`, `npx`, `uv`, `uvx`, `python` or
+`python3` runs the bundled tool: `npm`/`npx` as `node <npm_cli|npx_cli> …`,
+`python…` as `uv run --no-project python …` (uv fetches a managed CPython
+into `UV_PYTHON_INSTALL_DIR` on first use, about 25 MB; verified with
+`uv run --no-project python -c … -x`, trailing arguments reach Python).
+Unix matches the name exactly; Windows ignores case and a trailing
+`.exe`/`.cmd` (`NPX.cmd` → npx). A path, any other name, or a name whose
+runtime is missing runs as given.
+Resource dirs: macOS `<app>/Contents/Resources`, Windows the install dir,
+Linux `/usr/lib/mcpwarp` (deb/rpm) or the AppImage mount (changes per run,
+which is fine because we resolve every launch).
+
+mcpwarp itself always runs npm as `node <npm_cli> …`, never through the
+`npm`/`npm.cmd` shims. That skips the `.cmd` problem on Windows (batch
+files need `cmd.exe`, and Rust's `Command` refuses or mangles some
+arguments for `.bat`/`.cmd` since the 2024 "BatBadBut" fix). The shims are
+only for what the child itself runs by name.
+
+### Child environment
+
+Start from an empty env (`LaunchSpec.clear_env`), copy an allow-list, then
+set ours. Built by `mcpwarp_core::processes::runtimes::child_env`; this
+replaces 3a's "inherit everything + Homebrew on `PATH`".
+
+| Group | Variables |
+|---|---|
+| Inherited everywhere (if set, names matched ignoring case) | `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TZ`, `TMPDIR`; proxies `HTTP(S)_PROXY`, `ALL_PROXY`, `NO_PROXY` (and their lowercase forms); CA bundles `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS` |
+| Inherited on Linux | `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS` |
+| Inherited on Windows | `SystemRoot`, `SystemDrive`, `windir`, `ComSpec` (npm scripts need it), `PATHEXT`, `OS`, `USERNAME`, `USERDOMAIN`, `COMPUTERNAME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `PUBLIC`, `ALLUSERSPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`, `ProgramData`, `ProgramFiles`, `ProgramFiles(x86)`, `ProgramW6432`, `CommonProgramFiles`, `CommonProgramFiles(x86)`, `PROCESSOR_ARCHITECTURE`, `NUMBER_OF_PROCESSORS` |
+| `PATH` | `<node bin dir>` (node and the npm/npx shims), `<uv dir>`, then the OS defaults (`/usr/bin:/bin:/usr/sbin:/sbin`; Windows `<SystemRoot>\System32;<SystemRoot>`), then on macOS always `/opt/homebrew/bin:/usr/local/bin` (Finder-launched apps lack them, and servers shell out to `docker`, `git` and the like). A package's own bin dir (`node_modules/.bin`, or uv's `bin/`) comes first of all. Only when a bundled runtime is missing (a dev build without `pnpm runtimes`) the app's own `PATH` follows |
+| npm | `npm_config_cache=<cache>/npm`, `npm_config_prefix=<data>/npm-global`, `npm_config_userconfig=<data>/npmrc` (isolated from the user's `~/.npmrc`), `npm_config_update_notifier=false`, `npm_config_fund=false`, `npm_config_audit=false`, `npm_config_loglevel=warn`, `NO_UPDATE_NOTIFIER=1` |
+| uv | `UV_CACHE_DIR=<cache>/uv`, `UV_PYTHON_INSTALL_DIR=<data>/python`, `UV_PYTHON_PREFERENCE=only-managed`, `UV_NO_CONFIG=1`, `UV_NO_PROGRESS=1`, `UV_TOOL_DIR=<data>/uv-tools`, `UV_TOOL_BIN_DIR=<data>/uv-tools/bin` (so a custom command's `uv tool install` never writes to `~/.local`); 3c overrides the last two per install (§4) |
+| Removed | everything else, e.g. `NODE_OPTIONS`, `NODE_PATH`, `PYTHONPATH`, `PYTHONHOME`, `VIRTUAL_ENV`, `npm_config_*`, cloud credentials, and `SSH_AUTH_SOCK` on purpose (a server has no business using the user's SSH keys). Tests feed a fake parent env with `AWS_SECRET_ACCESS_KEY`, `SSH_AUTH_SOCK` and friends and assert they're absent |
+| Server's own | the user's env vars (from the keychain), applied last; they may override any of the above |
+
+No `CI=1`: it isn't needed for quiet npm/uv (the settings above do that)
+and it changes how some programs behave.
+
+`<data>` = Tauri app-data dir (`~/Library/Application Support/io.mcpwarp.desktop`),
+`<cache>` = app-cache dir (`~/Library/Caches/io.mcpwarp.desktop`). Caches
+may be purged by the OS; installed packages and uv's Python never go there.
+`UV_PYTHON_INSTALL_DIR` never changes after first use (uv venvs keep
+absolute interpreter paths).
+
+**Python interpreter:** uv is bundled, CPython is not. On the first PyPI
+install uv downloads a managed CPython (about 20–30 MB compressed) into
+`<data>/python`, inside the same networked install step as the package. See
+open question 2.
+
+### Size budget (design-time estimate; 3b's measurement below)
+
+| Piece | Unpacked | In installer (compressed) |
+|---|---|---|
+| Node, pruned (`bin/node` 116 MB + npm 16 MB + license) | ~133 MB | ~23 MB (the full `.tar.xz` incl. headers is 27 MB) |
+| uv + uvx | ~35 MB | ~15 MB |
+| **Total added per arch** | **~170 MB on disk** | **~40 MB DMG** |
+
+Windows archives are smaller (Node zip 38 MB), Linux larger (Node tar.gz
+58 MB). Budget: +45 MB per installer, +180 MB installed. 3b checks this.
+
+**Measured in 3b** (darwin-arm64, Node 24.21.0, uv 0.12.19, after the copy
+rules above). `node scripts/runtimes.mjs check` reports smaller numbers
+(node 125.7, uv 35.8, total 161.5 "MB"): it sums file bytes and divides by
+1024², so its "MB" are MiB of file content, while `du` counts allocated
+disk blocks:
+
+```sh
+du -sk src-tauri/runtimes/darwin-arm64/node src-tauri/runtimes/darwin-arm64/uv
+#   133028 node   (bin/node 122,129,232 B; npm 13 MB after docs/man)
+#    36668 uv     (uv 37,194,640 B + uvx 351,952 B)
+tar -czf - -C src-tauri/runtimes darwin-arm64 | wc -c        # 59,084,800
+# pnpm tauri build --debug --bundles app,dmg, with and without the runtimes
+# (baseline: --config '{"build":{"beforeBuildCommand":"pnpm build"},"bundle":{"resources":null}}')
+#   .app  72.38 MiB -> 233.98 MiB   (+161.6 MiB)
+#   .dmg  17,402,666 B -> 76,310,393 B   (+58.9 MB, +56.2 MiB)
+```
+
+| Piece | Unpacked (measured) |
+|---|---|
+| Node, pruned | 129.9 MiB (`du`: 133,028 KiB) |
+| uv + uvx | 35.8 MiB (36,668 KiB) |
+| **Total** | **165.7 MiB on disk, +58.9 MB DMG** |
+
+The installed size is within the +180 MB budget; **the DMG is over the
++45 MB budget by ~14 MB.** The estimate above assumed xz-like compression;
+the DMG uses zlib (UDZO), close to `.tar.gz` (Node's own darwin-arm64
+`.tar.gz` is 52.9 MB vs 27 MB `.tar.xz`). Options, not taken in 3b: an
+LZFSE/LZMA DMG (`hdiutil convert -format ULFO|ULMO` after bundling), or
+accept ~+60 MB. Debug and release app binaries differ, so the absolute
+sizes above are debug; the delta is the runtimes alone.
+
+### macOS signing and notarization
+
+Measured: the upstream `node` is signed by the Node.js Foundation with
+hardened runtime, **but carries `com.apple.security.get-task-allow`**, which
+notarization rejects. So `node` must be re-signed by us. `uv` is Developer
+ID-signed by its publisher with hardened runtime; re-sign it anyway so every
+nested binary has one identity and a secure timestamp.
+
+**Verified in 3b** on the extracted `node-v24.21.0-darwin-arm64.tar.gz` and
+`uv-aarch64-apple-darwin.tar.gz` (0.12.19):
+
+```sh
+codesign -d --entitlements - src-tauri/runtimes/darwin-arm64/node/bin/node
+#   allow-dyld-environment-variables, allow-jit, allow-unsigned-executable-memory,
+#   disable-executable-page-protection, disable-library-validation,
+#   com.apple.security.get-task-allow = true      <- present: must be re-signed
+codesign -dvvv src-tauri/runtimes/darwin-arm64/node/bin/node
+#   Authority=Developer ID Application: Node.js Foundation (HX7739G8FX)
+#   flags=0x10000(runtime), Timestamp=8 Sep 2026
+codesign -dvvv src-tauri/runtimes/darwin-arm64/uv/uv     # (uvx the same)
+#   Authority=Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)
+#   flags=0x10000(runtime), no entitlements
+```
+
+So the claim holds: `get-task-allow` is there and node must be re-signed.
+
+Also settled in 3b (from the tauri-bundler source,
+`crates/tauri-bundler/src/bundle/macos/app.rs`): the bundler signs
+frameworks, `externalBin`, the main binary and the `.app` itself, but **not
+files under `Resources`** (`copy_resources` adds nothing to the sign list).
+So it never re-signs node with the app's entitlements, and nested binaries
+must be signed by us before `tauri build`. Unsigned local builds keep the
+upstream signatures intact (`codesign -v --strict` on the bundled node
+passes; JIT runs).
+
+The entitlements file is `src-tauri/Entitlements.plist` (allow-jit,
+allow-unsigned-executable-memory, disable-library-validation), used only by
+`scripts/sign-runtimes.sh` for node. It is deliberately **not** referenced
+from `bundle.macOS.entitlements`: Tauri never re-signs `Resources`, so
+that would do nothing for node and would only loosen the main app's
+hardened runtime (the app's own WebView JIT runs in WebKit's processes, not
+ours). The main app keeps Tauri's default entitlements. The signing
+identity comes from `APPLE_SIGNING_IDENTITY` only (never in the config);
+Tauri reads the same variable.
+
+| Entitlement | Why |
+|---|---|
+| `com.apple.security.cs.allow-jit` | V8 JIT under hardened runtime |
+| `com.apple.security.cs.allow-unsigned-executable-memory` | V8 (upstream Node sets it) |
+| `com.apple.security.cs.disable-library-validation` | load third-party native addons (`.node` files from npm, e.g. `better-sqlite3` prebuilds) that aren't signed by our team |
+
+Dropped from upstream: `get-task-allow` (notarization),
+`allow-dyld-environment-variables`, `disable-executable-page-protection`
+(add back only if a JIT crash shows up in 3b testing).
+
+**Deploy-time re-signing.** `pnpm runtimes` (the `beforeBuildCommand`)
+runs `scripts/sign-runtimes.sh src-tauri/runtimes/darwin-arm64` on macOS
+after staging, and again on an already-staged tree, so setting the identity
+later still signs. Without `APPLE_SIGNING_IDENTITY` it prints a line and
+exits 0. With it:
+
+```sh
+codesign --force --options runtime --timestamp \
+  --entitlements src-tauri/Entitlements.plist -s "$APPLE_SIGNING_IDENTITY" <stage>/node/bin/node
+codesign --force --options runtime --timestamp -s "$APPLE_SIGNING_IDENTITY" <stage>/uv/uv <stage>/uv/uvx
+codesign --verify --strict <each>
+```
+
+`--force` replaces upstream's signature (dropping `get-task-allow`,
+`allow-dyld-environment-variables`, `disable-executable-page-protection`).
+The npm/npx shims are shell scripts, not Mach-O, so they need no signature.
+Then `APPLE_SIGNING_IDENTITY=… APPLE_ID=… APPLE_PASSWORD=… APPLE_TEAM_ID=… pnpm tauri build --target aarch64-apple-darwin`
+signs and notarizes the app around the already-signed runtimes.
+
+Signing `--deep` is discouraged (Apple's guidance; it applies one set of
+options and entitlements to every nested binary, which would strip node's
+JIT entitlement or put it on uv) and neither we nor Tauri use it for
+signing: nested code is signed explicitly, inside out (node, uv and uvx by
+`sign-runtimes.sh` first, then Tauri signs the main binary and finally the
+`.app`, whose seal covers the already-signed files under `Resources`).
+`--deep` appears below only in `codesign --verify`, where it means "check
+everything nested", which is what we want. Check afterwards:
+`codesign --verify --deep --strict mcpwarp.app`, `spctl -a -vv mcpwarp.app`,
+`codesign -d --entitlements - mcpwarp.app/Contents/Resources/runtimes/node/bin/node`
+(allow-jit present, get-task-allow absent), then run a custom command
+`npx -y @modelcontextprotocol/server-everything` from the installed app.
+Not done in 3b: no signing identity or notarization credentials here.
+Files that npm/uv download at runtime aren't quarantined (we're not
+sandboxed and don't set `LSFileQuarantineEnabled`), so Gatekeeper never
+sees them.
+
+### Windows notes
+
+`node.exe`, `uv.exe`, `uvx.exe` run directly; uv's tool executables are
+`.exe` trampolines (fine). `CREATE_NO_WINDOW` on every child, or each server
+flashes a console. Install paths under `%APPDATA%\io.mcpwarp.desktop\packages\…`
+can hit `MAX_PATH` with deep `node_modules`; that's why install dirs are a
+hash (`packages\npm\<hash8>`, §4), not the package name, and why
+`npm_config_cache` sits directly under the cache dir. No re-signing needed (Authenticode
+is not checked on nested exes); SmartScreen only looks at the installer.
+
+Checked in 3d (by reading the code and a Windows `cargo check`):
+
+- **No console windows.** Every child goes through
+  `stdio_bridge::ChildProcess::spawn`, which adds `CREATE_NO_WINDOW` and a
+  job object: server children (`StdioServer`), package-test children (the
+  same `Launcher`) and installers (`ProcessRunner`). Console grandchildren
+  (npm's `cmd.exe`, uv's Python) attach to that windowless console instead
+  of opening one; to be confirmed on a VM. The only other spawn is the
+  gated test's own `std::process::Command`.
+- **Tree kill.** process-wrap's `JobObject` sets
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` when `KillOnDrop` is also wrapped
+  (ours is), so the tree dies with the app, installers included; stop uses
+  `TerminateJobObject`.
+- **Path length.** `%APPDATA%\io.mcpwarp.desktop\packages\npm\<hash8>\` is
+  about 75 characters plus the user name, leaving ~180 for npm's (flat)
+  `node_modules`. npm and uv themselves are not limited by `MAX_PATH`
+  (Node's `fs` and Rust's std both use `\\?\` paths); what remains at risk
+  is a server's own native code that opens deep paths, which no layout of
+  ours can fix.
+- **Spaces and quoting.** npm runs as `node.exe <npm_cli> …` from an
+  argument array (Rust's `Command` quotes each one); nothing builds a
+  `cmd /c` string (`cmd` appears only in the snippet parser, which strips
+  it). CI runs the gated runtime test with `USERPROFILE`, `TMP` and the
+  runtimes dir all under a folder with a space (`.github/workflows/ci.yml`).
+
+### Linux notes
+
+**glibc floor: 2.35** (Ubuntu 22.04, Debian 12 and newer). The app binary
+links against the glibc of the machine that builds it, and releases build
+on `ubuntu-22.04`, the oldest GitHub runner, so the floor moves up with that
+image (a newer release runner, or GitHub retiring 22.04); that is higher than what the
+bundled tools need (Node 24's official linux-x64 build: glibc ≥ 2.28,
+kernel ≥ 4.18, built on RHEL 8; uv's `x86_64-unknown-linux-gnu`:
+manylinux_2_17, glibc ≥ 2.17). No musl/Alpine.
+
+**Exec bits survive, no `chmod` at startup.** From the tauri-bundler source:
+resources are copied with `std::fs::copy` (keeps the mode on Unix); the
+deb's data tar is written with `tar`'s `HeaderMode::Deterministic`, which
+keeps `0755` for any file with the user exec bit and `0644` otherwise; the
+AppImage is built from the same data dir. The stage has `0755` on `node`,
+the npm/npx shims, `uv` and `uvx` (from the archives, and the shims are
+written with that mode). A `chmod` fallback would not work anyway: the deb
+installs root-owned files under `/usr/lib/mcpwarp`, and the AppImage mount
+is read-only. If a bit is ever lost, `Runtimes::load` treats the tool as
+missing and the app says "missing its Node.js/Python tools. Reinstall
+mcpwarp." The release workflow checks the modes in the built deb
+(`dpkg-deb -c`) and the extracted AppImage. AppImage resources live in a
+per-run mount; resolved each launch.
+
+## 4. Package model and install flow
+
+### Inputs
+
+| Field | Required | Notes |
+|---|---|---|
+| Registry | yes | npm or PyPI |
+| Package | yes | npm name incl. scope; PyPI project name |
+| Version | no | empty = latest at install time; the **resolved exact version is stored** and never floats |
+| Arguments | no | list, one per line in the UI; `~` and `~/…` mean the home folder (README snippets assume a shell; none runs here) |
+| Env vars | no | name → value; values go to the keychain |
+| Command | no (advanced) | which executable of the package to run when it has several |
+| Working folder | no (advanced) | default `<data>/servers/<name>/` (created). GUI apps start in `/`, where servers that write files would fail. |
+
+### Env values: keychain, all of them
+
+Every env value goes to the OS keychain; `config.json` keeps names only.
+One keychain item per server: service `io.mcpwarp.desktop`, account
+`server-env:<name>`, value a JSON object of `{NAME: value}`. Cap 2 KB
+total (Windows Credential Manager limit ~2.5 KB), checked on save. Reuse the
+`auth::store` keyring wrapper behind a `SecretStore` trait.
+
+Rejected: a "secret" checkbox per variable (non-technical users can't judge
+it, and ARCHITECTURE.md already rules secrets out of `config.json`);
+deferring (README snippets put API keys in env, so day one needs it).
+Arguments are stored in plain `config.json`; the form says to put keys under
+env vars instead.
+
+Write order: keychain first, then config; if the config save fails, the
+keychain item is deleted. Remove: config first, then keychain.
+
+### How a package runs: pre-install, then run the binary
+
+| | Pre-install (chosen) | `npx --yes pkg@ver` / `uvx pkg` (rejected) |
+|---|---|---|
+| Cold start | ~0.2–1 s (node + script) | 2–10 s: registry round-trip every launch, longer on a cache miss |
+| Offline | runs | fails for unpinned versions; pinned works only while the cache survives (OS can purge Caches) |
+| Reproducible | exact version + lockfile on disk | re-resolves dependencies, so a transitive update can break a working server |
+| Crash loop | restarts are cheap | each restart hits the registry |
+
+**npm.** Install dir `<data>/packages/npm/<hash8>/` where `hash8` =
+first 8 hex of sha256(`name@version`), plus `.mcpwarp.json`
+`{registry, package, version, bins: [{name, path}], installed_at}` (every
+program, so a server's Command picks at start). The install runs in place
+and `.mcpwarp.json` is written last as the commit marker; a dir without it
+is half-done and is wiped and reinstalled (crash-safe). Not a temp dir
+renamed at the end: uv's virtualenvs keep absolute paths and break when
+moved, so both registries do it the same way. Command:
+`node <npm_cli> install --prefix <dir> --omit=dev --no-audit --no-fund --loglevel=http -- <pkg>@<exact>`
+(`http` level so each fetch streams as a progress line; `--` so nothing
+after it reads as an option, and npm names may not start with `-`
+anyway). `<exact>` is full semver for npm
+(`MAJOR.MINOR.PATCH[-pre][+build]`), checked on the registry's
+`dist-tags.latest` too before it reaches argv or the dir key.
+Install scripts run (native prebuilds need them; the trust warning covers
+it). The binary comes from `node_modules/<pkg>/package.json` `bin`: the
+user's Command if set, else a string or the single entry, else the entry
+named like the unscoped package, else the test returns `choose_command`
+with the options. Run as `node <dir>/node_modules/<pkg>/<bin-path> <args…>`
+(directly when the file is a native executable), not via the `.bin` shim
+(symlink on Unix, `.cmd` on Windows).
+
+**PyPI.** Per-install tool dir `<data>/packages/pypi/<hash8>/` with
+`UV_TOOL_DIR=<that>/tools`, `UV_TOOL_BIN_DIR=<that>/bin`;
+`uv tool install -- <pkg>==<exact>` with `UV_COMPILE_BYTECODE=1`, so the
+first start doesn't spend the test's 20 s hello compiling bytecode. PyPI names are PEP 503-normalised
+for the install key and the lookup URL (`Mcp_Server` and `mcp-server` share
+one install); versions match as exact strings (`1.0` and `1.0.0` are
+different installs, though PEP 440 calls them equal). A per-install dir lets two servers use
+different versions of one package (uv keeps one version per tool dir). The
+binary is the user's Command, else the single executable in `bin/`, else
+the one named like the package (PEP 503-normalised). Run it directly, with
+the per-install `UV_TOOL_DIR`/`UV_TOOL_BIN_DIR` in its environment too.
+Rejected: `uvx`/`uv tool run` (ephemeral envs in the purgeable cache, same
+problems as npx).
+
+**Resolving "latest"** happens in Rust, before installing, from the registry
+JSON APIs (`https://registry.npmjs.org/<pkg>`, `https://pypi.org/pypi/<pkg>/json`)
+via the existing reqwest client. That is fast, gives a typo check and
+description for the form, and npm's `bin` list. Answers are capped at
+32 MB. Private registries are out of scope (open question 5 if they
+matter).
+
+**Install dirs** are shared by servers with the same `name@version` and
+garbage-collected when no server references them (on remove, and at
+startup, skipped when the config was moved aside or is from a newer app).
+They're never deleted while a child of theirs runs or is still stopping,
+while they're being installed, or (the last test's install, kept from
+before its install starts) until a server starts from it. Per dir, under
+the same lock an install takes to start (and every `ensure` takes before
+it even looks for an install), GC asks whether a server, a stopping child
+or the last test uses it and checks the installs in progress, removes the
+marker, then renames the dir to `packages/.trash-*`; the trash is deleted
+after the loop, with no lock held. One GC runs at a time (a tokio mutex,
+so startup and remove GCs don't race on the trash); leftover `.trash-*`
+dirs (a crash mid-delete) are swept at startup. So an install never starts
+in a dir being deleted, and a crash never leaves a marker on a half-deleted
+tree. Two servers installing the same `name@version` at once share one
+install: a per-key lock, the second waits and reuses it.
+
+**At start**, the supervisor checks `.mcpwarp.json`. Missing (the folder was
+deleted, or an install failed earlier) → `Installing` (needs network) →
+`Starting`. Offline → `Crashed{gave_up:false}` with install backoff. A
+Pause or Remove during an install cancels it (the installer's process group
+is stopped and the half-done dir removed). Quit does the same to a test:
+`ProcessManager` holds the running test's cancel switch, its `shutdown`
+cancels the test and waits for it inside `SHUTDOWN_TIMEOUT`, and the test's
+child has a pidfile (`run/.package-test.<n>.json`) like a server's, so the
+sweep covers it after a crash. So does every installer, for saved servers
+and tests alike (`run/.install.<n>.json`, named after the installer
+program, removed when it ends).
+
+### Test step
+
+Like the HTTP probe, but it installs and runs:
+
+1. Resolve the version (registry API).
+2. Install (as above), streaming npm/uv stderr lines as progress.
+3. Start a temporary bridge + child (not registered, not in config).
+4. Through the bridge's HTTP endpoint: `initialize` (2025-06-18, the probe's
+   version), `notifications/initialized`, `tools/list` (follow
+   `nextCursor`, capped at 10 pages), `DELETE`. Extends `probe.rs` with
+   `probe_tools(url) -> {info, tools: Vec<String>}` so it shares the
+   JSON/SSE parsing.
+5. Stop the child (graceful stop), keep the install for Add.
+
+| Phase | Timeout |
+|---|---|
+| Install | 10 min hard cap; the UI shows progress and Cancel |
+| Start to `initialize` response | 20 s (`HELLO_TIMEOUT` in `package_test.rs`; each request's client timeout is 5 s past it). Short on purpose: a server that starts a web server instead never answers |
+| `tools/list` | 30 s |
+
+Results: `ok{package, version, server_info, tool_count, tool_names[..20]}`,
+`installed{package, version}` (`install_only`; the form no longer uses it),
+`choose_command{package, version, options}`, `not_found{detail}` (no such
+package or version), `install_failed{detail, log_tail}`,
+`exited{exit, log_tail}` (the most common: a missing API key makes the
+server exit at once), `not_mcp{detail, log_tail}`,
+`timeout{phase: install|hello|listing, log_tail}`,
+`looks_like_http{port: number|null, log_tail}`, `cancelled`. `log_tail`
+= last 20 lines of the installer's or the server's own output. A failed
+answer followed by the child exiting within 1 s is reported as `exited`.
+A hello timeout with the child still running whose output reads like a web
+server starting (`http_chatter`: case-insensitive `listening`, `mapped {`,
+`started on`, `server running`, `running on http`, `listening on http`,
+`available at http`, or `port N` as a word of its own; a bare URL is not a
+sign, since servers print the APIs they call; lines mentioning `stdio`,
+`stdin` or `stdout` don't count) is `looks_like_http`, with the first port
+(80 and up) from an `http://` or `https://host:port` or a `port N` in that
+output.
+
+### Trust warning (shown in every package add form, above Install)
+
+> **This runs someone else's code on your computer.**
+> A package can read and change your files and use your internet
+> connection, just like an app you install. mcpwarp can't check what it
+> does. Only add packages from people you trust.
+>
+> ☐ I trust this package
+
+Install and Add stay disabled until it's ticked. Not persisted: each add
+asks again.
+
+## 5. Config schema and Core ↔ UI contract
+
+### `config.json`
+
+```json
+{
+  "version": 2,
+  "servers": [
+    {"name":"echo","target":{"type":"http","url":"http://127.0.0.1:3000/mcp"},"enabled":true},
+    {"name":"github","enabled":true,
+     "target":{"type":"package","registry":"npm","package":"@modelcontextprotocol/server-github",
+               "version":"2025.4.8","args":[],"env_keys":["GITHUB_PERSONAL_ACCESS_TOKEN"]}},
+    {"name":"fetch","enabled":true,
+     "target":{"type":"package","registry":"pypi","package":"mcp-server-fetch","version":"2025.4.7",
+               "command":"mcp-server-fetch","args":["--ignore-robots-txt"],"env_keys":[]}}
+  ],
+  "traffic_stopped": false,
+  "keep_awake": false,
+  "dev_custom_command": false
+}
+```
+
+- `version`: missing = 1. v1 → v2 is additive, so there's no transformation,
+  but `AppConfig::load` gets a `migrate(from)` hook now so the next change
+  has a place to go. Writes always emit `version: 2`.
+- **Forward compatibility:** a `target` with an unknown `type` no longer
+  fails the whole file. `ServerConfig` keeps it as raw JSON
+  (`Target::Unknown(serde_json::Value)`, re-serialised unchanged), and the
+  row shows "Needs a newer version of mcpwarp". Today one unknown target
+  makes the whole config "unreadable" and moves it aside.
+- **Downgrade:** a phase-2 build reading a v2 file with a package target
+  fails to parse, moves the file aside and says so (its existing behaviour).
+  No silent loss; accepted.
+- `dev_custom_command` (default false): shows the "Custom command" card.
+  Also forced on by env `MCPWARP_DEV=1`. Not in the Settings UI in 3a.
+- Optional fields (`command`, `cwd`, empty `args`/`env_keys`) are omitted
+  when empty.
+
+### Types
+
+```ts
+type Registry = "npm" | "pypi";
+type Target =
+  | { type: "http"; url: string }
+  | { type: "stdio"; command: string; args: string[]; env_keys: string[]; cwd?: string }
+  | { type: "package"; registry: Registry; package: string; version: string;
+      command?: string; args: string[]; env_keys: string[]; cwd?: string }
+  | { type: "unknown" };
+type Exit = { code: number | null; signal: string | null; uptime_ms: number };
+type ProcessState =
+  | { state: "installing"; phase: "downloading" | "installing" }
+  | { state: "starting" }
+  | { state: "running"; pid: number; since_ms: number }
+  | { state: "restarting"; in_ms: number; attempt: number; last_exit: Exit }
+  | { state: "crashed"; last_exit: Exit | null; message: string; gave_up: boolean; retry_in_ms: number | null }
+  | { state: "stopped" };
+type ServerView = { name; target: Target; enabled; state: ServerState; process: ProcessState | null };
+type LogLine = { seq; name; ts; line; source: "app" | "stderr" | "stdout" };
+```
+
+### Commands (UI → Rust), additions and changes
+
+- `server_add(name, target)`: `target` also accepts
+  `{type:"package", registry, package, version?, command?, args?, env?: Record<string,string>, cwd?}`
+  (a missing or non-exact `version` is resolved to the latest before
+  saving; refused when the runtimes aren't bundled. No `test_id`: installs
+  are keyed by `name@version`, so a server finds a tested install by itself;
+  a missing one installs in the background and the row shows Installing) and
+  `{type:"stdio", command, args?, env?, cwd?}` (refused unless the dev flag
+  is on: "Custom commands are turned off."). Env values go to the keychain,
+  names to config.
+- `package_lookup(registry?, input)` →
+  `{found:true, registry, package, version, latest, versions: string[], description, homepage, bins: string[] | null, parsed}` |
+  `{found:false, reason:"not_found"|"no_version"|"offline"|"invalid", detail, parsed}`.
+  Takes what the user typed or pasted (parsed by the same rules as
+  `packages.ts`, §6), not a bare name, so a snippet is looked up as is;
+  `parsed` is what was read from it (null if nothing). What the input says
+  (`npx`, `uvx`, a scope) beats `registry` (the toggle). `versions` (recent
+  stable, newest first, ≤ 20) is for the version picker that comes later.
+- `package_suggest(registry, text)` → `{name, version, description?}[]`:
+  autocomplete for the Package field from npm's search
+  (`GET <npm>/-/v1/search?text=<text>&size=25`, reading
+  `objects[].package.{name, version, description, keywords}`), at most 8,
+  packages whose name or keywords contain "mcp" first, npm's order kept
+  otherwise. Names and versions are checked like typed ones; 15 s timeout,
+  2 MB answer cap. Always `[]` for PyPI (no public search API), for under
+  two characters, and on any failure. Lookups and searches share one HTTP
+  client held by `ProcessManager` (`lookup`, `suggest`), so typing reuses
+  its connections.
+- `package_test(test_id, spec)` → `PackageTestResult` (§4), resolves when the
+  test ends. `spec` is the `server_add` package shape plus `install_only?`
+  (install, don't start; kept, though the form now always tests). `test_id` is a UUID minted by
+  the UI so it can cancel and match progress events. One test at a time; a
+  new one cancels the old. The test is registered before any check runs,
+  so a cancel sent meanwhile isn't lost.
+- `package_test_cancel(test_id)`: kills the install or child; the result
+  comes back `cancelled`. An id that isn't the running test is remembered
+  (the last 16), since the cancel can overtake its `package_test`: a test
+  that then begins under it ends `cancelled` at once, before any lookup,
+  install or child.
+- `server_restart(name)`: restart the child now and clear the crash-loop
+  cap. No-op for HTTP servers.
+- `server_set_env(name, env: Record<string, string | null>, renames?: Record<string, string>)`: upsert, `null`
+  deletes; `renames` (`{old: new}`, applied first) moves a saved value to a
+  new name, since the UI never has the values; saves names to config and values to the keychain; restarts the
+  child if it's running (not when nothing changed). If saving the config
+  fails, the old keychain values are restored. Values are never returned to
+  the UI. (Editing other
+  fields = remove and re-add; a general `server_update` waits for a real
+  need.)
+- `runtimes_status()` →
+  `{node: {present, version, path}, uv: {present, version, path}, debug_build}`
+  (`version`/`path` null when missing; `path` is the executable). Settings
+  shows it as one "Runtimes" line ("Node 24.21.0 · uv 0.12.19"; when
+  missing, "not bundled: run pnpm runtimes" in a debug build and "not
+  bundled: reinstall mcpwarp" otherwise, or "Node 24.21.0 · uv missing (…)"
+  for one). The Custom command hint names only the tools whose runtime is
+  present.
+- `snapshot` gains `features: {dev_custom_command: boolean, runtimes: boolean}`
+  (also the `features` command); `runtimes` means **both** Node.js and uv
+  are bundled, false if either is missing (it gates the package card in
+  3c, which needs both).
+- `server_remove`, `server_set_enabled` and Pause all now also stop/start
+  children (through the engine → `ProcessManager`). Removing a package
+  server then collects unused installs.
+
+### Events (Rust → UI)
+
+- `servers:changed`: `ServerView.process` included; the full list as today.
+- `package:progress`: `{test_id: string | null, name: string | null, phase: "resolving"|"downloading"|"installing"|"starting"|"hello"|"listing", line?: string}`.
+  Test installs carry `test_id`; background installs of saved servers carry
+  `name` (and also log to that server's log book, minus npm's per-fetch
+  `http` lines). `line` is an installer line or, during a test, a line of
+  the server's own output, tagged with the phase the test is in; phases
+  never go back.
+- `server:log`: gains `source`: `"stderr"`, `"stdout"` (non-MCP output and
+  the server's MCP log messages), `"app"` for everything else.
+
+## 6. UI
+
+### SourceCards
+
+"From a package" becomes live (`onpackage` prop), the description stays:
+"Install a server from npm or PyPI and run it here." A fourth, dashed
+"Custom command" card ("Run a program on this computer. For developers.")
+shows only when `features.dev_custom_command`. If `features.runtimes` (3b) is false,
+"From a package" is disabled with the tag "Not in this build".
+
+### AddServerSheet
+
+Steps become `choose | local | package | command`. The package form is its
+own component (`PackageForm.svelte`) so the sheet stays a router; the
+existing HTTP form is unchanged. Sheet title "From a package", width 560.
+
+**Fields and copy**, top to bottom:
+
+1. **Package** (one input for a name or a pasted snippet; this replaces a
+   separate paste box and package field). Placeholder
+   `npx -y @modelcontextprotocol/server-filesystem ~/Documents`. Parsed in
+   `src/lib/packages.ts` and in Rust (`processes::packages::input`), both
+   run `tests/fixtures/package-input.json`. A pasted (or, on leaving the
+   field, typed) snippet fills the fields below and leaves the package name
+   in the input ("Filled in from what you pasted."), replacing the env rows
+   (none in the snippet: none left). Placeholder env values like
+   `<YOUR_TOKEN>` are dropped by the form, not the parser (which returns
+   what was pasted). Several JSON servers: the first by name.
+   - `npx [-y|--yes] <pkg>[@ver] [args…]`, `npm exec …`, `pnpm dlx …`, `yarn dlx …` → npm (a `--` right after the package is dropped)
+   - `uvx [--from X] <pkg>[==ver|@ver] [args…]`, `uv tool run …`, `pipx run …` → PyPI
+   - `npm i -g <pkg>`, `pip install <pkg>`, `uv tool install <pkg>`, `uv pip install <pkg>`, `pipx install <pkg>` → registry and name only (value flags like `-r file`, `--target dir` skipped)
+   - any of these behind `cmd /c` or `cmd /k` (Windows snippets)
+   - a bare `@scope/pkg[@ver]` → npm, `pkg==ver` → PyPI, `pkg[@ver]` → the toggle decides
+   - Claude-Desktop-style JSON (`{"mcpServers":{"x":{"command","args","env"}}}`,
+     `servers`, or the inner object) → also fills name and env names (values
+     too, if present); numbers and booleans in `args`/`env` become strings
+     as JavaScript's `String(n)` spells them (`3000.0` → `3000`, `2.50` →
+     `2.5`), on both sides,
+     objects or arrays there are refused
+   - `--index-url`, `--extra-index-url`, `--default-index`, `--index`,
+     `--registry`, `--with`, `--python` (and uvx's `-p`/`-w`), and extras
+     (`pkg[cli]`) → refused: "Custom registries and extra packages aren't
+     supported." (not silently dropped, since the server wouldn't get them)
+   - `docker …` → "Docker servers aren't supported yet."
+   - `node …`, `python …`, a path → "That's a command, not a package." (plus
+     "Use Custom command" when the dev flag is on)
+   - **Suggestions** (npm only): while a partly typed name (≥ 2 characters,
+     no snippet, no version) is in the field, `package_suggest` (debounced
+     300 ms, stale answers dropped by sequence number) fills a listbox under
+     it (`role="listbox"`/`"option"`, focus stays in the input). Down/Up
+     move and wrap, Enter picks, Esc closes the list and stops there (the
+     list is not a layer, so the same Esc doesn't close the sheet); leaving
+     the field closes it. Picking fills the name and its version and the
+     usual lookup runs. Nothing shows for PyPI (no search API).
+2. **Where it's from**: segmented control "npm (JavaScript)" | "PyPI (Python)",
+   disabled ("Set by what you typed.") while the input names the registry.
+3. As you type (debounced 400 ms) → `package_lookup` with the raw input; a
+   lookup answer counts only for the current input and registry, and Test
+   waits for one in flight. Below the package
+   input: "Found: server-github 2025.4.8. GitHub API tools." or "No npm
+   package called “x”." or "Can't check npm right now (offline?)." A miss
+   shows only once the lookup settled and the user paused typing for
+   800 ms, left the field, or pressed Test only / Add server; until then the
+   neutral hint stays, so it never flashes red mid-word.
+4. **Version**: a plain field (the dropdown comes later), prefilled from
+   the input (`pkg@1.2.3`) or else the latest from the lookup, never over a
+   typed one. It belongs to one package: another package name or registry
+   empties it (a typed one too), and so does a lookup miss (unless typed),
+   so Add can never pin one package's version on another. Add sends the
+   version the test resolved.
+   Hint: "mcpwarp keeps this version until you change it. It never updates
+   by itself."
+5. **Options for the server**: textarea, one per line. Hint: "Most servers
+   need none. Don't put keys here; use Settings below."
+6. **Settings** (env vars): rows `NAME` = `value` (masked, eye toggle), "+
+   Add setting". Hint: "Keys and tokens the server's instructions mention,
+   like GITHUB_TOKEN. Kept in your system keychain."
+7. **More options** (collapsed): "Program to run" (a select once a test said
+   `choose_command`, and Test stays off until one is picked; else text) and
+   "Working folder" (must be a full path, checked in the form). A command
+   that refuses (bad folder, no runtimes) shows its own words, not
+   "Couldn't install".
+8. **Name**: auto-suggested from the package (strip scope, `mcp-server-`,
+   `server-`, `-mcp`, `-mcp-server`; lowercase; invalid chars → `-`; ≤30;
+   unique), same validation and hint as the HTTP form.
+9. **Trust warning** with checkbox (§4), last, right above the buttons.
+
+**Footer** (styled like the HTTP sheet's: note on the left, quiet buttons,
+one primary): Cancel (Stop while a test runs) · "Test only" (quiet: install
+and test, don't add) · **Add server** (primary, always). The note reads
+"mcpwarp installs and tests it before adding it." until a test passed.
+"Add server" installs, tests and adds in one go (`package_test`, then
+`server_add` with the version the test resolved; no new command), in the
+same progress panel with a fifth step "Adding it"; a test that already
+passed for exactly this form is not run again. If the test fails after the
+install worked (`exited`, `not_mcp`, `looks_like_http`, a hello or listing
+`timeout`), the panel shows the failure and the footer becomes the note
+"mcpwarp will keep trying to start it after you add it." · Cancel · "Add
+anyway" (secondary), until the form changes. Install failures offer no
+"Add anyway".
+
+**Test panel** (replaces the HTTP form's probe line):
+
+```
+●  Finding the package      ✓
+●  Downloading and installing   (spinner)        Show details ▾
+○  Starting it
+○  Saying hello
+○  Adding it                (only under "Add server")
+```
+
+Under "Add server" a passed test reads as a step: "Saying hello  Works: 12
+tools", then "Adding it" runs, with no big result line.
+
+"Show details" reveals the live npm/uv lines (mono, last 200). Cancel stays
+active throughout. Outcomes:
+
+| Result | Line | Detail |
+|---|---|---|
+| ok | ● **Works: 12 tools** | `read_file, write_file, list_directory…` (first 8) · server name and version |
+| choose_command | This package has more than one program. | select → "Test again" |
+| install_failed | ● **Couldn't install** | "Check the package name and your internet connection." + Copy details |
+| exited | ● **It stopped right away** | "Its last words:" + last stderr lines. "If its instructions mention a key or token, add it under Settings and test again." |
+| not_mcp | ● **It started, but didn't answer like an MCP server** | Check the package name; some packages need an option to start in server mode. |
+| timeout | ● **It took too long to answer** | phase-specific line ("It didn't say hello within 20 seconds.", plus for PyPI "A first Python run can be slow; try again.") + Copy details |
+| looks_like_http | ● **It's a web server, not a direct one** | "It started, but it's serving a web address instead of talking to mcpwarp directly. Add it with 'Running on my computer' using port 3000 from its output, or check its docs for a stdio option." (no port clause when none was found) + its last words |
+
+### Server row
+
+Local label: `npm · server-github 2025.4.8` / `PyPI · mcp-server-fetch 2025.4.7`
+/ `command · my-server` (custom). Servers that run here (package or custom
+command) get a **Settings** button among the row's inline buttons; it opens
+a sheet with the env rows (saved values show as empty "saved; type to
+replace" fields, since values never come back to the UI) and saves through
+`server_set_env`. Status words come from `serverStatus` in
+`words.ts`. If the server is enabled and `process` isn't `running`, the
+process word wins; otherwise the existing tunnel words apply. With traffic
+stopped, local process failures still show (like `failed` today).
+
+| Process state | Word (tone) | Detail line | Actions |
+|---|---|---|---|
+| installing | Installing… (busy) | "Downloading the package. The first time can take a minute." | Logs |
+| starting | Starting… (busy) | — | Logs |
+| restarting | Restarting in 5 s (busy) | "It stopped unexpectedly (exit code 1). mcpwarp is starting it again." | Logs |
+| crashed, gave_up, after exits | Keeps stopping (bad) | "It stopped 5 times in a few minutes, so mcpwarp stopped trying. The logs may say why." | **Open logs**, Try again |
+| crashed, spawn error | Couldn't start (bad) | the message ("This copy of mcpwarp is missing its Node.js/Python tools. Reinstall mcpwarp.") | Try again |
+| crashed, install failed | Couldn't install (bad) | "Check your internet connection. Trying again in 1 min." | Logs, Try again |
+| stopped (paused) | Paused (idle) | as today | |
+| stopped (enabled, e.g. while quitting) | Stopped (idle) | — | |
+| running | existing words (Online / Connecting / Rejected…) | | |
+
+Exit wording: a code → "(exit code N)"; a signal → "(the system stopped
+it)". "Try again" calls `server_restart`; it reuses the row's existing retry
+slot, so no new button is added. Logs: the server's lines (`source:"stderr"` or
+`"stdout"`) are mono, dimmed and tagged, app lines regular.
+
+## 7. Testing strategy
+
+No network in any default test. Everything binds `127.0.0.1:0`.
+
+| Layer | How |
+|---|---|
+| Fake server | `stdio_bridge::testing::FakeServer` (feature `test-util`, as ws-mixer does): an in-process MCP server over any `AsyncRead/AsyncWrite`. The same code ships as bin `fake-mcp` (`src/bin/fake-mcp.rs`), reached from `crates/stdio-bridge/tests/*` via `env!("CARGO_BIN_EXE_fake-mcp")`. Pure Rust, all three OSes. Flags: `--tools N`, `--crash-after N`, `--exit-on-start CODE`, `--stdout-noise`, `--stderr-flood`, `--slow MS`, `--notify-every MS`, `--ignore-eof`, `--ignore-sigterm`, `--grandchild` (spawns a sleeper to test tree kill), `--echo-client-info`, `--close-stdout`; nothing lives past 60 s. Large results, server→client requests, progress, logging and dying mid-request are tools (`huge`, `sample`, `ping_client`, `progress`, `log`, `notify`, `exit`), not flags. The bin includes the same file via `#[path]`. |
+| Bridge, pipe layer (unit, in-process duplex) | id rewriting under concurrent sessions with clashing ids; initialize caching; 404/400 rules; 2026 stateless passthrough; progress token mapping; routing server→client requests; cancellation both ways; budgets (slow GET consumer dropped, others unaffected); oversize line; stdout noise; batch rejection; Host/token checks; SSE vs JSON by `Accept`. |
+| Bridge, process layer (integration, `fake-mcp`) | graceful stop order and timings (`--ignore-eof`, `--ignore-sigterm`); grandchild killed with the group/job; in-flight requests get the error on child death; stderr rate limit; exit code/signal reporting. |
+| Supervisor (core, unit) | `trait Launcher` with a scripted fake child; `tokio::time::pause()` for backoff; crash-loop cap; reset after 60 s uptime; spawn error = no retry; install backoff; pause/resume/remove stop and start; `ensure` with the same spec is a no-op; shutdown is bounded. |
+| Engine + relay + bridge (core) | ws-mixer `Stream::new_in_memory` → relay → bridge over the in-process fake: a public POST reaches the child, SSE streams back, session header round-trips, 503 while restarting. |
+| Installs (core, unit) | `InstallRunner` is the seam: a fake runner writes the layout npm/uv would from the job alone (no processes, no network). Checks bin resolution (string/object/several/Command/PEP 503), install dir naming, the marker and reinstall of a half-done dir, two installs of one `name@version` at once, cancel, progress order, GC (busy and in-use dirs kept), the installer command lines. Registry lookups run against wiremock. The test step runs through `FakeLauncher` + the in-process fake MCP server. |
+| Pidfile sweep | spawn `fake-mcp`, write the pidfile, "restart" the manager, assert killed; a pidfile with a mismatched start time is left alone. |
+| UI (vitest) | `packages.ts`: paste parsing (npx/uvx/JSON/docker/command cases), name suggestion; `words.ts`: process-state words. |
+| Gated integration | `MCPWARP_PACKAGES_TEST=1 cargo test -p mcpwarp-core --test packages -- --nocapture` after `pnpm runtimes` (or with `MCPWARP_RUNTIMES_DIR=<stage>`). Network: with the bundled Node/uv and everything under a temp data dir, runs the real test step for `@modelcontextprotocol/server-everything` (npm) and `mcp-server-fetch` (PyPI, uv fetches a managed Python), asserts tools > 0, starts both as servers from the tested installs, removes them and checks GC deleted both installs. Real packages instead of local fixtures: the npm path install and uv's Python download need the network anyway, and real packages catch registry and `bin` shapes fixtures wouldn't. CI runs it after `pnpm runtimes` on each OS, nightly and on a manual run (it hits npm and PyPI); the runtime test (`MCPWARP_RUNTIMES_TEST=1`, no registry) runs on every push. |
+| Conformance | Not in 3a: rmcp's dependency tree risks a second rustls provider (aws-lc-rs). |
+
+## 8. Delivery plan
+
+The app stays shippable after each chunk: phase-2 behaviour is untouched
+until the package card goes live in 3c.
+
+### 3a: bridge, supervisor, config (size L, ~40%)
+
+- `crates/stdio-bridge` (both layers, `fake-mcp`, tests).
+- `mcpwarp-core::processes` (ProcessManager, restart policy, pidfile sweep,
+  `SecretStore` for env), engine wiring (`local_url`, `ServerView.process`,
+  stop/start on pause/remove/quit), `Target` revision with `env_keys`,
+  `config.version = 2`, `Target::Unknown`.
+- Tauri: `server_restart`, `server_set_env`, `features`, log `source`,
+  shutdown runs engine and manager concurrently inside `SHUTDOWN_TIMEOUT`.
+- UI: "Custom command" card + form (command, args, env, name) behind
+  `MCPWARP_DEV=1` / `dev_custom_command`; process words on the row.
+- Runtimes: none yet. A custom command runs what's on the system (`node`
+  from Homebrew etc.). Its environment is the app's own plus the user's env
+  values; on macOS `/opt/homebrew/bin` and `/usr/local/bin` are appended to
+  `PATH` (Finder-launched apps lack them). Working folder defaults to
+  `<app_data>/servers/<name>/`. Env isolation comes with 3b.
+
+Acceptance: `cargo test --workspace` and clippy clean on macOS. Manually:
+custom command `npx -y @modelcontextprotocol/server-everything` (system
+Node) reachable at its public URL from MCP Inspector and one real remote
+client, with tools/list and a long-running tool streaming progress. Killing
+the child shows Restarting then Online; `--exit-on-start` shows "Keeps
+stopping" after 5 tries; Pause leaves no process (`pgrep -f server-everything`
+empty); Quit leaves none; force-quitting the app then relaunching sweeps the
+leftover. Stop all traffic leaves the child running and the row reads
+"Stopped". Endpoint change in Settings doesn't restart the child (same pid).
+
+### 3b: bundled runtimes (size M, ~15%)
+
+- `scripts/runtimes.mjs`, `scripts/runtimes.lock.json`, entitlements plist,
+  `.gitignore`, `tauri.conf.json` resources and `beforeBuildCommand`,
+  `Runtimes` resolution in the Tauri layer, child env isolation,
+  `runtimes_status`. Bare `node`/`npx`/`uvx` in a custom command resolve to
+  the bundled ones.
+
+Acceptance: fresh clone, `cargo test --workspace` passes with no runtimes.
+`pnpm tauri build --target aarch64-apple-darwin` produces a signed, notarized
+DMG; `spctl -a -vv` accepts the app; `codesign --verify --deep --strict`
+passes. From the installed app, on a Mac without Node or Python, a custom
+command `npx -y @modelcontextprotocol/server-everything` works (proves JIT
+entitlements survived signing). DMG grows by ≤ 45 MB. Lock-file checksum
+mismatch fails the build. x86_64 DMG built the same way.
+
+### 3c: packages and test step (size L, ~35%)
+
+- `Target::Package`, the npm/uv install manager, registry lookup,
+  `package_lookup`, `package_test`/`_cancel`, `package:progress`, install GC,
+  `probe_tools`.
+- UI: live "From a package" card, `PackageForm.svelte`, paste parsing, trust
+  warning, test panel, env editing on the row (a "Settings" inline button
+  opening a sheet), row label and words.
+- Gated integration test with the fixtures.
+
+Acceptance: from a clean install with the network on, a non-technical
+tester adds `@modelcontextprotocol/server-filesystem` (npm, with a folder
+argument) and `mcp-server-fetch` (PyPI) by pasting README snippets only,
+sees "Works: N tools", and both come online. The same two start with the
+network off after a relaunch. Missing GitHub token → "It stopped right
+away" with the server's own error. Removing the last server using a package
+deletes its install dir. A smoke test of 10 popular stdio servers (list kept
+in the test plan) passes through the bridge with two concurrent remote
+sessions each.
+
+### 3d: Windows and Linux builds (size M, ~10%)
+
+- CI matrix (GitHub Actions + tauri-action): macOS arm64,
+  windows-x64, linux-x64 (no macOS x86_64, §9 decision 4); bridge
+  integration tests run on all three; the gated runtime test runs after
+  `pnpm runtimes` on each.
+- Windows: job object, `CREATE_NO_WINDOW`, short install paths, `node.exe
+  npm-cli.js` invocation verified with spaces in the user profile path.
+- Linux: exec bits in deb/AppImage, glibc floor documented.
+
+Delivered: `.github/workflows/ci.yml` (fmt, clippy, `cargo test
+--workspace`, the aws-lc-rs check, `pnpm check`, `pnpm test` on
+`macos-latest`, `windows-latest`, `ubuntu-latest`; then `pnpm runtimes
+--target <triple>` and the runtime test, on Windows under a profile path
+with a space; the package test nightly or on a manual run),
+`.github/workflows/release.yml` (tauri-action, draft release: macOS arm64
+DMG, Windows NSIS + MSI, Linux deb + AppImage; Apple signing and
+notarization wired but off until the secrets exist; Windows signing a
+placeholder) and [RELEASING.md](RELEASING.md). Both workflows check out
+`mcpwarp/ws-mixer-rust` next to this repo for the path dependency;
+releases build against the commit SHA in the committed `ws-mixer.ref`
+(CI may override it with the `WS_MIXER_REF` variable). A `prepare` job
+checks that file and the version against the tag, then creates the one
+draft release the three builds upload into. Every action is pinned by
+commit SHA, with Dependabot (`.github/dependabot.yml`) proposing bumps
+weekly.
+
+Acceptance: installers build on all targets; on a Windows VM and an Ubuntu
+VM the 3c acceptance flow passes without polish work. No console windows on
+Windows. Quitting kills the whole tree on both.
+
+Verified locally (macOS arm64, 2026-10-11):
+
+- The five gates and `cargo tree -i aws-lc-rs` (absent) on macOS.
+- `cargo check -p stdio-bridge --all-targets` for `x86_64-pc-windows-msvc`
+  and `x86_64-unknown-linux-gnu` (the Windows-only `CREATE_NO_WINDOW` /
+  `JobObject` code compiles). `mcpwarp-core` can't be cross-checked from a
+  Mac: ring's C build needs the target's C headers. CI covers it.
+- Linux for real in `rust:1.92-bookworm` (glibc 2.36, also the MSRV):
+  `cargo test -p stdio-bridge -p mcpwarp-core -p mcpwarp-proto`, 223 passed
+  (process groups, `PR_SET_PDEATHSIG`, grandchild kill, pidfile sweep).
+- The runtime test from a runtimes dir whose path has a space in it
+  (`MCPWARP_RUNTIMES_DIR`), shims and `npm-cli.js` included.
+- By reading: every spawn gets `CREATE_NO_WINDOW` + kill-on-close job
+  (§3 Windows notes); no `cmd /c` strings; deb/AppImage keep exec bits
+  (§3 Linux notes); tauri-action's signing behaviour with missing secrets
+  (RELEASING.md).
+- Both workflows pass `actionlint` 1.7.12 (incl. shellcheck).
+
+Left for CI's first push and the VMs:
+
+- `src-tauri` (Tauri, WebView2/webkit2gtk) and `mcpwarp-core` building and
+  testing on Windows; the Tauri crate on Linux.
+- The runtime test on Windows (`node.exe`, `npm.cmd`/`npx.cmd` through
+  `cmd /C`, all on spaced paths) and on Linux; the package test on all
+  three (first nightly).
+- Installers building on all three; exec bits in the real deb and AppImage
+  (checked in `release.yml`); signed and notarized DMG once the secrets
+  exist.
+- On VMs: no console windows (also for grandchildren of npm/uv), Quit and a
+  killed app taking the whole tree with them, the 3c flow.
+
+## 9. Open questions
+
+Answered 2026-10-11 by the product owner; the questions are kept for context.
+
+| # | Decision |
+|---|---|
+| 1 | No. "Stop all traffic" closes the tunnel only; child processes keep running. |
+| 2 | No bundled CPython. uv downloads it on the first PyPI install. A later version picker per package is wanted (a dropdown to change the pinned version), so keep the version pin a first-class field. |
+| 3 | Updates are explicit only: an "Update available" action the user clicks. Never automatic. |
+| 4 | Separate installers. Phase 3 ships macOS arm64, Windows x64, Linux x64 (deb + AppImage). No macOS x86_64 until users ask; no universal build. |
+| 5 | Custom command stays developer-only. Regular users only: no support for private registries or the user's `~/.npmrc` / `uv.toml`. |
+
+1. **Should "Stop all traffic" also stop package servers?** This doc says
+   no: the tunnel closing already cuts the public path, and the switch stays
+   instant. If you want it to mean "stop everything mcpwarp runs", it adds a
+   kill-children step (bounded, after the cut) and a second resume path.
+2. **Bundle a Python interpreter too?** As designed, uv is bundled but
+   CPython is downloaded by uv during the first PyPI install (+20–30 MB
+   download once; the network is needed for that install anyway). Bundling
+   CPython adds ~70–90 MB per installer and a second notarization target,
+   but PyPI servers then need nothing from the internet except the package.
+   Your "bundled, not downloaded" call may or may not cover this.
+3. **Package updates:** pin forever (this doc), offer an "Update available"
+   action on the row (adds a periodic registry check and a reinstall flow,
+   about +1 chunk in 3c), or update automatically on restart (not
+   recommended: a working server can break silently).
+4. **Which installers ship in phase 3?** Assumed: separate macOS arm64 and
+   x64 DMGs (no universal build), Windows x64, Linux x64 (deb + AppImage).
+   Adding Windows arm64 and Linux arm64 is mostly CI time; universal macOS
+   costs ~+170 MB installed.
+5. **Should "Custom command" reach regular users?** Assumed developer-only
+   (env flag / config). Shipping it to everyone needs its own trust copy
+   and a file picker, and it widens what support has to explain. Related
+   default: npm/uv ignore the user's `~/.npmrc` and `uv.toml`, so private
+   registries don't work. Say if corporate users matter.

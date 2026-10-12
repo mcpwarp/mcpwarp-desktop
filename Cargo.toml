@@ -1,5 +1,5 @@
 [workspace]
-members = ["src-tauri", "crates/mcpwarp-proto", "crates/mcpwarp-core"]
+members = ["src-tauri", "crates/mcpwarp-proto", "crates/mcpwarp-core", "crates/stdio-bridge"]
 resolver = "3"
 
 [workspace.package]
@@ -11,9 +11,14 @@ license = "UNLICENSED"
 [workspace.dependencies]
 mcpwarp-proto = { path = "crates/mcpwarp-proto" }
 mcpwarp-core = { path = "crates/mcpwarp-core" }
+stdio-bridge = { path = "crates/stdio-bridge" }
 ws-mixer = { path = "../ws-mixer-rust" }
 
 base64 = "0.22"
+getrandom = "0.3"
+libc = "0.2"
+process-wrap = { version = "10", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop", "creation-flags"] }
+sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 ring = "0.17"
 bytes = "1"
 http = "1"

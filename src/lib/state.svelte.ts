@@ -8,6 +8,7 @@ import {
   type AuthChanged,
   type AuthStatus,
   type DeviceFlowView,
+  type Features,
   type KeepAwakeView,
   type LogLine,
   type ServerView,
@@ -43,6 +44,7 @@ class AppStore {
   /** Messages that stay until dismissed (e.g. the config couldn't be read). */
   banners = $state<string[]>([]);
   keepAwake = $state<KeepAwakeView>({ enabled: false, held: false });
+  features = $state<Features>({ dev_custom_command: false, runtimes: false });
   /** The client last picked in the Connect popover; this session only. */
   connectClient = $state<ConnectClient>("claude");
 
@@ -82,6 +84,7 @@ class AppStore {
     this.servers = snap.servers;
     this.#setTunnel(snap.tunnel);
     this.keepAwake = snap.keep_awake;
+    this.features = snap.features;
     for (const n of snap.notices) this.#addBanner(n);
   }
 
@@ -217,6 +220,11 @@ class AppStore {
   /** Retries a rejected server, e.g. after a fix on the dashboard. */
   async retry(name: string) {
     await this.attempt(() => api.serverRetry(name));
+  }
+
+  /** Restarts a server's process and clears "Keeps stopping". */
+  async restart(name: string) {
+    await this.attempt(() => api.serverRestart(name));
   }
 
   async reconnect() {

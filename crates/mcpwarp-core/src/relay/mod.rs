@@ -6,9 +6,7 @@ mod chunked;
 
 use std::collections::HashMap;
 use std::io;
-use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -18,7 +16,7 @@ use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use url::Url;
 use ws_mixer::{Stream, StreamReadHalf, StreamWriteHalf};
@@ -106,9 +104,6 @@ pub struct RelayConfig {
     /// How long to keep reading a request after the response is done,
     /// waiting for the peer's half-close.
     pub drain_timeout: Duration,
-    /// How often an idle response body (SSE) checks whether the peer reset
-    /// the stream.
-    pub reset_check_interval: Duration,
 }
 
 impl Default for RelayConfig {
@@ -119,7 +114,6 @@ impl Default for RelayConfig {
             connect_timeout: Duration::from_secs(5),
             header_timeout: Duration::from_secs(30),
             drain_timeout: Duration::from_secs(30),
-            reset_check_interval: Duration::from_secs(1),
         }
     }
 }
@@ -321,48 +315,58 @@ impl Relay {
         *req.headers_mut() = headers;
 
         let started = Instant::now();
-        let resp =
-            match tokio::time::timeout(self.cfg.header_timeout, self.client.request(req)).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    let (status, msg) = if is_timeout(&e) {
-                        (
-                            StatusCode::GATEWAY_TIMEOUT,
-                            "local server did not answer in time",
-                        )
-                    } else {
-                        (StatusCode::BAD_GATEWAY, "local server is unreachable")
-                    };
-                    self.logs.push(
-                        &route.name,
-                        format!(
-                            "{log_prefix} → {} {msg}: {}",
-                            status.as_u16(),
-                            error_chain(&e)
-                        ),
-                    );
-                    write_error(&mut wr, status, msg).await;
-                    feeder.detach();
-                    return;
-                }
-                Err(_) => {
-                    self.logs.push(
-                        &route.name,
-                        format!(
-                            "{log_prefix} → 504 no response headers within {:?}",
-                            self.cfg.header_timeout
-                        ),
-                    );
-                    write_error(
-                        &mut wr,
+        // Covers connecting too: the connector runs inside `request`.
+        // Dropping the request future on a reset closes the local connection.
+        let pending = tokio::time::timeout(self.cfg.header_timeout, self.client.request(req));
+        let resp = tokio::select! {
+            r = pending => r,
+            reason = wr.closed() => {
+                tracing::debug!(stream = id, ?reason, "stream ended before the response head");
+                feeder.abort();
+                return;
+            }
+        };
+        let resp = match resp {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                let (status, msg) = if is_timeout(&e) {
+                    (
                         StatusCode::GATEWAY_TIMEOUT,
                         "local server did not answer in time",
                     )
-                    .await;
-                    feeder.detach();
-                    return;
-                }
-            };
+                } else {
+                    (StatusCode::BAD_GATEWAY, "local server is unreachable")
+                };
+                self.logs.push(
+                    &route.name,
+                    format!(
+                        "{log_prefix} → {} {msg}: {}",
+                        status.as_u16(),
+                        error_chain(&e)
+                    ),
+                );
+                write_error(&mut wr, status, msg).await;
+                feeder.detach();
+                return;
+            }
+            Err(_) => {
+                self.logs.push(
+                    &route.name,
+                    format!(
+                        "{log_prefix} → 504 no response headers within {:?}",
+                        self.cfg.header_timeout
+                    ),
+                );
+                write_error(
+                    &mut wr,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "local server did not answer in time",
+                )
+                .await;
+                feeder.detach();
+                return;
+            }
+        };
 
         let status = resp.status();
         let no_body = is_head
@@ -409,19 +413,17 @@ impl Relay {
             return;
         }
         if !no_body {
-            let mut reset_check = tokio::time::interval(self.cfg.reset_check_interval);
-            reset_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            reset_check.reset();
             loop {
+                // Our write side is still open here, so this resolves only on
+                // a reset or a lost connection, never on the peer's
+                // half-close. Returning drops `body`, which closes the local
+                // connection.
                 let frame = tokio::select! {
                     f = body.frame() => f,
-                    _ = reset_check.tick() => {
-                        if let Some(e) = stream_error(&mut wr).await {
-                            tracing::debug!(stream = id, error = %e, "peer went away while the response was idle");
-                            feeder.abort();
-                            return;
-                        }
-                        continue;
+                    reason = wr.closed() => {
+                        tracing::debug!(stream = id, ?reason, "stream ended mid-response");
+                        feeder.abort();
+                        return;
                     }
                 };
                 match frame {
@@ -735,19 +737,6 @@ fn error_chain(e: &dyn std::error::Error) -> String {
         src = s.source();
     }
     out
-}
-
-/// The stream's reset or lost-connection error, without waiting. After the
-/// peer's half-close ws-mixer reports a reset only to the write side, and
-/// only when polled, so an idle response has to ask.
-async fn stream_error(wr: &mut StreamWriteHalf) -> Option<io::Error> {
-    std::future::poll_fn(|cx| {
-        Poll::Ready(match Pin::new(&mut *wr).poll_flush(cx) {
-            Poll::Ready(Err(e)) => Some(e),
-            _ => None,
-        })
-    })
-    .await
 }
 
 async fn write_flush(wr: &mut StreamWriteHalf, bytes: &[u8]) -> io::Result<()> {

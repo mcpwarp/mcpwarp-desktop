@@ -6,6 +6,7 @@ pub mod config;
 pub mod engine;
 pub mod logs;
 pub mod probe;
+pub mod processes;
 pub mod relay;
 pub mod settings;
 mod tls;

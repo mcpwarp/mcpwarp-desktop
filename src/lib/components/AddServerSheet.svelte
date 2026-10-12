@@ -4,10 +4,12 @@
   import { normalizeLocalUrl, suggestName, validateName } from "$lib/normalize";
   import { app } from "$lib/state.svelte";
   import { tick } from "svelte";
+  import CommandForm from "./CommandForm.svelte";
+  import PackageForm from "./PackageForm.svelte";
   import Sheet from "./Sheet.svelte";
   import SourceCards from "./SourceCards.svelte";
 
-  let { start, onclose }: { start: "choose" | "form"; onclose: () => void } = $props();
+  let { start, onclose }: { start: "choose" | "form" | "command" | "package"; onclose: () => void } = $props();
 
   // Opened straight on the form when the choice was already made elsewhere;
   // then there is no chooser to go back to.
@@ -21,8 +23,19 @@
   // Each step change moves focus to that step's first control.
   $effect(() => {
     if (step === "choose") chooser?.querySelector("button")?.focus();
-    else addressField?.focus();
+    else if (step === "form") addressField?.focus();
   });
+
+  let commandCanSave = $state(false);
+  let commandSaving = $state(false);
+
+  let packageForm = $state<ReturnType<typeof PackageForm>>();
+  let packageCanTest = $state(false);
+  let packageCanAdd = $state(false);
+  let packageBusy = $state(false);
+  let packagePassed = $state(false);
+  let packageAdding = $state(false);
+  let packageOfferAnyway = $state(false);
 
   let address = $state("");
   let showPath = $state(false);
@@ -161,18 +174,82 @@
   </button>
 {/snippet}
 
+{#snippet commandFooter()}
+  <span class="warn">It starts as soon as you add it, and whenever mcpwarp starts.</span>
+  <button class="btn quiet" type="button" onclick={onclose}>Cancel</button>
+  <button class="btn primary" type="submit" form="add-command" disabled={!commandCanSave}>
+    {commandSaving ? "Adding…" : "Add server"}
+  </button>
+{/snippet}
+
+{#snippet packageFooter()}
+  <span class="warn">
+    {#if packageOfferAnyway}
+      mcpwarp will keep trying to start it after you add it.
+    {:else if !packageBusy && !packagePassed}
+      mcpwarp installs and tests it before adding it.
+    {/if}
+  </span>
+  {#if packageBusy}
+    <button class="btn quiet" type="button" disabled={packageAdding} onclick={() => packageForm?.cancel()}>Stop</button>
+  {:else}
+    <button class="btn quiet" type="button" onclick={onclose}>Cancel</button>
+  {/if}
+  {#if packageOfferAnyway}
+    <button class="btn" type="button" disabled={!packageCanAdd} onclick={() => packageForm?.addAnyway()}>
+      Add anyway
+    </button>
+  {:else}
+    <button class="btn quiet" type="button" disabled={!packageCanTest} onclick={() => packageForm?.test()}>
+      Test only
+    </button>
+    <button class="btn primary" type="button" disabled={!packageCanAdd} onclick={() => packageForm?.add()}>
+      {packageAdding ? "Adding…" : "Add server"}
+    </button>
+  {/if}
+{/snippet}
+
 <Sheet
-  title={step === "choose" ? "Add a server" : "Running on my computer"}
-  width={step === "choose" ? 640 : 520}
-  onback={step === "form" && hasChooser ? () => (step = "choose") : undefined}
-  backDisabled={saving}
-  footer={step === "form" ? formFooter : undefined}
+  title={step === "choose"
+    ? "Add a server"
+    : step === "command"
+      ? "Custom command"
+      : step === "package"
+        ? "From a package"
+        : "Running on my computer"}
+  width={step === "choose" ? 640 : step === "command" || step === "package" ? 560 : 520}
+  onback={step !== "choose" && hasChooser ? () => (step = "choose") : undefined}
+  backDisabled={saving || commandSaving || packageBusy}
+  footer={step === "form"
+    ? formFooter
+    : step === "command"
+      ? commandFooter
+      : step === "package"
+        ? packageFooter
+        : undefined}
   {onclose}
 >
   {#if step === "choose"}
     <div bind:this={chooser}>
-      <SourceCards onlocal={() => (step = "form")} />
+      <SourceCards
+        onlocal={() => (step = "form")}
+        onpackage={() => (step = "package")}
+        oncommand={() => (step = "command")}
+      />
     </div>
+  {:else if step === "command"}
+    <CommandForm {onclose} bind:canSave={commandCanSave} bind:saving={commandSaving} />
+  {:else if step === "package"}
+    <PackageForm
+      bind:this={packageForm}
+      {onclose}
+      bind:canTest={packageCanTest}
+      bind:canAdd={packageCanAdd}
+      bind:busy={packageBusy}
+      bind:passed={packagePassed}
+      bind:adding={packageAdding}
+      bind:offerAnyway={packageOfferAnyway}
+    />
   {:else}
     <form id="add-server" class="form" onsubmit={save}>
       <div class="field">
