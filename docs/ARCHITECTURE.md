@@ -26,7 +26,7 @@ mcpwarp-desktop/
   crates/
     mcpwarp-proto/         mcpwarp app envelope types + (de)serialisation, no I/O
     mcpwarp-core/          state machine, auth, relay, supervisor; no Tauri dependency
-    stdio-bridge/          phase 3, stdio <-> streamable HTTP (not in this phase)
+    stdio-bridge/          phase 3, stdio <-> streamable HTTP (and plain children that serve HTTP themselves)
   Cargo.toml               workspace: src-tauri + crates/*
   docs/
 ```
@@ -120,7 +120,9 @@ Each public MCP request becomes one server-opened `ws_mixer::Stream`:
 raw HTTP/1.1 request bytes, then half-close; the agent writes a raw HTTP/1.1
 response and half-closes. Streams carry no metadata: route by the `Host`
 header against the hostnames of registered `url`s. Unknown host → 404,
-disabled → 503, no target → 502. Forward to the local target with hop-by-hop
+disabled → 503, a server that runs here but isn't listening (a web
+server child down, PHASE3.md §10) → 503 with `Retry-After`, no target →
+502. Forward to the local target with hop-by-hop
 headers stripped, `Host` rewritten to the target, no response-body deadline
 (SSE must stream), compression off. Inbound path equal to the public URL path
 (`/mcp`) maps to the target's path; otherwise pass the path through.
@@ -135,7 +137,8 @@ stream side.
 ## Local model
 
 ```rust
-enum Target { Http { url: Url }, Stdio { command, args, env_keys, cwd }, Package { registry, package, version, command, args, env_keys, cwd }, Unknown(serde_json::Value) } // Stdio/Package = phase 3 (env values in the keychain, version pinned); Unknown = written by a newer app, kept as is
+enum Target { Http { url: Url }, Stdio { command, args, env_keys, cwd, transport }, Package { registry, package, version, command, args, env_keys, cwd, transport }, Unknown(serde_json::Value) } // Stdio/Package = phase 3 (env values in the keychain, version pinned); Unknown = written by a newer app, kept as is
+enum Transport { Stdio /* default, not written */, Http { port: Option<u16>, path: Option<String> } } // JSON tag "mode"; PHASE3.md §10
 struct ServerConfig { name: String, target: Target, enabled: bool }
 enum ServerState { Pending, Active { id, url }, Rejected { code, message }, DisabledRemote { reason }, DisabledLocal, Failed }
 ```
@@ -190,8 +193,11 @@ Commands (UI → Rust): `auth_status`, `auth_begin_device_flow` (returns
 `server_add(name, target)`, `server_remove(name)`, `server_set_enabled(name, bool)`,
 `server_retry(name)` (register a rejected server again),
 `server_restart(name)` (restart a server's process, clear "Keeps stopping"),
-`server_set_env(name, env, renames?)` (env values to the keychain, names to the
-config; `null` deletes one), `features` (`{dev_custom_command, runtimes}`),
+`server_set_env(name, env, renames?, transport?)` (the Settings sheet's
+Save: env values to the keychain, names to the config, `null` deletes
+one; `transport` sets direct or web server with optional port/path,
+PHASE3.md §10; anything changed restarts the child once),
+`features` (`{dev_custom_command, runtimes}`),
 `runtimes_status` (bundled Node.js/uv: `{node, uv}` each `{present, version, path}`, plus `debug_build`),
 `server_probe_http(url)` (POST initialize to see if it speaks MCP),
 `server_discover_http(input)` (takes what the user typed; with no path, probes
@@ -199,7 +205,8 @@ config; `null` deletes one), `features` (`{dev_custom_command, runtimes}`),
 MCP, else for `/mcp`; a typed path is probed as is),
 `package_lookup(registry?, input)`, `package_suggest(registry, text)` (npm
 search for the Package field's autocomplete; `[]` for PyPI),
-`package_test(test_id, spec)`,
+`package_test(test_id, spec)` (`spec.transport?`, `spec.port_hint?` for a
+web server package, PHASE3.md §10),
 `package_test_cancel(test_id)` (PHASE3.md §5),
 `snapshot` (auth, tunnel, servers, pending notices, `keep_awake` and
 `features` in one read), `tunnel_status`, `tunnel_reconnect` (close the tunnel and dial again;
@@ -261,6 +268,15 @@ the `ProcessManager` supervisor in `mcpwarp-core`, bundled Node/uv
 runtimes, the package install and test flow, config v2 and the contract
 additions. It supersedes the `Target::Stdio` line under "Local model"
 (env values move to the keychain; a `Package` target is added).
+PHASE3.md §10 adds packages that serve HTTP themselves: no bridge, the
+child gets `PORT`, mcpwarp waits for it to listen, finds the MCP path and
+points the relay route at `http://127.0.0.1:<port><path>`; the route
+follows the child through `ProcessManager::subscribe_targets` and is
+marked down (503 + `Retry-After`, no connection to the port) whenever the
+child isn't up. A fixed port another program holds is refused before
+anything starts. Such a child listens without auth like it would when run
+by hand; the public path still goes only through the relay's exact
+`Host` match.
 
 ## Rules for every agent on this repo
 

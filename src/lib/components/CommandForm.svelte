@@ -6,8 +6,10 @@
   import { validateName } from "$lib/normalize";
   import { commandHint } from "$lib/runtimes";
   import { app } from "$lib/state.svelte";
+  import { fieldsProblem, toTransport, type TransportFields } from "$lib/transport";
   import { tick } from "svelte";
   import EnvRows from "./EnvRows.svelte";
+  import ModeFields from "./ModeFields.svelte";
 
   let {
     onclose,
@@ -23,6 +25,8 @@
   let saveError = $state<string | null>(null);
   let commandField = $state<HTMLInputElement>();
   let runtimes = $state<RuntimesStatus | null>(null);
+  let mode = $state<TransportFields>({ mode: "stdio", port: "", path: "" });
+  let moreOpen = $state(false);
 
   $effect(() => {
     api
@@ -36,8 +40,10 @@
   const nameError = $derived(validateName(name, app.serverNames));
   const showNameError = $derived(nameTouched || name.length > 0);
 
+  const modeError = $derived(fieldsProblem(mode));
+
   $effect(() => {
-    canSave = parts.command !== "" && envError === null && nameError === null && !saving;
+    canSave = parts.command !== "" && envError === null && nameError === null && modeError === null && !saving;
   });
 
   // Keep the suggested name in step with the command until the user edits it.
@@ -60,7 +66,13 @@
     saving = true;
     saveError = null;
     try {
-      await api.serverAdd(name, { type: "stdio", command: parts.command, args: parts.args, env: envMap(rows) });
+      await api.serverAdd(name, {
+        type: "stdio",
+        command: parts.command,
+        args: parts.args,
+        env: envMap(rows),
+        transport: toTransport(mode),
+      });
       onclose();
     } catch (err) {
       saveError = errorText(err);
@@ -110,6 +122,13 @@
     hint="Keys and tokens it reads from its environment, like GITHUB_TOKEN. Kept in your system keychain."
   />
 
+  <div class="more">
+    <button class="link" type="button" aria-expanded={moreOpen} onclick={() => (moreOpen = !moreOpen)}>
+      {moreOpen ? "Fewer options" : "More options"}
+    </button>
+    {#if moreOpen}<ModeFields bind:fields={mode} disabled={saving} />{/if}
+  </div>
+
   <div class="field">
     <label for="cmd-name">Name</label>
     <input
@@ -146,6 +165,10 @@
     padding: 6px 10px;
     resize: vertical;
     min-height: 64px;
+  }
+  .more {
+    display: grid;
+    gap: 14px;
   }
   .save-error {
     padding: 10px 12px;

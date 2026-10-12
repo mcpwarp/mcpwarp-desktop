@@ -162,6 +162,7 @@ fn relay_for(addr: Option<SocketAddr>, enabled: bool, cfg: RelayConfig) -> (Rela
             public_path: "/mcp".into(),
             target: addr.map(|a| format!("http://{a}/api/mcp").parse().unwrap()),
             enabled,
+            down: None,
         },
     );
     let logs = LogBook::default();
@@ -452,6 +453,27 @@ async fn disabled_is_503() {
     let resp = roundtrip(&relay, req.as_bytes()).await;
     assert_eq!(resp.status, 503);
     assert!(logs.lines("echo")[0].line.contains("503"));
+}
+
+/// A route marked down never connects to its target (whoever owns that
+/// port now): 503 with Retry-After and the public reason.
+#[tokio::test]
+async fn down_is_503_with_retry_after_and_never_reaches_the_target() {
+    let (addr, state) = upstream().await;
+    let (relay, logs) = relay_for(Some(addr), true, RelayConfig::default());
+    relay.routes().update_server("echo", |r| {
+        r.down = Some(RouteDown {
+            reason: "The server is restarting.".into(),
+            retry_after: 2,
+        })
+    });
+    let req = format!("POST /mcp HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 2\r\n\r\n{{}}");
+    let resp = roundtrip(&relay, req.as_bytes()).await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.header("retry-after"), Some("2"));
+    assert_eq!(resp.body, b"The server is restarting.\n");
+    assert!(logs.lines("echo")[0].line.contains("503"));
+    assert_eq!(state.closed_conns(), 0, "the target was never contacted");
 }
 
 #[tokio::test]

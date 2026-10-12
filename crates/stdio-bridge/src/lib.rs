@@ -6,7 +6,7 @@
 //! | Pipe | [`Bridge`]: JSON-RPC framing, id mapping, sessions, HTTP semantics over any byte pair |
 //! | Process | [`ChildProcess`]: spawn in a process group / job object, graceful stop, exit status |
 //! | Listener | [`Endpoint`]: `127.0.0.1:<port>/<token>/mcp`, outlives child restarts |
-//! | Glue | [`StdioServer`]: one child run attached to an endpoint, reported as [`BridgeEvent`]s |
+//! | Glue | [`StdioServer`]: one child run attached to an endpoint, reported as [`BridgeEvent`]s; or one that serves HTTP itself ([`StdioServer::start_web`]) |
 
 mod body;
 mod endpoint;

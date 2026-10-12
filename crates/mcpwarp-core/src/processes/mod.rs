@@ -5,16 +5,21 @@
 //!
 //! A child runs if and only if its server is enabled locally. Each one sits
 //! behind a [`stdio_bridge::Endpoint`] bound before the child starts, so
-//! the relay's route stays valid across restarts (503 meanwhile).
+//! the relay's route stays valid across restarts (503 meanwhile). A child
+//! that serves HTTP itself (§10) has no bridge: it keeps its port across
+//! restarts, and when its address does change the new one goes out on
+//! [`ProcessManager::subscribe_targets`].
 
 mod package_test;
 pub mod packages;
 mod pidfile;
 pub mod runtimes;
 mod secrets;
+mod web;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,7 +33,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 use url::Url;
 
-pub use package_test::{PackageTestResult, TestSpec, TimeoutPhase};
+pub use package_test::{HELLO_TIMEOUT, PackageTestResult, TestSpec, TimeoutPhase};
 pub use packages::registry::{Lookup, Registries, Suggestion};
 pub use packages::{
     Cancel, InstallError, InstallRunner, Installs, PackageProgress, PackageRef, ProcessRunner,
@@ -37,12 +42,14 @@ pub use packages::{
 pub use pidfile::{PidFile, start_time as process_start_time, sweep as sweep_pidfiles};
 pub use runtimes::Runtimes;
 pub use secrets::{ENV_CAP, KeychainSecrets, MemorySecrets, SecretError, SecretStore};
+pub use web::http_chatter;
 
-use crate::config::{Registry, Target};
+use crate::config::{Registry, Target, Transport};
 use crate::engine::BoxFuture;
 use crate::logs::{LogBook, LogSource};
 use packages::{InstallEnv, Pick, Prepared};
 use runtimes::Extra;
+use web::Tail;
 
 /// What to run for one server, as configured. Env values are read from the
 /// [`SecretStore`] at every start.
@@ -55,6 +62,7 @@ pub struct RunSpec {
     pub cwd: Option<PathBuf>,
     /// Set for a package: installed (if needed) before every start.
     pub package: Option<PackageRun>,
+    pub transport: Transport,
 }
 
 /// A package to run: which install, and which of its programs.
@@ -73,12 +81,14 @@ impl RunSpec {
                 args,
                 env_keys,
                 cwd,
+                transport,
             } => Some(Self {
                 command: command.clone(),
                 args: args.clone(),
                 env_keys: env_keys.clone(),
                 cwd: cwd.clone(),
                 package: None,
+                transport: transport.clone(),
             }),
             Target::Package {
                 registry,
@@ -88,6 +98,7 @@ impl RunSpec {
                 args,
                 env_keys,
                 cwd,
+                transport,
             } => Some(Self {
                 command: package.clone(),
                 args: args.clone(),
@@ -101,6 +112,7 @@ impl RunSpec {
                     },
                     command: command.clone(),
                 }),
+                transport: transport.clone(),
             }),
             _ => None,
         }
@@ -180,6 +192,9 @@ pub enum ProcessState {
         in_ms: u64,
         attempt: u32,
         last_exit: Exit,
+        /// Why, when it isn't just "it stopped": a web server whose
+        /// address didn't open in time.
+        message: Option<String>,
     },
     Crashed {
         last_exit: Option<Exit>,
@@ -206,6 +221,9 @@ pub struct RestartPolicy {
     /// Delay before install retry `n` (offline, registry errors); the last
     /// one repeats, indefinitely.
     pub install_backoff: Vec<Duration>,
+    /// A web server child that isn't listening this long after its start
+    /// is stopped and restarted like one that exited.
+    pub ready_timeout: Duration,
 }
 
 impl Default for RestartPolicy {
@@ -217,12 +235,15 @@ impl Default for RestartPolicy {
             crash_window: Duration::from_secs(10 * 60),
             running_after: Duration::from_secs(1),
             install_backoff: [30, 60, 300].map(Duration::from_secs).to_vec(),
+            ready_timeout: HELLO_TIMEOUT,
         }
     }
 }
 
 pub const GAVE_UP: &str =
     "It stopped 5 times in a few minutes, so mcpwarp stopped trying. The logs may say why.";
+/// Gave up on a web server child that kept not listening in time.
+pub const NEVER_OPENED: &str = "Its web address never opened, so mcpwarp stopped trying. Check the port under More options, or its instructions; the logs may say why.";
 
 /// Starts children. The seam that lets supervisor tests use scripted ones.
 pub trait Launcher: Send + Sync + 'static {
@@ -233,6 +254,10 @@ pub trait Launcher: Send + Sync + 'static {
         endpoint: &Endpoint,
         events: EventSink,
     ) -> io::Result<Box<dyn RunningChild>>;
+
+    /// Spawns a child that serves HTTP itself: no endpoint, its output
+    /// goes to `events`.
+    fn launch_web(&self, spec: LaunchSpec, events: EventSink) -> io::Result<Box<dyn RunningChild>>;
 }
 
 pub trait RunningChild: Send + 'static {
@@ -259,6 +284,14 @@ impl Launcher for ProcessLauncher {
         Ok(Box::new(StdioServer::start(
             &spec,
             endpoint,
+            self.timings,
+            events,
+        )?))
+    }
+
+    fn launch_web(&self, spec: LaunchSpec, events: EventSink) -> io::Result<Box<dyn RunningChild>> {
+        Ok(Box::new(StdioServer::start_web(
+            &spec,
             self.timings,
             events,
         )?))
@@ -292,10 +325,35 @@ enum Ctl {
     Stop,
 }
 
+/// How the relay reaches a child right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Forward here.
+    Up(Url),
+    /// Nothing of ours listens (a web server child starting, restarting
+    /// or stopped): answer 503 with this public reason and `Retry-After`,
+    /// and never connect to its port, which another program may own now.
+    Down {
+        reason: String,
+        retry_after: Duration,
+    },
+}
+
+impl Reach {
+    fn down(reason: impl Into<String>, retry_after: Duration) -> Self {
+        Self::Down {
+            reason: reason.into(),
+            retry_after,
+        }
+    }
+}
+
 struct Proc {
     generation: u64,
     spec: RunSpec,
+    /// Its address: a bridge's URL, or a web server's last known one.
     url: Url,
+    reach: Reach,
     ctl: mpsc::UnboundedSender<Ctl>,
     done: watch::Receiver<bool>,
 }
@@ -331,6 +389,8 @@ struct Inner {
     tests_running: watch::Sender<usize>,
     gc_lock: tokio::sync::Mutex<()>,
     states: watch::Sender<BTreeMap<String, ProcessState>>,
+    /// How each child is reached (`Proc::reach`), for the relay's routes.
+    targets: watch::Sender<BTreeMap<String, Reach>>,
     procs: Mutex<HashMap<String, Proc>>,
     stopping: Mutex<Vec<Stopping>>,
     next_gen: AtomicU64,
@@ -412,6 +472,7 @@ impl ProcessManager {
                 tests_running: watch::Sender::new(0),
                 gc_lock: tokio::sync::Mutex::new(()),
                 states: watch::Sender::new(BTreeMap::new()),
+                targets: watch::Sender::new(BTreeMap::new()),
                 procs: Mutex::new(HashMap::new()),
                 stopping: Mutex::new(Vec::new()),
                 next_gen: AtomicU64::new(1),
@@ -645,13 +706,38 @@ impl ProcessManager {
         self.inner.states.borrow().clone()
     }
 
+    /// Notified whenever how a child is reached changes. A bridged child is
+    /// always `Up` at the URL `ensure` gave (its bridge answers 503 while
+    /// it restarts). A web server child is `Down` until it listens and its
+    /// MCP path answers, then `Up` at that address, and `Down` again as
+    /// soon as it stops or exits. Never shown to the UI (a bridge URL
+    /// carries its token).
+    pub fn subscribe_targets(&self) -> watch::Receiver<BTreeMap<String, Reach>> {
+        self.inner.targets.subscribe()
+    }
+
+    pub fn reach(&self, name: &str) -> Option<Reach> {
+        self.procs().get(name).map(|p| p.reach.clone())
+    }
+
+    /// The URL to forward to for `name` now, if it is up.
+    pub fn target(&self, name: &str) -> Option<Url> {
+        match self.reach(name)? {
+            Reach::Up(u) => Some(u),
+            Reach::Down { .. } => None,
+        }
+    }
+
     fn procs(&self) -> std::sync::MutexGuard<'_, HashMap<String, Proc>> {
         self.inner.procs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Starts the child for `name` unless one with the same spec runs (or
-    /// is restarting, or gave up) already. Returns the URL to forward to
-    /// at once: the listener binds before the child starts.
+    /// is restarting, or gave up) already. Returns its address at once:
+    /// the bridge binds before the child starts. For a web server child it
+    /// is its port (picked now unless fixed) and `/mcp` until its real
+    /// path is found, and it is `Down` until then; see
+    /// [`reach`](Self::reach) and [`subscribe_targets`](Self::subscribe_targets).
     pub async fn ensure(&self, name: &str, spec: RunSpec) -> Result<Url, ProcessError> {
         if self.inner.shut_down.load(Ordering::SeqCst) {
             return Err(ProcessError::ShuttingDown);
@@ -668,10 +754,32 @@ impl ProcessManager {
         {
             return Ok(p.url.clone());
         }
-        let endpoint = Endpoint::bind(self.inner.bridge.clone())
-            .await
-            .map_err(ProcessError::Bind)?;
-        let url: Url = endpoint.url().parse().expect("a valid loopback URL");
+        let mut wire = match &spec.transport {
+            Transport::Stdio => Wire::Bridge(
+                Endpoint::bind(self.inner.bridge.clone())
+                    .await
+                    .map_err(ProcessError::Bind)?,
+            ),
+            // A picked port is never the one of a child this one replaces
+            // (that one may still be stopping); a fixed one waits for it
+            // below.
+            Transport::Http { port, path } => Wire::Web(WebWire {
+                port: match port {
+                    Some(p) => *p,
+                    None => web::pick_port().await.map_err(ProcessError::Bind)?,
+                },
+                fixed: port.is_some(),
+                path: path.clone(),
+                found: None,
+                publish: None,
+                predecessor: None,
+            }),
+        };
+        let url = wire.url();
+        let reach = match &wire {
+            Wire::Bridge(_) => Reach::Up(url.clone()),
+            Wire::Web(_) => Reach::down("The server is starting.", Duration::from_secs(1)),
+        };
         let (ctl, ctl_rx) = mpsc::unbounded_channel();
         let (done_tx, done) = watch::channel(false);
         let generation = self.inner.next_gen.fetch_add(1, Ordering::SeqCst);
@@ -683,20 +791,36 @@ impl ProcessManager {
             {
                 return Ok(p.url.clone());
             }
-            procs.insert(
+            let old = procs.insert(
                 name.to_owned(),
                 Proc {
                     generation,
                     spec: spec.clone(),
                     url: url.clone(),
+                    reach: reach.clone(),
                     ctl,
                     done,
                 },
-            )
+            );
+            // Under the processes lock (always taken first), so an old
+            // supervisor's `set_reach` can't land after this.
+            self.inner.targets.send_modify(|m| {
+                m.insert(name.to_owned(), reach);
+            });
+            old
         };
         self.inner.states.send_modify(|m| {
             m.insert(name.to_owned(), ProcessState::Starting);
         });
+        // A web server child on the fixed port its predecessor had starts
+        // once that one is gone, or it would find the old one listening.
+        if let (Wire::Web(w), Some(o)) = (&mut wire, &old)
+            && matches!(o.spec.transport, Transport::Http { .. })
+            && w.fixed
+            && o.url.port() == Some(w.port)
+        {
+            w.predecessor = Some(o.done.clone());
+        }
         if let Some(old) = old {
             // A config edit: the old child goes, a new one starts at once.
             self.retire(old);
@@ -706,7 +830,7 @@ impl ProcessManager {
             name.to_owned(),
             generation,
             spec,
-            endpoint,
+            wire,
             ctl_rx,
             done_tx,
         ));
@@ -731,7 +855,14 @@ impl ProcessManager {
     /// [`states`](Self::states) at once; the returned future resolves when
     /// the process has exited.
     pub fn stop(&self, name: &str) -> impl Future<Output = ()> + Send + 'static {
-        let removed = self.procs().remove(name);
+        let removed = {
+            let mut procs = self.procs();
+            let removed = procs.remove(name);
+            self.inner
+                .targets
+                .send_if_modified(|m| m.remove(name).is_some());
+            removed
+        };
         let done = removed.map(|p| {
             let done = p.done.clone();
             self.retire(p);
@@ -767,7 +898,16 @@ impl ProcessManager {
     pub async fn shutdown(&self) {
         self.inner.shut_down.store(true, Ordering::SeqCst);
         self.cancel_tests();
-        let all: Vec<Proc> = self.procs().drain().map(|(_, p)| p).collect();
+        let all: Vec<Proc> = {
+            let mut procs = self.procs();
+            let all = procs.drain().map(|(_, p)| p).collect();
+            self.inner.targets.send_if_modified(|m| {
+                let had = !m.is_empty();
+                m.clear();
+                had
+            });
+            all
+        };
         for p in all {
             self.retire(p);
         }
@@ -860,27 +1000,60 @@ impl Inner {
         }
     }
 
-    fn events(&self, name: &str) -> EventSink {
+    /// Sets how `name` is reached unless this supervisor was replaced or
+    /// stopped.
+    /// The watch is written under the processes lock (taken first, as
+    /// everywhere), so a replaced or stopped supervisor can never overwrite
+    /// its successor's entry, nor bring back a removed one.
+    fn set_reach(&self, name: &str, generation: u64, reach: Reach) {
+        let mut procs = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = procs.get_mut(name)
+            && p.generation == generation
+            && p.reach != reach
+        {
+            if let Reach::Up(u) = &reach {
+                p.url = u.clone();
+            }
+            p.reach = reach.clone();
+            self.targets.send_modify(|m| {
+                m.insert(name.to_owned(), reach);
+            });
+        }
+    }
+
+    /// The child's output to the log book, and to `tail` when given.
+    fn events(&self, name: &str, tail: Option<Arc<Tail>>) -> EventSink {
         let logs = self.logs.clone();
         let name = name.to_owned();
-        Arc::new(move |e| match e {
-            BridgeEvent::Stderr(l) => logs.push_from(&name, LogSource::Stderr, l),
-            BridgeEvent::StdoutNoise(l) | BridgeEvent::ServerLog(l) => {
-                logs.push_from(&name, LogSource::Stdout, l)
+        Arc::new(move |e| {
+            if let (
+                Some(t),
+                BridgeEvent::Stderr(l) | BridgeEvent::StdoutNoise(l) | BridgeEvent::ServerLog(l),
+            ) = (&tail, &e)
+            {
+                t.push(l);
             }
-            BridgeEvent::Note(l) => logs.push(&name, l),
-            BridgeEvent::Spawned { .. } | BridgeEvent::Exited(_) => {}
+            match e {
+                BridgeEvent::Stderr(l) => logs.push_from(&name, LogSource::Stderr, l),
+                BridgeEvent::StdoutNoise(l) | BridgeEvent::ServerLog(l) => {
+                    logs.push_from(&name, LogSource::Stdout, l)
+                }
+                BridgeEvent::Note(l) => logs.push(&name, l),
+                BridgeEvent::Spawned { .. } | BridgeEvent::Exited(_) => {}
+            }
         })
     }
 
     /// What to spawn: bare tool names resolved to the bundled runtimes (or
     /// a package's program), an isolated environment (docs/PHASE3.md §3,
-    /// "Child environment") with the env values from the keychain last.
+    /// "Child environment") with the env values from the keychain last,
+    /// then `PORT` for a web server child.
     async fn launch_spec(
         &self,
         name: &str,
         spec: &RunSpec,
         prepared: Option<&Prepared>,
+        port: Option<u16>,
     ) -> Result<LaunchSpec, String> {
         // No names, no keychain read (and no keychain prompt per start).
         let stored = if spec.env_keys.is_empty() {
@@ -900,7 +1073,8 @@ impl Inner {
         let user = spec
             .env_keys
             .iter()
-            .filter_map(|k| stored.get(k).map(|v| (k.clone(), v.clone())));
+            .filter_map(|k| stored.get(k).map(|v| (k.clone(), v.clone())))
+            .chain(port.map(|p| ("PORT".to_owned(), p.to_string())));
         let cwd = match &spec.cwd {
             Some(c) => c.clone(),
             None => self.work_dir(name),
@@ -1100,6 +1274,9 @@ pub const NO_PROGRAM: &str =
 /// Installs the installer itself refused (no such version, a failed
 /// build, a timeout) are tried this many times before giving up.
 pub const INSTALLER_TRIES: usize = 3;
+/// How long a web server child on a fixed port waits for the child it
+/// replaces (same port) to be gone; its graceful stop takes at most ~4 s.
+const PREDECESSOR_WAIT: Duration = Duration::from_secs(10);
 /// Test ids remembered as cancelled before they began.
 pub const EARLY_CANCELS: usize = 16;
 
@@ -1119,8 +1296,13 @@ enum Prep {
 
 enum Outcome {
     Exited(stdio_bridge::Exit),
+    /// A web server child that didn't listen in time, then stopped by us:
+    /// always a quick exit, and the words say why.
+    NotReady(stdio_bridge::Exit),
     Restart,
     Stop,
+    /// Stopped; retrying won't help until the user does something.
+    GaveUp(String),
 }
 
 /// Waits for "Try again" (true) or a stop (false) after giving up.
@@ -1128,12 +1310,112 @@ async fn parked(ctl: &mut mpsc::UnboundedReceiver<Ctl>) -> bool {
     matches!(ctl.recv().await, Some(Ctl::Restart))
 }
 
+/// How the relay reaches a child.
+enum Wire {
+    /// A stdio child behind its bridge, which outlives restarts.
+    Bridge(Endpoint),
+    /// A child that serves HTTP itself.
+    Web(WebWire),
+}
+
+struct WebWire {
+    /// What it's told in `PORT`; kept across restarts.
+    port: u16,
+    /// Set by the user: never moved.
+    fixed: bool,
+    /// The user's path, if any.
+    path: Option<String>,
+    /// Where it answered last: its address (the port may be one it chose
+    /// itself) and the MCP path, which is kept across restarts.
+    found: Option<(Option<SocketAddr>, String)>,
+    /// Publishes how it's reached; set by its supervisor.
+    publish: Option<Arc<dyn Fn(Reach) + Send + Sync>>,
+    /// The child it replaces on the same fixed port: done when gone.
+    predecessor: Option<watch::Receiver<bool>>,
+}
+
+impl WebWire {
+    fn url(&self) -> Url {
+        let ours = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        match &self.found {
+            Some((addr, path)) => web::local_url(addr.unwrap_or(ours), path),
+            None => web::local_url(ours, self.path.as_deref().unwrap_or(web::DEFAULT_PATH)),
+        }
+    }
+}
+
+impl Wire {
+    fn url(&self) -> Url {
+        match self {
+            Self::Bridge(e) => e.url().parse().expect("a valid loopback URL"),
+            Self::Web(w) => w.url(),
+        }
+    }
+
+    /// Nothing to forward to for now: the bridge answers 503 with `reason`;
+    /// for a web server child the route itself is marked down, so the
+    /// relay answers 503 and never connects to its port.
+    /// [`set_down`](Self::set_down) for a web server child only, before
+    /// its graceful stop: its route goes down while it still listens. A
+    /// bridge answers for its child during a stop by itself.
+    fn set_down_web(&self, reason: impl Into<String>, retry_after: Duration) {
+        if matches!(self, Self::Web(_)) {
+            self.set_down(reason, retry_after);
+        }
+    }
+
+    fn set_down(&self, reason: impl Into<String>, retry_after: Duration) {
+        match self {
+            Self::Bridge(e) => e.set_down(reason, retry_after),
+            Self::Web(w) => {
+                if let Some(p) = &w.publish {
+                    p(Reach::down(reason, retry_after));
+                }
+            }
+        }
+    }
+}
+
+/// How a web server child's start went.
+enum WebUp {
+    Up(SocketAddr, String),
+    NotListening,
+    NoEndpoint(SocketAddr, Vec<String>),
+}
+
+/// Waits for `w`'s child to listen (ignoring `foreign` ports, which were
+/// listening before it started), then checks its MCP path: the one found
+/// earlier, else the user's, else discovery.
+async fn web_up(w: &WebWire, foreign: &[u16], tail: &Tail, limit: Duration) -> WebUp {
+    let Some(addr) = web::wait_listening(w.port, None, foreign, tail, limit).await else {
+        return WebUp::NotListening;
+    };
+    if let Some((_, path)) = &w.found
+        && let Ok(p) = web::find_endpoint(addr, Some(path)).await
+    {
+        return WebUp::Up(addr, p);
+    }
+    match web::find_endpoint(addr, w.path.as_deref()).await {
+        Ok(path) => WebUp::Up(addr, path),
+        Err(tried) => WebUp::NoEndpoint(addr, tried),
+    }
+}
+
+/// What happens to a child once it's spawned, before the usual wait.
+enum Pre {
+    /// Wait for it to exit or be told otherwise.
+    Run,
+    Exited(stdio_bridge::Exit),
+    /// Stop it, then go on with this.
+    Stop(Outcome),
+}
+
 async fn supervise(
     inner: Arc<Inner>,
     name: String,
     generation: u64,
     spec: RunSpec,
-    endpoint: Endpoint,
+    mut wire: Wire,
     mut ctl: mpsc::UnboundedReceiver<Ctl>,
     done: watch::Sender<bool>,
 ) {
@@ -1142,11 +1424,44 @@ async fn supervise(
     let mut attempt: u32 = 0;
     let mut install_attempt: usize = 0;
     let mut installer_failures: usize = 0;
+    let mut predecessor = None;
+    if let Wire::Web(w) = &mut wire {
+        let (inner, name) = (inner.clone(), name.clone());
+        w.publish = Some(Arc::new(move |r| inner.set_reach(&name, generation, r)));
+        predecessor = w.predecessor.take();
+    }
+    // Bounded: a predecessor's stop takes at most its stop timings. Then
+    // its port may stay open a moment longer (a child another server
+    // spawned at that instant can inherit the socket on macOS, where
+    // close-on-exec isn't set atomically), so wait for it to free up too.
+    if let (Some(mut d), Wire::Web(w)) = (predecessor, &wire) {
+        let port = w.port;
+        let wait = tokio::time::timeout(PREDECESSOR_WAIT, async move {
+            let _ = d.wait_for(|v| *v).await;
+            while web::port_taken(port).await {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                _ = &mut wait => break,
+                c = ctl.recv() => match c {
+                    // Starting anyway, once the old one is gone.
+                    Some(Ctl::Restart) => {}
+                    _ => {
+                        let _ = done.send(true);
+                        return;
+                    }
+                },
+            }
+        }
+    }
     'run: loop {
         let prepared = match &spec.package {
             None => None,
             Some(run) => {
-                endpoint.set_down("The server is being installed.", Duration::from_secs(5));
+                wire.set_down("The server is being installed.", Duration::from_secs(5));
                 let prep = match inner.prepare(&name, generation, run, &mut ctl).await {
                     Prep::Failed {
                         retry: Retry::Installer,
@@ -1200,7 +1515,7 @@ async fn supervise(
                                 retry_in_ms: Some(delay.as_millis() as u64),
                             },
                         );
-                        endpoint.set_down("The server couldn't be installed yet.", delay);
+                        wire.set_down("The server couldn't be installed yet.", delay);
                         tokio::select! {
                             _ = tokio::time::sleep(delay) => {}
                             c = ctl.recv() => match c {
@@ -1228,7 +1543,7 @@ async fn supervise(
                                 retry_in_ms: None,
                             },
                         );
-                        endpoint.set_down("The server couldn't start.", Duration::from_secs(30));
+                        wire.set_down("The server couldn't start.", Duration::from_secs(30));
                         if parked(&mut ctl).await {
                             quick.clear();
                             attempt = 0;
@@ -1242,19 +1557,70 @@ async fn supervise(
             }
         };
         inner.set(&name, generation, ProcessState::Starting);
-        endpoint.set_down("The server is starting.", Duration::from_secs(1));
+        wire.set_down("The server is starting.", Duration::from_secs(1));
         inner.logs.push(&name, "Starting");
-        let launched = match inner.launch_spec(&name, &spec, prepared.as_ref()).await {
-            Ok(ls) => inner
-                .launcher
-                .launch(ls, &endpoint, inner.events(&name))
+        // A web server child keeps its port, unless something else took it
+        // meanwhile. A fixed port (the user's, or one the program insists
+        // on) isn't moved: another program on it is an error, never
+        // mistaken for the child.
+        let mut port_error = None;
+        let mut web_port = None;
+        let mut foreign = Vec::new();
+        if let Wire::Web(w) = &mut wire {
+            if web::port_taken(w.port).await {
+                if w.fixed {
+                    port_error = Some(format!(
+                        "Port {} is in use by another program. Close it, or set another port under More options.",
+                        w.port
+                    ));
+                } else {
+                    match web::pick_port().await {
+                        Ok(p) => {
+                            inner
+                                .logs
+                                .push(&name, format!("Port {} is in use; using {p}", w.port));
+                            w.port = p;
+                            if let Some((addr, _)) = &mut w.found {
+                                *addr = None;
+                            }
+                        }
+                        Err(e) => {
+                            port_error = Some(format!("Couldn't find a free port for it: {e}."))
+                        }
+                    }
+                }
+            }
+            // A port it chose itself last time counts only if it's free now.
+            let own = w
+                .found
+                .as_ref()
+                .and_then(|(a, _)| a.map(|a| a.port()))
+                .filter(|p| *p != w.port);
+            foreign = web::listening_now(own).await;
+            web_port = Some(w.port);
+        }
+        let tail = web_port.map(|_| Tail::new());
+        let launched = match port_error {
+            Some(m) => Err(m),
+            None => match inner
+                .launch_spec(&name, &spec, prepared.as_ref(), web_port)
+                .await
+            {
+                Ok(ls) => match &wire {
+                    Wire::Bridge(ep) => inner.launcher.launch(ls, ep, inner.events(&name, None)),
+                    Wire::Web(_) => inner
+                        .launcher
+                        .launch_web(ls, inner.events(&name, tail.clone())),
+                }
                 .map_err(|e| spawn_error(&spec.command, &e)),
-            Err(m) => Err(m),
+                Err(m) => Err(m),
+            },
         };
         let mut child = match launched {
             Ok(c) => c,
             Err(message) => {
-                // Retrying won't help: missing program, no permission.
+                // Retrying won't help: missing program, no permission, a
+                // fixed port another program holds.
                 inner.logs.push(&name, format!("Couldn't start: {message}"));
                 inner.set(
                     &name,
@@ -1267,7 +1633,7 @@ async fn supervise(
                     },
                 );
                 // Details stay in the state and the log, not the public 503.
-                endpoint.set_down("The server couldn't start.", Duration::from_secs(30));
+                wire.set_down("The server couldn't start.", Duration::from_secs(30));
                 if parked(&mut ctl).await {
                     quick.clear();
                     attempt = 0;
@@ -1282,30 +1648,126 @@ async fn supervise(
         pidfile::write(&inner.dirs.run, &pid_key, pid, &spec.command);
         let started = Instant::now();
         let mut running = false;
-        let outcome = loop {
-            tokio::select! {
-                exit = child.wait() => break Outcome::Exited(exit),
-                _ = tokio::time::sleep_until(started + policy.running_after), if !running => {
-                    running = true;
-                    inner.set(&name, generation,ProcessState::Running { pid, since_ms: now_ms() });
+        // A web server child counts as running (and its route as up) once it
+        // listens and its MCP path answers, after every start.
+        let pre = match (&mut wire, &tail) {
+            (Wire::Web(w), Some(tail)) => {
+                let up = tokio::select! {
+                    r = web_up(w, &foreign, tail, policy.ready_timeout) => Ok(r),
+                    exit = child.wait() => Err(Pre::Exited(exit)),
+                    c = ctl.recv() => Err(Pre::Stop(match c {
+                        Some(Ctl::Restart) => Outcome::Restart,
+                        _ => Outcome::Stop,
+                    })),
+                };
+                match up {
+                    Ok(WebUp::Up(addr, path)) => {
+                        w.found = Some((Some(addr), path));
+                        inner.set_reach(&name, generation, Reach::Up(w.url()));
+                        inner
+                            .logs
+                            .push(&name, format!("Listening on port {}", addr.port()));
+                        running = true;
+                        inner.set(
+                            &name,
+                            generation,
+                            ProcessState::Running {
+                                pid,
+                                since_ms: now_ms(),
+                            },
+                        );
+                        Pre::Run
+                    }
+                    Ok(WebUp::NotListening) => {
+                        inner.logs.push(
+                            &name,
+                            format!(
+                                "Nothing listened on port {} within {} s",
+                                w.port,
+                                secs(policy.ready_timeout)
+                            ),
+                        );
+                        Pre::Stop(Outcome::NotReady(stdio_bridge::Exit {
+                            code: None,
+                            signal: None,
+                            uptime: Duration::ZERO,
+                        }))
+                    }
+                    Ok(WebUp::NoEndpoint(addr, tried)) => Pre::Stop(Outcome::GaveUp(format!(
+                        "Nothing on port {} answered like an MCP server (mcpwarp tried {}). The logs may say why.",
+                        addr.port(),
+                        web::tried_paths(&tried)
+                    ))),
+                    Err(pre) => pre,
                 }
-                c = ctl.recv() => {
-                    let restart = matches!(c, Some(Ctl::Restart));
-                    let exit = child.stop().await;
-                    inner.logs.push(&name, format!("Stopped ({})", Exit::from(&exit).describe()));
-                    break if restart { Outcome::Restart } else { Outcome::Stop };
+            }
+            _ => Pre::Run,
+        };
+        let outcome = match pre {
+            Pre::Run => loop {
+                tokio::select! {
+                    exit = child.wait() => break Outcome::Exited(exit),
+                    _ = tokio::time::sleep_until(started + policy.running_after), if !running => {
+                        running = true;
+                        inner.set(&name, generation,ProcessState::Running { pid, since_ms: now_ms() });
+                    }
+                    c = ctl.recv() => {
+                        let restart = matches!(c, Some(Ctl::Restart));
+                        wire.set_down_web("The server is restarting.", Duration::from_secs(1));
+                        let exit = child.stop().await;
+                        inner.logs.push(&name, format!("Stopped ({})", Exit::from(&exit).describe()));
+                        break if restart { Outcome::Restart } else { Outcome::Stop };
+                    }
+                }
+            },
+            Pre::Exited(exit) => Outcome::Exited(exit),
+            Pre::Stop(next) => {
+                wire.set_down_web("The server is restarting.", Duration::from_secs(1));
+                let exit = child.stop().await;
+                match next {
+                    // The stop's own exit, with the uptime it really had.
+                    Outcome::NotReady(_) => Outcome::NotReady(exit),
+                    next => {
+                        inner
+                            .logs
+                            .push(&name, format!("Stopped ({})", Exit::from(&exit).describe()));
+                        next
+                    }
                 }
             }
         };
         pidfile::remove(&inner.dirs.run, &pid_key);
-        let exit = match outcome {
+        // Its port is nobody's now: the route stops pointing at it.
+        wire.set_down("The server is restarting.", Duration::from_secs(1));
+        let (exit, not_ready) = match outcome {
             Outcome::Stop => break 'run,
             Outcome::Restart => {
                 quick.clear();
                 attempt = 0;
                 continue 'run;
             }
-            Outcome::Exited(e) => e,
+            Outcome::GaveUp(message) => {
+                inner.logs.push(&name, format!("Couldn't start: {message}"));
+                inner.set(
+                    &name,
+                    generation,
+                    ProcessState::Crashed {
+                        last_exit: None,
+                        message,
+                        gave_up: true,
+                        retry_in_ms: None,
+                    },
+                );
+                wire.set_down("The server couldn't start.", Duration::from_secs(30));
+                if parked(&mut ctl).await {
+                    quick.clear();
+                    attempt = 0;
+                    continue 'run;
+                }
+                break 'run;
+            }
+            Outcome::Exited(e) => (e, false),
+            Outcome::NotReady(e) => (e, true),
         };
         let last_exit = Exit::from(&exit);
         inner.logs.push(
@@ -1317,7 +1779,7 @@ async fn supervise(
             ),
         );
         let now = Instant::now();
-        if exit.uptime >= policy.healthy_after {
+        if exit.uptime >= policy.healthy_after && !not_ready {
             attempt = 0;
         } else {
             quick.push_back(now);
@@ -1333,17 +1795,27 @@ async fn supervise(
                 &name,
                 format!("Gave up after {} quick stops", policy.crash_cap),
             );
+            // Not "keeps stopping": it never got going. No exit to show.
             inner.set(
                 &name,
                 generation,
-                ProcessState::Crashed {
-                    last_exit: Some(last_exit),
-                    message: GAVE_UP.into(),
-                    gave_up: true,
-                    retry_in_ms: None,
+                if not_ready {
+                    ProcessState::Crashed {
+                        last_exit: None,
+                        message: NEVER_OPENED.into(),
+                        gave_up: true,
+                        retry_in_ms: None,
+                    }
+                } else {
+                    ProcessState::Crashed {
+                        last_exit: Some(last_exit),
+                        message: GAVE_UP.into(),
+                        gave_up: true,
+                        retry_in_ms: None,
+                    }
                 },
             );
-            endpoint.set_down("The server keeps stopping.", Duration::from_secs(30));
+            wire.set_down("The server keeps stopping.", Duration::from_secs(30));
             if parked(&mut ctl).await {
                 quick.clear();
                 attempt = 0;
@@ -1363,9 +1835,15 @@ async fn supervise(
                 in_ms: delay.as_millis() as u64,
                 attempt,
                 last_exit,
+                message: not_ready.then(|| {
+                    format!(
+                        "Its web address didn't open within {} s. mcpwarp is trying again.",
+                        secs(policy.ready_timeout)
+                    )
+                }),
             },
         );
-        endpoint.set_down(
+        wire.set_down(
             format!("The server stopped; it starts again in {} s.", secs(delay)),
             delay,
         );
@@ -1380,7 +1858,7 @@ async fn supervise(
             },
         }
     }
-    drop(endpoint);
+    drop(wire);
     let _ = done.send(true);
 }
 

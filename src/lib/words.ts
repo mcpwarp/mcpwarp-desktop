@@ -1,6 +1,6 @@
 // Plain words for states. No protocol jargon reaches the screen.
 
-import type { Exit, ProcessState, ServerView, TunnelState } from "./api";
+import type { Exit, ProcessState, ServerView, Transport, TunnelState } from "./api";
 
 /** `stopped`: all traffic stopped by the user (a hollow red dot). */
 export type Tone = "ok" | "busy" | "idle" | "bad" | "stopped";
@@ -50,7 +50,7 @@ export function processStatus(p: ProcessState): Status | null {
       return {
         word: `Restarting in ${waitWords(p.in_ms)}`,
         tone: "busy",
-        detail: `It stopped unexpectedly${why ? ` ${why}` : ""}. mcpwarp is starting it again.`,
+        detail: p.message ?? `It stopped unexpectedly${why ? ` ${why}` : ""}. mcpwarp is starting it again.`,
       };
     }
     case "crashed":
@@ -76,6 +76,17 @@ export function processStatus(p: ProcessState): Status | null {
     case "stopped":
       return { word: "Stopped", tone: "idle" };
   }
+}
+
+/**
+ * How a server that runs here is reached, for its Settings: "Runs as: web
+ * server on port 3000". `null` for one that talks to mcpwarp directly (the
+ * usual case says nothing).
+ */
+export function runsAs(t: Transport | undefined): string | null {
+  if (!t || t.mode === "stdio") return null;
+  const where = t.port !== undefined ? `on port ${t.port}` : "on a port mcpwarp picks";
+  return `Runs as: web server ${where}${t.path ? `, at ${t.path}` : ""}`;
 }
 
 const REJECTION: Record<string, string> = {

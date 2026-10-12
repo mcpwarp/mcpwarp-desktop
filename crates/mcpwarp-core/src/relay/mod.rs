@@ -38,6 +38,19 @@ pub struct Route {
     pub target: Option<Url>,
     /// `false`: paused locally or disabled on the dashboard (503).
     pub enabled: bool,
+    /// Set while a server that runs here has nothing listening (a web
+    /// server child starting, restarting or stopped): 503 with
+    /// `Retry-After`, and never a connection to its old port.
+    pub down: Option<RouteDown>,
+}
+
+/// Why a route answers 503 for now, and when to try again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteDown {
+    /// Public text: never local details.
+    pub reason: String,
+    /// Seconds.
+    pub retry_after: u64,
 }
 
 /// Public hostname (lowercase, no port) → route. Shared by the engine,
@@ -271,6 +284,19 @@ impl Relay {
                 .reject(rd, wr, StatusCode::SERVICE_UNAVAILABLE, "server is paused")
                 .await;
         }
+        if let Some(down) = &route.down {
+            self.logs
+                .push(&route.name, format!("{log_prefix} → 503 {}", down.reason));
+            return self
+                .reject_retry(
+                    rd,
+                    wr,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &down.reason,
+                    Some(down.retry_after),
+                )
+                .await;
+        }
         let Some(target) = route.target.clone() else {
             self.logs
                 .push(&route.name, format!("{log_prefix} → 502 no local target"));
@@ -497,14 +523,19 @@ impl Relay {
         (body, Feeder(Some(task)))
     }
 
-    async fn reject(
+    async fn reject(&self, rd: StreamReadHalf, wr: StreamWriteHalf, status: StatusCode, msg: &str) {
+        self.reject_retry(rd, wr, status, msg, None).await;
+    }
+
+    async fn reject_retry(
         &self,
         mut rd: StreamReadHalf,
         mut wr: StreamWriteHalf,
         status: StatusCode,
         msg: &str,
+        retry_after: Option<u64>,
     ) {
-        write_error(&mut wr, status, msg).await;
+        write_error_retry(&mut wr, status, msg, retry_after).await;
         let _ = tokio::time::timeout(self.cfg.drain_timeout, drain(&mut rd)).await;
     }
 }
@@ -745,9 +776,22 @@ async fn write_flush(wr: &mut StreamWriteHalf, bytes: &[u8]) -> io::Result<()> {
 }
 
 async fn write_error(wr: &mut StreamWriteHalf, status: StatusCode, msg: &str) {
+    write_error_retry(wr, status, msg, None).await;
+}
+
+/// [`write_error`] with a `Retry-After` (seconds).
+async fn write_error_retry(
+    wr: &mut StreamWriteHalf,
+    status: StatusCode,
+    msg: &str,
+    retry_after: Option<u64>,
+) {
     let body = format!("{msg}\n");
+    let retry = retry_after
+        .map(|s| format!("retry-after: {s}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {} {}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\n\r\n",
+        "HTTP/1.1 {} {}\r\ncontent-type: text/plain; charset=utf-8\r\n{retry}content-length: {}\r\n\r\n",
         status.as_u16(),
         status.canonical_reason().unwrap_or(""),
         body.len()

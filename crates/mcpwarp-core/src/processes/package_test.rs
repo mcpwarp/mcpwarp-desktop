@@ -2,8 +2,11 @@
 //! version, install (or reuse), start a temporary bridge and child that
 //! nothing is registered for, `initialize` + `tools/list` through the
 //! bridge, then stop it and keep the install for the Add that follows.
+//! A web server package (§10) runs without the bridge: the test waits for
+//! its port, finds the MCP path, and probes it there.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,11 +16,10 @@ use stdio_bridge::{BridgeEvent, Endpoint, EventSink};
 use tokio::sync::watch;
 
 use super::packages::registry::{Lookup, MissReason};
-use super::packages::{
-    self, Cancel, InstallError, PackageProgress, PackageRef, Pick, ProgressPhase,
-};
+use super::packages::{Cancel, InstallError, PackageProgress, PackageRef, Pick, ProgressPhase};
+use super::web::{self, Tail, http_chatter};
 use super::{Exit, NO_PROGRAM, ProcessManager, spawn_error};
-use crate::config::{Registry, exact_version, valid_package_name};
+use crate::config::{Registry, Transport, exact_version, valid_package_name};
 use crate::probe::{self, McpServerInfo, ToolsError, ToolsPhase, ToolsTimeouts};
 
 /// What the form tests (or installs, with `install_only`).
@@ -34,6 +36,10 @@ pub struct TestSpec {
     pub cwd: Option<PathBuf>,
     /// Install only (Add without a test): stop before starting it.
     pub install_only: bool,
+    pub transport: Transport,
+    /// Web server mode: a port an earlier test saw it announce, also
+    /// watched while waiting for it to listen (it still gets `PORT`).
+    pub port_hint: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -44,8 +50,8 @@ pub enum TimeoutPhase {
     Listing,
 }
 
-/// `log_tail` is the last [`packages::TAIL`] lines of the installer's or
-/// the server's own output.
+/// `log_tail` is the last [`packages::TAIL`](super::packages::TAIL) lines
+/// of the installer's or the server's own output.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum PackageTestResult {
@@ -56,6 +62,10 @@ pub enum PackageTestResult {
         tool_count: usize,
         /// The first [`TOOL_NAMES`].
         tool_names: Vec<String>,
+        /// How it ran, to save with it: for a web server the path it
+        /// answered at, and the port only if it's fixed (set by the user,
+        /// or the program ignores `PORT`).
+        transport: Transport,
     },
     /// `install_only`: installed, not started.
     Installed {
@@ -95,6 +105,23 @@ pub enum PackageTestResult {
         port: Option<u16>,
         log_tail: Vec<String>,
     },
+    /// Web server mode: the fixed `port` is another program's; nothing
+    /// was started.
+    PortInUse {
+        port: u16,
+    },
+    /// Web server mode: nothing listened on `port` within the hello time.
+    NotListening {
+        port: u16,
+        log_tail: Vec<String>,
+    },
+    /// Web server mode: it listens on `port`, but no path `tried` there
+    /// answered like an MCP server.
+    NoEndpoint {
+        port: u16,
+        tried: Vec<String>,
+        log_tail: Vec<String>,
+    },
     Cancelled,
 }
 
@@ -102,103 +129,33 @@ pub enum PackageTestResult {
 pub const TOOL_NAMES: usize = 20;
 /// Start to `initialize` answer. Servers that start a web server instead
 /// never answer, so this is kept short; each request's own client timeout
-/// is 5 s past it (`probe::rpc`).
+/// is 5 s past it (`probe::rpc`). A web server package gets as long to
+/// start listening.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Whether a server's output reads like a web server starting (`listening
-/// on port 3000`, `Uvicorn running on http://127.0.0.1:8000`, Nest's
-/// `Mapped {/, POST} route`): `None` if not, else the first plausible port
-/// it names. A bare URL isn't a sign (servers print the APIs they call);
-/// lines about stdio, stdin or stdout are a stdio server talking.
-pub fn http_chatter(lines: &[String]) -> Option<Option<u16>> {
-    const SIGNS: [&str; 7] = [
-        "listening",
-        "mapped {",
-        "started on",
-        "server running",
-        "running on http",
-        "listening on http",
-        "available at http",
-    ];
-    let mut seen = false;
-    let mut port = None;
-    for line in lines {
-        let l = line.to_ascii_lowercase();
-        if ["stdio", "stdin", "stdout"].iter().any(|s| l.contains(s)) {
-            continue;
-        }
-        let named = named_port(&l);
-        if named.is_some() || SIGNS.iter().any(|s| l.contains(s)) {
-            seen = true;
-            let in_url = ["http://", "https://"].iter().find_map(|scheme| {
-                l.match_indices(scheme)
-                    .find_map(|(i, s)| url_port(&l[i + s.len()..]))
-            });
-            port = port.or(in_url).or(named);
-        }
-    }
-    seen.then_some(port)
-}
-
-/// `port 3000` as a word of its own (not `report 2026`, `support 12`).
-fn named_port(l: &str) -> Option<u16> {
-    l.match_indices("port ").find_map(|(i, s)| {
-        let word_start = l[..i]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        word_start.then(|| number(&l[i + s.len()..])).flatten()
-    })
-}
-
-/// `host:port/…` (also `[::1]:port`) → the port.
-fn url_port(rest: &str) -> Option<u16> {
-    let authority = rest.split(['/', ' ', ')', ',']).next()?;
-    let (host, port) = authority.rsplit_once(':')?;
-    if host.is_empty() {
-        return None;
-    }
-    number(port)
-}
-
-/// 2–5 digits making a port a server would listen on (80 and up).
-fn number(s: &str) -> Option<u16> {
-    let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
-    if !(2..=5).contains(&digits.len()) {
-        return None;
-    }
-    digits.parse::<u16>().ok().filter(|p| *p >= 80)
-}
-
-struct Tail(Mutex<VecDeque<String>>);
-
-impl Tail {
-    fn new() -> Arc<Self> {
-        Arc::new(Self(Mutex::new(VecDeque::new())))
-    }
-
-    fn push(&self, line: &str) {
-        let mut t = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if t.len() == packages::TAIL {
-            t.pop_front();
-        }
-        t.push_back(line.to_owned());
-    }
-
-    fn lines(&self) -> Vec<String> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .cloned()
-            .collect()
-    }
-}
 
 enum Outcome {
     Probe(Result<probe::ToolsInfo, ToolsError>),
+    /// Web server mode: probed at `addr` + `path`.
+    Served {
+        result: Result<probe::ToolsInfo, ToolsError>,
+        addr: SocketAddr,
+        path: String,
+    },
+    NotListening,
+    NoEndpoint {
+        addr: SocketAddr,
+        tried: Vec<String>,
+    },
     Died(stdio_bridge::Exit),
     Cancelled,
+}
+
+/// A web server test's port: the one it's told in `PORT`, and whether
+/// the user fixed it.
+struct WebPort {
+    port: u16,
+    fixed: bool,
+    path: Option<String>,
 }
 
 impl ProcessManager {
@@ -259,6 +216,13 @@ impl ProcessManager {
                         Registry::Pypi => "PyPI",
                     }
                 ),
+            };
+        }
+        // The callers check it in the user's words; this is the backstop.
+        if let Err(e) = spec.transport.validate() {
+            return PackageTestResult::InstallFailed {
+                detail: e.to_string(),
+                log_tail: vec![],
             };
         }
         emit(ProgressPhase::Resolving, None);
@@ -326,7 +290,7 @@ impl ProcessManager {
                 };
             }
         };
-        let bin = match packages::pick_bin(
+        let bin = match super::packages::pick_bin(
             registry,
             &package,
             &installed.bins,
@@ -361,20 +325,55 @@ impl ProcessManager {
         }
 
         emit(ProgressPhase::Starting, None);
-        let endpoint = match Endpoint::bind(inner.bridge.clone()).await {
-            Ok(e) => e,
-            Err(e) => {
-                return PackageTestResult::InstallFailed {
-                    detail: format!("Couldn't open a local port for the test: {e}."),
-                    log_tail: vec![],
+        let no_port = |e: std::io::Error| PackageTestResult::InstallFailed {
+            detail: format!("Couldn't open a local port for the test: {e}."),
+            log_tail: vec![],
+        };
+        // A bridge for a stdio server; a port for a web server.
+        let (endpoint, web) = match &spec.transport {
+            Transport::Stdio => match Endpoint::bind(inner.bridge.clone()).await {
+                Ok(e) => (Some(e), None),
+                Err(e) => return no_port(e),
+            },
+            Transport::Http { port, path } => {
+                let chosen = match port {
+                    // Another program on it would look like the server.
+                    Some(p) if web::port_taken(*p).await => {
+                        return PackageTestResult::PortInUse { port: *p };
+                    }
+                    Some(p) => *p,
+                    None => match web::pick_port().await {
+                        Ok(p) => p,
+                        Err(e) => return no_port(e),
+                    },
                 };
+                let w = WebPort {
+                    port: chosen,
+                    fixed: port.is_some(),
+                    path: path.clone(),
+                };
+                (None, Some(w))
             }
+        };
+        // A hint that another program already answers on is that program.
+        let foreign = match (&web, spec.port_hint) {
+            (Some(_), Some(h)) => web::listening_now([h]).await,
+            _ => Vec::new(),
         };
         let cwd = spec
             .cwd
             .clone()
             .unwrap_or_else(|| inner.work_dir(".package-test"));
-        let launch = inner.assemble(Some(&prepared), &package, &spec.args, spec.env.clone(), cwd);
+        let port_env = web
+            .as_ref()
+            .map(|w| ("PORT".to_owned(), w.port.to_string()));
+        let launch = inner.assemble(
+            Some(&prepared),
+            &package,
+            &spec.args,
+            spec.env.clone().into_iter().chain(port_env),
+            cwd,
+        );
         let tail = Tail::new();
         let events: EventSink = {
             let tail = tail.clone();
@@ -399,7 +398,11 @@ impl ProcessManager {
             })
         };
         let program = launch.program.clone();
-        let mut child = match inner.launcher.launch(launch, &endpoint, events) {
+        let launched = match &endpoint {
+            Some(ep) => inner.launcher.launch(launch, ep, events),
+            None => inner.launcher.launch_web(launch, events),
+        };
+        let mut child = match launched {
             Ok(c) => c,
             Err(e) => {
                 return PackageTestResult::InstallFailed {
@@ -417,22 +420,55 @@ impl ProcessManager {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         );
         super::pidfile::write(&inner.dirs.run, &pid_key, child.pid(), &program);
-        let url = endpoint.url();
-        let outcome = {
-            let probe = probe::probe_tools(&url, timeouts, |p| {
-                emit(
-                    match p {
-                        ToolsPhase::Hello => ProgressPhase::Hello,
-                        ToolsPhase::Listing => ProgressPhase::Listing,
-                    },
-                    None,
-                );
-            });
-            tokio::select! {
-                r = probe => Outcome::Probe(r),
-                exit = child.wait() => Outcome::Died(exit),
-                () = cancel.cancelled() => Outcome::Cancelled,
+        let on_phase = |p: ToolsPhase| {
+            emit(
+                match p {
+                    ToolsPhase::Hello => ProgressPhase::Hello,
+                    ToolsPhase::Listing => ProgressPhase::Listing,
+                },
+                None,
+            );
+        };
+        let outcome = match (&endpoint, &web) {
+            (Some(ep), _) => {
+                let url = ep.url();
+                let probe = probe::probe_tools(&url, timeouts, on_phase);
+                tokio::select! {
+                    r = probe => Outcome::Probe(r),
+                    exit = child.wait() => Outcome::Died(exit),
+                    () = cancel.cancelled() => Outcome::Cancelled,
+                }
             }
+            (None, Some(w)) => {
+                // "Saying hello" covers waiting for the port and the first probe.
+                let served = async {
+                    emit(ProgressPhase::Hello, None);
+                    let Some(addr) = web::wait_listening(
+                        w.port,
+                        spec.port_hint,
+                        &foreign,
+                        &tail,
+                        timeouts.hello,
+                    )
+                    .await
+                    else {
+                        return Outcome::NotListening;
+                    };
+                    let path = match web::find_endpoint(addr, w.path.as_deref()).await {
+                        Ok(p) => p,
+                        Err(tried) => return Outcome::NoEndpoint { addr, tried },
+                    };
+                    let url = web::local_url(addr, &path);
+                    let result = probe::probe_tools(url.as_str(), timeouts, on_phase).await;
+                    Outcome::Served { result, addr, path }
+                };
+                tokio::select! {
+                    o = served => o,
+                    exit = child.wait() => Outcome::Died(exit),
+                    () = cancel.cancelled() => Outcome::Cancelled,
+                }
+            }
+            (None, None) => unreachable!("a stdio test has a bridge"),
         };
         // A failed answer is often the child dying under it: say that instead.
         let outcome = match outcome {
@@ -442,20 +478,34 @@ impl ProcessManager {
                 Ok(exit) => Outcome::Died(exit),
                 Err(_) => Outcome::Probe(Err(e)),
             },
+            Outcome::Served {
+                result: Err(e @ (ToolsError::NotMcp { .. } | ToolsError::Unreachable { .. })),
+                addr,
+                path,
+            } => match tokio::time::timeout(Duration::from_secs(1), child.wait()).await {
+                Ok(exit) => Outcome::Died(exit),
+                Err(_) => Outcome::Served {
+                    result: Err(e),
+                    addr,
+                    path,
+                },
+            },
             o => o,
         };
         let _ = child.stop().await;
         super::pidfile::remove(&inner.dirs.run, &pid_key);
         drop(endpoint);
         let log_tail = tail.lines();
+        let ok = |t: probe::ToolsInfo, transport: Transport| PackageTestResult::Ok {
+            package: package.clone(),
+            version: version.clone(),
+            server_info: t.info,
+            tool_count: t.tools.len(),
+            tool_names: t.tools.into_iter().take(TOOL_NAMES).collect(),
+            transport,
+        };
         match outcome {
-            Outcome::Probe(Ok(t)) => PackageTestResult::Ok {
-                package,
-                version,
-                server_info: t.info,
-                tool_count: t.tools.len(),
-                tool_names: t.tools.into_iter().take(TOOL_NAMES).collect(),
-            },
+            Outcome::Probe(Ok(t)) => ok(t, Transport::Stdio),
             Outcome::Probe(Err(ToolsError::Timeout { phase })) => match phase {
                 // Still running but never said hello: often a web server.
                 ToolsPhase::Hello => match http_chatter(&log_tail) {
@@ -472,89 +522,54 @@ impl ProcessManager {
             },
             Outcome::Probe(Err(
                 ToolsError::NotMcp { detail } | ToolsError::Unreachable { detail },
-            )) => PackageTestResult::NotMcp { detail, log_tail },
+            ))
+            | Outcome::Served {
+                result: Err(ToolsError::NotMcp { detail } | ToolsError::Unreachable { detail }),
+                ..
+            } => PackageTestResult::NotMcp { detail, log_tail },
+            Outcome::Served {
+                result: Ok(t),
+                addr,
+                path,
+            } => {
+                let w = web.as_ref().expect("a web server test");
+                // A program that ignored `PORT` keeps the port it chose.
+                let fixed = w.fixed || addr.port() != w.port;
+                ok(
+                    t,
+                    Transport::Http {
+                        port: fixed.then_some(addr.port()),
+                        path: Some(path),
+                    },
+                )
+            }
+            Outcome::Served {
+                result: Err(ToolsError::Timeout { phase }),
+                ..
+            } => PackageTestResult::Timeout {
+                phase: match phase {
+                    ToolsPhase::Hello => TimeoutPhase::Hello,
+                    ToolsPhase::Listing => TimeoutPhase::Listing,
+                },
+                log_tail,
+            },
+            Outcome::NotListening => PackageTestResult::NotListening {
+                port: web.as_ref().map_or(0, |w| w.port),
+                log_tail,
+            },
+            Outcome::NoEndpoint { addr, tried } => PackageTestResult::NoEndpoint {
+                port: addr.port(),
+                tried: tried
+                    .iter()
+                    .filter_map(|u| url::Url::parse(u).ok().map(|u| u.path().to_owned()))
+                    .collect(),
+                log_tail,
+            },
             Outcome::Died(exit) => PackageTestResult::Exited {
                 exit: Exit::from(&exit),
                 log_tail,
             },
             Outcome::Cancelled => PackageTestResult::Cancelled,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn lines(s: &[&str]) -> Vec<String> {
-        s.iter().map(|l| (*l).to_owned()).collect()
-    }
-
-    #[test]
-    fn web_servers_are_told_from_stdio_servers() {
-        let nest = lines(&[
-            "[Nest] 4242  - 10/11/2026, 9:00:00 AM     LOG [NestFactory] Starting Nest application...",
-            "[Nest] 4242  - 10/11/2026, 9:00:00 AM     LOG [RoutesResolver] McpController {/}:",
-            "[Nest] 4242  - 10/11/2026, 9:00:00 AM     LOG [RouterExplorer] Mapped {/, POST} route +2ms",
-            "[Nest] 4242  - 10/11/2026, 9:00:00 AM     LOG [NestApplication] Nest application successfully started +1ms",
-        ]);
-        assert_eq!(http_chatter(&nest), Some(None));
-        let express = lines(&["Loaded 12 tools", "MCP server listening on port 3000"]);
-        assert_eq!(http_chatter(&express), Some(Some(3000)));
-        let uvicorn = lines(&[
-            "INFO:     Started server process [4242]",
-            "INFO:     Waiting for application startup.",
-            "INFO:     Application startup complete.",
-            "INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)",
-        ]);
-        assert_eq!(http_chatter(&uvicorn), Some(Some(8000)));
-        // The address beats a port named elsewhere; IPv6 works too.
-        assert_eq!(
-            http_chatter(&lines(&[
-                "port 99999 is taken, trying another",
-                "Server running at http://[::1]:5173/"
-            ])),
-            Some(Some(5173))
-        );
-        assert_eq!(
-            http_chatter(&lines(&["Started on PORT 8080"])),
-            Some(Some(8080))
-        );
-        // Normal stdio servers, including ones that say "server running".
-        let stdio = lines(&[
-            "Secure MCP Filesystem Server running on stdio",
-            "Allowed directories: [ '/Users/me/Documents' ]",
-            "GitHub MCP Server running on stdio",
-            "Starting server with 3 tools",
-            "Using API key from GITHUB_PERSONAL_ACCESS_TOKEN",
-            "Error: missing token, see the README",
-        ]);
-        assert_eq!(http_chatter(&stdio), None);
-        assert_eq!(http_chatter(&[]), None);
-        // "port" only as a word of its own, and only a port from 80 up.
-        assert_eq!(http_chatter(&lines(&["support 12 file types"])), None);
-        assert_eq!(http_chatter(&lines(&["report 2026"])), None);
-        assert_eq!(http_chatter(&lines(&["retrying in port 12 s"])), None);
-        // A URL it talks to isn't one it serves; `route` alone says nothing.
-        assert_eq!(
-            http_chatter(&lines(&["Connecting to Ollama at http://localhost:11434"])),
-            None
-        );
-        assert_eq!(http_chatter(&lines(&["registered tool plan_route"])), None);
-        assert_eq!(
-            http_chatter(&lines(&[
-                "Reading requests from stdin, answering on stdout"
-            ])),
-            None
-        );
-        // https too.
-        assert_eq!(
-            http_chatter(&lines(&["Listening on https://0.0.0.0:8443"])),
-            Some(Some(8443))
-        );
-        assert_eq!(
-            http_chatter(&lines(&["Docs available at http://localhost:4000/docs"])),
-            Some(Some(4000))
-        );
     }
 }

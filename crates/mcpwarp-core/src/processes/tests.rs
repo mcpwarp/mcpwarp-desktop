@@ -13,8 +13,19 @@ pub(crate) enum Act {
     /// Runs until stopped.
     Forever,
     /// An in-process MCP server behind the real bridge; the `exit` tool
-    /// kills it.
+    /// kills it. Launched as a web server, it serves `/mcp` on `PORT`.
     Mcp,
+    /// A web server: MCP at `path` on `port`, or on `PORT` when `None`
+    /// (`Some` ignores `PORT` and says where it listens, as servers do).
+    /// Launched as a stdio server it never answers and only says that.
+    Web {
+        path: &'static str,
+        port: Option<u16>,
+    },
+    /// A web server that accepts connections on `PORT` and never answers.
+    Hang,
+    /// A plain web page on `PORT`: 200 HTML at `/`, no MCP anywhere.
+    Html,
     /// The spawn fails.
     Fail(io::ErrorKind),
 }
@@ -61,13 +72,29 @@ struct FakeChild {
     act: Act,
     live: Arc<AtomicUsize>,
     mcp: Option<(Bridge, tokio::task::JoinHandle<FakeEnd>)>,
+    /// A web server's listener, closed when the child ends.
+    web: Option<tokio::task::JoinHandle<()>>,
+    /// The other end of a stdio pipe nobody answers on.
+    _silent: Option<tokio::io::DuplexStream>,
     gone: bool,
 }
 
 impl FakeChild {
     fn end(&mut self) {
+        if let Some(w) = self.web.take() {
+            w.abort();
+        }
         if !std::mem::replace(&mut self.gone, true) {
             self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Closes a web server's port before the exit is reported, as a real
+    /// process's death does.
+    async fn close_port(&mut self) {
+        if let Some(w) = self.web.take() {
+            w.abort();
+            let _ = w.await;
         }
     }
 
@@ -98,7 +125,7 @@ impl RunningChild for FakeChild {
                     tokio::time::sleep_until(self.started + d).await;
                     code
                 }
-                Act::Mcp => {
+                Act::Mcp | Act::Web { .. } if self.mcp.is_some() => {
                     let (bridge, task) = self.mcp.as_mut().expect("an mcp child");
                     let end = task.await.unwrap_or(FakeEnd::Eof);
                     bridge.close();
@@ -107,8 +134,14 @@ impl RunningChild for FakeChild {
                         FakeEnd::Eof => 0,
                     }
                 }
-                Act::Forever | Act::Fail(_) => std::future::pending().await,
+                Act::Mcp
+                | Act::Web { .. }
+                | Act::Hang
+                | Act::Html
+                | Act::Forever
+                | Act::Fail(_) => std::future::pending().await,
             };
+            self.close_port().await;
             self.end();
             self.exit(code)
         })
@@ -121,10 +154,74 @@ impl RunningChild for FakeChild {
                 let _ = task.await;
                 bridge.close();
             }
+            self.close_port().await;
             self.end();
             self.exit(0)
         })
     }
+}
+
+impl FakeLauncher {
+    fn next_act(&self, spec: LaunchSpec) -> Act {
+        self.launches.fetch_add(1, Ordering::SeqCst);
+        self.specs.lock().unwrap().push(spec);
+        self.script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| self.default.clone())
+    }
+
+    fn child(
+        &self,
+        act: Act,
+        mcp: Option<(Bridge, tokio::task::JoinHandle<FakeEnd>)>,
+        web: Option<tokio::task::JoinHandle<()>>,
+        silent: Option<tokio::io::DuplexStream>,
+    ) -> Box<dyn RunningChild> {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        Box::new(FakeChild {
+            pid: self.next_pid.fetch_add(1, Ordering::SeqCst),
+            started: Instant::now(),
+            act,
+            live: self.live.clone(),
+            mcp,
+            web,
+            _silent: silent,
+            gone: false,
+        })
+    }
+}
+
+/// The in-process MCP server behind a bridge, serving `path` on `listener`
+/// like a package that is a web server.
+pub(crate) fn fake_web_server(
+    listener: tokio::net::TcpListener,
+    path: &str,
+) -> (
+    (Bridge, tokio::task::JoinHandle<FakeEnd>),
+    tokio::task::JoinHandle<()>,
+) {
+    let (rd, wr, task) = FakeServer::pipe(FakeConfig {
+        tools: 3,
+        ..FakeConfig::default()
+    });
+    let bridge = Bridge::new(
+        rd,
+        wr,
+        stdio_bridge::BridgeConfig::default(),
+        stdio_bridge::no_events(),
+    );
+    let b = bridge.clone();
+    let web = tokio::spawn(stdio_bridge::testing::serve_http(
+        listener,
+        path.to_owned(),
+        move |req| {
+            let b = b.clone();
+            async move { b.handle(req).await }
+        },
+    ));
+    ((bridge, task), web)
 }
 
 impl Launcher for FakeLauncher {
@@ -134,32 +231,95 @@ impl Launcher for FakeLauncher {
         endpoint: &Endpoint,
         events: EventSink,
     ) -> io::Result<Box<dyn RunningChild>> {
-        self.launches.fetch_add(1, Ordering::SeqCst);
-        self.specs.lock().unwrap().push(spec);
-        let act = self
-            .script
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| self.default.clone());
-        if let Act::Fail(kind) = act {
-            return Err(io::Error::from(kind));
+        let act = self.next_act(spec);
+        match act {
+            Act::Fail(kind) => Err(io::Error::from(kind)),
+            Act::Mcp => {
+                let (rd, wr, task) = FakeServer::pipe(FakeConfig::default());
+                let bridge = Bridge::new(rd, wr, endpoint.config().clone(), events);
+                endpoint.attach(bridge.clone());
+                Ok(self.child(act, Some((bridge, task)), None, None))
+            }
+            Act::Web { port, .. } => {
+                // Talks HTTP, so it never answers on stdout.
+                let (ours, theirs) = tokio::io::duplex(1024);
+                let (rd, wr) = tokio::io::split(ours);
+                let bridge = Bridge::new(rd, wr, endpoint.config().clone(), events.clone());
+                endpoint.attach(bridge);
+                events(stdio_bridge::BridgeEvent::Stderr(match port {
+                    Some(p) => format!("Server listening on http://localhost:{p}"),
+                    None => "Server listening".into(),
+                }));
+                Ok(self.child(act, None, None, Some(theirs)))
+            }
+            Act::Exit(..) | Act::Forever | Act::Hang | Act::Html => {
+                Ok(self.child(act, None, None, None))
+            }
         }
-        let mcp = matches!(act, Act::Mcp).then(|| {
-            let (rd, wr, task) = FakeServer::pipe(FakeConfig::default());
-            let bridge = Bridge::new(rd, wr, endpoint.config().clone(), events);
-            endpoint.attach(bridge.clone());
-            (bridge, task)
-        });
-        self.live.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(FakeChild {
-            pid: self.next_pid.fetch_add(1, Ordering::SeqCst),
-            started: Instant::now(),
-            act,
-            live: self.live.clone(),
-            mcp,
-            gone: false,
-        }))
+    }
+
+    fn launch_web(&self, spec: LaunchSpec, events: EventSink) -> io::Result<Box<dyn RunningChild>> {
+        let env_port = spec
+            .env
+            .iter()
+            .find(|(k, _)| k == "PORT")
+            .and_then(|(_, v)| v.parse::<u16>().ok());
+        let act = self.next_act(spec);
+        let (path, own) = match &act {
+            Act::Fail(kind) => return Err(io::Error::from(*kind)),
+            Act::Exit(..) | Act::Forever => return Ok(self.child(act, None, None, None)),
+            Act::Mcp => ("/mcp", None),
+            Act::Web { path, port } => (*path, *port),
+            Act::Hang | Act::Html => ("/", None),
+        };
+        let Some(port) = own.or(env_port) else {
+            return Ok(self.child(Act::Exit(Duration::ZERO, 2), None, None, None));
+        };
+        let bound = std::net::TcpListener::bind(("127.0.0.1", port))
+            .and_then(|l| l.set_nonblocking(true).map(|()| l))
+            .and_then(tokio::net::TcpListener::from_std);
+        let Ok(listener) = bound else {
+            // Port taken: it dies at once, as a real server would.
+            events(stdio_bridge::BridgeEvent::Stderr(format!(
+                "Error: listen EADDRINUSE 127.0.0.1:{port}"
+            )));
+            return Ok(self.child(Act::Exit(Duration::ZERO, 1), None, None, None));
+        };
+        if own.is_some() {
+            events(stdio_bridge::BridgeEvent::Stderr(format!(
+                "MCP server listening on http://127.0.0.1:{port}{path}"
+            )));
+        }
+        match act {
+            Act::Hang => {
+                let web = tokio::spawn(async move {
+                    let mut held = Vec::new();
+                    while let Ok((sock, _)) = listener.accept().await {
+                        held.push(sock);
+                    }
+                });
+                Ok(self.child(act, None, Some(web), None))
+            }
+            Act::Html => {
+                let web = tokio::spawn(stdio_bridge::testing::serve_http(
+                    listener,
+                    "/".into(),
+                    |_| async {
+                        http::Response::builder()
+                            .header("content-type", "text/html")
+                            .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                                b"<html><body>Welcome</body></html>",
+                            )))
+                            .unwrap()
+                    },
+                ));
+                Ok(self.child(act, None, Some(web), None))
+            }
+            _ => {
+                let (mcp, web) = fake_web_server(listener, path);
+                Ok(self.child(act, Some(mcp), Some(web), None))
+            }
+        }
     }
 }
 
@@ -189,6 +349,17 @@ pub(crate) fn spec(command: &str) -> RunSpec {
         env_keys: vec![],
         cwd: None,
         package: None,
+        transport: Transport::Stdio,
+    }
+}
+
+pub(crate) fn web_spec(port: Option<u16>, path: Option<&str>) -> RunSpec {
+    RunSpec {
+        transport: Transport::Http {
+            port,
+            path: path.map(str::to_owned),
+        },
+        ..spec("srv")
     }
 }
 
@@ -342,13 +513,14 @@ async fn restarting_shows_the_countdown_and_the_last_exit() {
                 code: Some(2),
                 signal: None,
                 uptime_ms: 3000
-            }
+            },
+            message: None,
         }
     );
     assert_eq!(
         serde_json::to_value(state(&pm, "echo").unwrap()).unwrap(),
         json!({"state":"restarting","in_ms":1000,"attempt":1,
-               "last_exit":{"code":2,"signal":null,"uptime_ms":3000}})
+               "last_exit":{"code":2,"signal":null,"uptime_ms":3000},"message":null})
     );
     pm.shutdown().await;
 }
@@ -548,7 +720,11 @@ async fn no_env_names_means_no_keychain_read() {
     pm.shutdown().await;
 }
 
-async fn post(url: &Url, body: &Value, session: Option<&str>) -> (u16, Option<String>, String) {
+pub(crate) async fn post(
+    url: &Url,
+    body: &Value,
+    session: Option<&str>,
+) -> (u16, Option<String>, String) {
     use http_body_util::{BodyExt, Full};
     let port = url.port().unwrap();
     let sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -581,7 +757,7 @@ async fn post(url: &Url, body: &Value, session: Option<&str>) -> (u16, Option<St
     (status, sid, String::from_utf8_lossy(&body).into_owned())
 }
 
-fn init() -> Value {
+pub(crate) fn init() -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
         "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})
 }
@@ -859,6 +1035,7 @@ fn package_spec(pkg: &PackageRef, args: &[&str]) -> RunSpec {
         args: args.iter().map(|a| (*a).to_owned()).collect(),
         env_keys: vec![],
         cwd: None,
+        transport: Transport::Stdio,
     })
     .unwrap()
 }
@@ -1076,10 +1253,12 @@ async fn the_test_step_installs_starts_and_lists_tools_in_order() {
         tool_count,
         tool_names,
         server_info,
+        transport,
     } = r
     else {
         panic!("{r:?}")
     };
+    assert_eq!(transport, Transport::Stdio);
     assert_eq!(
         (package.as_str(), version.as_str()),
         ("@scope/server-x", "1.2.3")
@@ -1582,4 +1761,728 @@ async fn a_web_server_package_is_told_apart_from_a_slow_one() {
             ],
         }
     );
+}
+
+// ---- web server children (docs/PHASE3.md §10) ----
+
+fn env_port(l: &FakeLauncher, launch: usize) -> Option<u16> {
+    l.specs.lock().unwrap()[launch]
+        .env
+        .iter()
+        .find(|(k, _)| k == "PORT")
+        .and_then(|(_, v)| v.parse().ok())
+}
+
+/// A free port for a test to fix, outside the OS's ephemeral ranges
+/// (macOS 49152+, Linux 32768+), so no `free_port` elsewhere in the suite
+/// and no outgoing connection can land on it meanwhile.
+async fn fixed_test_port() -> u16 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let seed = std::process::id()
+        ^ SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+    loop {
+        let p =
+            20_000 + ((seed.wrapping_add(NEXT.fetch_add(7919, Ordering::SeqCst))) % 10_000) as u16;
+        if !web::port_taken(p).await {
+            return p;
+        }
+    }
+}
+
+fn quick_web_policy() -> RestartPolicy {
+    RestartPolicy {
+        running_after: Duration::from_millis(20),
+        ..RestartPolicy::default()
+    }
+}
+
+async fn running_now(pm: &ProcessManager, name: &str) -> bool {
+    until(Duration::from_secs(10), || {
+        matches!(state(pm, name), Some(ProcessState::Running { .. }))
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_web_server_child_gets_a_port_and_keeps_it_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Mcp);
+    let pm = manager(l.clone(), dir.path(), quick_web_policy());
+    let url = pm.ensure("web", web_spec(None, None)).await.unwrap();
+    let port = url.port().unwrap();
+    assert_eq!(url.as_str(), format!("http://127.0.0.1:{port}/mcp"));
+    assert!(running_now(&pm, "web").await, "{:?}", state(&pm, "web"));
+    assert_eq!(pm.target("web"), Some(url.clone()));
+    assert_eq!(env_port(&l, 0), Some(port), "told its port in PORT");
+    let tools = crate::probe::probe_tools(url.as_str(), Default::default(), |_| {})
+        .await
+        .unwrap();
+    assert!(!tools.tools.is_empty());
+    assert!(
+        pm.inner
+            .logs
+            .lines("web")
+            .iter()
+            .any(|l| l.line == format!("Listening on port {port}"))
+    );
+    // A restart reuses the port, so the route stays as it was.
+    pm.restart("web");
+    assert!(until(Duration::from_secs(5), || l.launches() == 2).await);
+    assert!(running_now(&pm, "web").await);
+    assert_eq!(env_port(&l, 1), Some(port));
+    assert_eq!(pm.target("web"), Some(url.clone()));
+    assert_eq!(
+        pm.subscribe_targets().borrow().get("web"),
+        Some(&Reach::Up(url.clone()))
+    );
+    // `ensure` with the same spec: the same child, the same URL.
+    assert_eq!(pm.ensure("web", web_spec(None, None)).await.unwrap(), url);
+    assert_eq!(l.launches(), 2);
+    // A fixed port is used as given.
+    let fixed = fixed_test_port().await;
+    let u = pm
+        .ensure("fixed", web_spec(Some(fixed), None))
+        .await
+        .unwrap();
+    assert_eq!(u.port(), Some(fixed));
+    assert!(running_now(&pm, "fixed").await);
+    assert_eq!(env_port(&l, 2), Some(fixed));
+    pm.stop("web").await;
+    assert!(!pm.subscribe_targets().borrow().contains_key("web"));
+    pm.shutdown().await;
+    assert_eq!(l.live(), 0);
+    assert!(pm.subscribe_targets().borrow().is_empty());
+}
+
+#[tokio::test]
+async fn a_web_server_childs_own_port_and_path_are_found_and_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = web::free_port().unwrap();
+    let l = FakeLauncher::new(Act::Web {
+        path: "/",
+        port: Some(own),
+    });
+    let pm = manager(l.clone(), dir.path(), quick_web_policy());
+    let mut targets = pm.subscribe_targets();
+    let first = pm.ensure("nest", web_spec(None, None)).await.unwrap();
+    assert_ne!(first.port(), Some(own));
+    assert!(running_now(&pm, "nest").await, "{:?}", state(&pm, "nest"));
+    let found: Url = format!("http://127.0.0.1:{own}/").parse().unwrap();
+    assert_eq!(pm.target("nest"), Some(found.clone()));
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            targets.wait_for(|m| m.get("nest") == Some(&Reach::Up(found.clone())))
+        )
+        .await
+        .is_ok(),
+        "the new address goes out"
+    );
+    pm.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_web_server_with_no_mcp_endpoint_fails_naming_the_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Web {
+        path: "/api/mcp",
+        port: None,
+    });
+    let pm = manager(l.clone(), dir.path(), quick_web_policy());
+    let url = pm.ensure("odd", web_spec(None, None)).await.unwrap();
+    let port = url.port().unwrap();
+    assert!(
+        until(Duration::from_secs(10), || matches!(
+            state(&pm, "odd"),
+            Some(ProcessState::Crashed { gave_up: true, .. })
+        ))
+        .await,
+        "{:?}",
+        state(&pm, "odd")
+    );
+    let Some(ProcessState::Crashed { message, .. }) = state(&pm, "odd") else {
+        unreachable!()
+    };
+    assert_eq!(
+        message,
+        format!(
+            "Nothing on port {port} answered like an MCP server (mcpwarp tried /mcp, /). The logs may say why."
+        )
+    );
+    assert!(
+        until(Duration::from_secs(5), || l.live() == 0).await,
+        "stopped"
+    );
+    assert!(
+        matches!(pm.reach("odd"), Some(Reach::Down { .. })),
+        "nothing is forwarded to a port nobody owns"
+    );
+    // The user's path is used as given.
+    let u = pm
+        .ensure("odd", web_spec(None, Some("/api/mcp")))
+        .await
+        .unwrap();
+    assert_eq!(u.path(), "/api/mcp");
+    assert!(running_now(&pm, "odd").await, "{:?}", state(&pm, "odd"));
+    assert_eq!(pm.target("odd").unwrap().path(), "/api/mcp");
+    pm.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_web_server_that_never_listens_is_restarted_then_given_up_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let policy = RestartPolicy {
+        ready_timeout: Duration::from_millis(300),
+        backoff: vec![Duration::from_millis(50)],
+        crash_cap: 2,
+        // Shorter than the wait: a not-ready stop still counts as quick.
+        healthy_after: Duration::from_millis(100),
+        ..quick_web_policy()
+    };
+    let pm = manager(l.clone(), dir.path(), policy);
+    let seen = record_states(&pm, "mute");
+    let url = pm.ensure("mute", web_spec(None, None)).await.unwrap();
+    // Not forwarded anywhere while it doesn't listen.
+    assert!(matches!(pm.reach("mute"), Some(Reach::Down { .. })));
+    assert_eq!(pm.target("mute"), None);
+    assert!(
+        until(Duration::from_secs(10), || matches!(
+            state(&pm, "mute"),
+            Some(ProcessState::Crashed { gave_up: true, .. })
+        ))
+        .await,
+        "{:?}",
+        state(&pm, "mute")
+    );
+    assert_eq!(l.launches(), 2);
+    assert_eq!(l.live(), 0);
+    // Said as what happened, not "it stopped unexpectedly".
+    assert!(
+        seen.lock().unwrap().iter().any(|s| matches!(
+            s,
+            ProcessState::Restarting { message: Some(m), .. }
+                if m == "Its web address didn't open within 1 s. mcpwarp is trying again."
+        )),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    assert_eq!(
+        state(&pm, "mute"),
+        Some(ProcessState::Crashed {
+            last_exit: None,
+            message: NEVER_OPENED.into(),
+            gave_up: true,
+            retry_in_ms: None,
+        })
+    );
+    let port = url.port().unwrap();
+    let lines: Vec<String> = pm
+        .inner
+        .logs
+        .lines("mute")
+        .into_iter()
+        .map(|l| l.line)
+        .collect();
+    assert!(
+        lines.contains(&format!("Nothing listened on port {port} within 1 s")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("Restarting in ")),
+        "{lines:?}"
+    );
+    pm.shutdown().await;
+}
+
+fn web_test_spec(pkg: &PackageRef, port: Option<u16>, hint: Option<u16>) -> TestSpec {
+    TestSpec {
+        transport: Transport::Http { port, path: None },
+        port_hint: hint,
+        ..test_spec(pkg)
+    }
+}
+
+#[tokio::test]
+async fn the_test_step_runs_a_web_server_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Mcp);
+    let pm = package_manager(
+        l.clone(),
+        dir.path(),
+        Arc::new(FakeRunner::new()),
+        RestartPolicy::default(),
+    );
+    let mut progress = pm.subscribe_progress();
+    let pkg = npm("nest-mcp", "1.0.0");
+    let r = pm
+        .test_package("t", web_test_spec(&pkg, None, None), no_cancel())
+        .await;
+    let PackageTestResult::Ok {
+        tool_count,
+        transport,
+        ..
+    } = r
+    else {
+        panic!("{r:?}")
+    };
+    assert!(tool_count > 0);
+    // Discovered path saved; the port isn't, so each start picks a free one.
+    assert_eq!(
+        transport,
+        Transport::Http {
+            port: None,
+            path: Some("/mcp".into())
+        }
+    );
+    assert!(env_port(&l, 0).is_some());
+    assert_eq!(l.live(), 0, "the test child is stopped");
+    let mut phases = Vec::new();
+    while let Ok(p) = progress.try_recv() {
+        if phases.last() != Some(&p.phase) {
+            phases.push(p.phase);
+        }
+    }
+    use ProgressPhase::*;
+    assert_eq!(
+        phases,
+        [Resolving, Downloading, Installing, Starting, Hello, Listing]
+    );
+}
+
+/// The stdio test says "looks like a web server" with the port it named;
+/// testing again as a web server works, and the port it insists on is
+/// kept since it ignores `PORT`.
+#[tokio::test]
+async fn looks_like_http_then_testing_it_as_a_web_server_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = web::free_port().unwrap();
+    let l = FakeLauncher::new(Act::Web {
+        path: "/",
+        port: Some(own),
+    });
+    let pm = package_manager(
+        l.clone(),
+        dir.path(),
+        Arc::new(FakeRunner::new()),
+        RestartPolicy::default(),
+    );
+    let pkg = npm("nest-mcp", "1.0.0");
+    let short = crate::probe::ToolsTimeouts {
+        hello: Duration::from_millis(500),
+        list: Duration::from_secs(5),
+    };
+    let r = pm
+        .test_package_with("t1", test_spec(&pkg), no_cancel(), short)
+        .await;
+    let PackageTestResult::LooksLikeHttp { port, .. } = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(port, Some(own));
+    let r = pm
+        .test_package("t2", web_test_spec(&pkg, None, port), no_cancel())
+        .await;
+    let PackageTestResult::Ok { transport, .. } = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(
+        transport,
+        Transport::Http {
+            port: Some(own),
+            path: Some("/".into())
+        }
+    );
+    assert_ne!(env_port(&l, 1), Some(own), "it still got a PORT of its own");
+    assert_eq!(l.live(), 0);
+}
+
+#[tokio::test]
+async fn a_web_server_test_says_when_nothing_listens_or_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = package_manager(
+        l.clone(),
+        dir.path(),
+        Arc::new(FakeRunner::new()),
+        RestartPolicy::default(),
+    );
+    let pkg = npm("nest-mcp", "1.0.0");
+    let short = crate::probe::ToolsTimeouts {
+        hello: Duration::from_millis(300),
+        list: Duration::from_secs(5),
+    };
+    let fixed = fixed_test_port().await;
+    let r = pm
+        .test_package_with(
+            "t1",
+            web_test_spec(&pkg, Some(fixed), None),
+            no_cancel(),
+            short,
+        )
+        .await;
+    assert!(
+        matches!(r, PackageTestResult::NotListening { port, .. } if port == fixed),
+        "{r:?}"
+    );
+    l.then([Act::Web {
+        path: "/api",
+        port: None,
+    }]);
+    let r = pm
+        .test_package_with("t2", web_test_spec(&pkg, None, None), no_cancel(), short)
+        .await;
+    let PackageTestResult::NoEndpoint { port, tried, .. } = &r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(Some(*port), env_port(&l, 1));
+    assert_eq!(tried, &["/mcp", "/"]);
+    assert_eq!(serde_json::to_value(&r).unwrap()["result"], "no_endpoint");
+    assert_eq!(l.live(), 0);
+}
+
+/// A web page that answers 200 at `/` isn't an MCP server.
+#[tokio::test]
+async fn a_plain_web_page_is_no_endpoint_not_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Html);
+    let pm = package_manager(
+        l.clone(),
+        dir.path(),
+        Arc::new(FakeRunner::new()),
+        RestartPolicy::default(),
+    );
+    let pkg = npm("site", "1.0.0");
+    let r = pm
+        .test_package("t", web_test_spec(&pkg, None, None), no_cancel())
+        .await;
+    assert!(
+        matches!(&r, PackageTestResult::NoEndpoint { tried, .. } if tried == &["/mcp", "/"]),
+        "{r:?}"
+    );
+    // The same as a server: it never counts as running.
+    let url = pm.ensure("site", web_spec(None, None)).await.unwrap();
+    assert!(
+        until(Duration::from_secs(10), || matches!(
+            state(&pm, "site"),
+            Some(ProcessState::Crashed { gave_up: true, .. })
+        ))
+        .await
+    );
+    assert_eq!(pm.target("site"), None);
+    assert_ne!(url.port(), None);
+    pm.shutdown().await;
+    assert_eq!(l.live(), 0);
+}
+
+/// Node's default bind: all interfaces. A fixed port held like that is
+/// another program, never the server, and nothing is started on it.
+#[tokio::test]
+async fn a_fixed_port_another_program_holds_is_an_error_not_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let squatter = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let taken = squatter.local_addr().unwrap().port();
+    let l = FakeLauncher::new(Act::Mcp);
+    let pm = package_manager(
+        l.clone(),
+        dir.path(),
+        Arc::new(FakeRunner::new()),
+        quick_web_policy(),
+    );
+    pm.ensure("fixed", web_spec(Some(taken), None))
+        .await
+        .unwrap();
+    assert!(
+        until(Duration::from_secs(10), || matches!(
+            state(&pm, "fixed"),
+            Some(ProcessState::Crashed { gave_up: true, .. })
+        ))
+        .await,
+        "{:?}",
+        state(&pm, "fixed")
+    );
+    let Some(ProcessState::Crashed { message, .. }) = state(&pm, "fixed") else {
+        unreachable!()
+    };
+    assert_eq!(
+        message,
+        format!(
+            "Port {taken} is in use by another program. Close it, or set another port under More options."
+        )
+    );
+    assert_eq!(l.launches(), 0);
+    assert!(matches!(pm.reach("fixed"), Some(Reach::Down { .. })));
+    // The test step says so too, before starting anything.
+    let r = pm
+        .test_package(
+            "t",
+            web_test_spec(&npm("nest-mcp", "1.0.0"), Some(taken), None),
+            no_cancel(),
+        )
+        .await;
+    assert_eq!(r, PackageTestResult::PortInUse { port: taken });
+    assert_eq!(serde_json::to_value(&r).unwrap()["result"], "port_in_use");
+    assert_eq!(l.launches(), 0);
+    pm.shutdown().await;
+    drop(squatter);
+}
+
+/// A hinted port another program already answers on is that program's.
+#[tokio::test]
+async fn a_hint_another_program_holds_is_not_taken_for_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hint = other.local_addr().unwrap().port();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = package_manager(
+        l.clone(),
+        dir.path(),
+        Arc::new(FakeRunner::new()),
+        RestartPolicy::default(),
+    );
+    let short = crate::probe::ToolsTimeouts {
+        hello: Duration::from_millis(400),
+        list: Duration::from_secs(5),
+    };
+    let r = pm
+        .test_package_with(
+            "t",
+            web_test_spec(&npm("nest-mcp", "1.0.0"), None, Some(hint)),
+            no_cancel(),
+            short,
+        )
+        .await;
+    assert!(
+        matches!(r, PackageTestResult::NotListening { port, .. } if port != hint),
+        "{r:?}"
+    );
+    drop(other);
+}
+
+/// Cancelled before it starts, while waiting for the port, and while
+/// finding the path: `cancelled` each time, quickly, with no child left.
+#[tokio::test]
+async fn a_web_server_test_can_be_cancelled_at_every_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = package_manager(
+        l.clone(),
+        dir.path(),
+        Arc::new(FakeRunner::new()),
+        RestartPolicy::default(),
+    );
+    let pkg = npm("nest-mcp", "1.0.0");
+    let early = watch::channel(true).1;
+    assert_eq!(
+        pm.test_package("t0", web_test_spec(&pkg, None, None), early)
+            .await,
+        PackageTestResult::Cancelled
+    );
+    assert_eq!(l.launches(), 0);
+    // Forever never listens; Hang listens and never answers (discovery).
+    for (id, act) in [("t1", Act::Forever), ("t2", Act::Hang)] {
+        l.then([act]);
+        let (tx, rx) = watch::channel(false);
+        let mut progress = pm.subscribe_progress();
+        let canceller = tokio::spawn(async move {
+            while let Ok(p) = progress.recv().await {
+                if p.phase == ProgressPhase::Hello {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = tx.send(true);
+        });
+        let started = Instant::now();
+        let r = pm
+            .test_package(id, web_test_spec(&pkg, None, None), rx)
+            .await;
+        assert_eq!(r, PackageTestResult::Cancelled, "{id}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{id}");
+        assert_eq!(l.live(), 0, "{id}");
+        canceller.await.unwrap();
+    }
+}
+
+/// A settings change on a fixed-port server: the new child waits for the
+/// old one to let go of the port, so no fake "it stopped" shows.
+#[tokio::test]
+async fn a_replaced_fixed_port_child_waits_for_its_predecessor() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Mcp);
+    let pm = manager(l.clone(), dir.path(), quick_web_policy());
+    let port = fixed_test_port().await;
+    pm.ensure("fixed", web_spec(Some(port), None))
+        .await
+        .unwrap();
+    assert!(running_now(&pm, "fixed").await);
+    let seen = record_states(&pm, "fixed");
+    pm.ensure("fixed", web_spec(Some(port), Some("/mcp")))
+        .await
+        .unwrap();
+    assert!(
+        until(Duration::from_secs(10), || l.launches() == 2).await,
+        "{:?} {:?}",
+        seen.lock().unwrap(),
+        pm.inner
+            .logs
+            .lines("fixed")
+            .iter()
+            .map(|l| l.line.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        running_now(&pm, "fixed").await,
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| matches!(s, ProcessState::Restarting { .. })),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    assert_eq!(l.live(), 1);
+    pm.shutdown().await;
+}
+
+/// Real web server children (a script that never listens) have a pidfile
+/// while they run, as a server and as a test child, and none after.
+#[cfg(unix)]
+#[tokio::test]
+async fn web_children_have_a_pidfile_until_they_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = ProcessLauncher {
+        timings: StopTimings {
+            eof_grace: Duration::from_millis(100),
+            term_grace: Duration::from_millis(500),
+        },
+    };
+    let mut r = FakeRunner::new();
+    r.pypi_script = Some("#!/bin/sh\nexec sleep 30\n".into());
+    let policy = RestartPolicy {
+        ready_timeout: Duration::from_millis(800),
+        crash_cap: 1,
+        ..quick_web_policy()
+    };
+    let pm = package_manager(Arc::new(launcher), dir.path(), Arc::new(r), policy);
+    let run = dir.path().join("run");
+    let mut s = web_spec(None, None);
+    s.command = "sleep".into();
+    s.args = vec!["30".into()];
+    pm.ensure("nap", s).await.unwrap();
+    assert!(until(Duration::from_secs(5), || pidfiles(&run).len() == 1).await);
+    let pid = pidfiles(&run)[0].pid;
+    assert!(
+        until(Duration::from_secs(10), || matches!(
+            state(&pm, "nap"),
+            Some(ProcessState::Crashed { gave_up: true, .. })
+        ))
+        .await,
+        "{:?}",
+        state(&pm, "nap")
+    );
+    assert!(pidfiles(&run).is_empty());
+    assert!(until(Duration::from_secs(5), || process_start_time(pid).is_none()).await);
+
+    let mut progress = pm.subscribe_progress();
+    let spec = TestSpec {
+        registry: Some(crate::config::Registry::Pypi),
+        package: "server-x".into(),
+        version: Some("1.0.0".into()),
+        transport: Transport::Http {
+            port: None,
+            path: None,
+        },
+        ..TestSpec::default()
+    };
+    let timeouts = crate::probe::ToolsTimeouts {
+        hello: Duration::from_millis(1500),
+        list: Duration::from_millis(500),
+    };
+    let during = async {
+        loop {
+            if progress.recv().await.unwrap().phase == ProgressPhase::Hello {
+                break;
+            }
+        }
+        let files = pidfiles(&run);
+        assert_eq!(files.len(), 1, "a pidfile while it waits for the port");
+        files[0].pid
+    };
+    let (result, pid) = tokio::join!(
+        pm.test_package_with("t", spec, no_cancel(), timeouts),
+        during
+    );
+    assert!(
+        matches!(result, PackageTestResult::NotListening { .. }),
+        "{result:?}"
+    );
+    assert!(pidfiles(&run).is_empty(), "gone after the test");
+    assert!(until(Duration::from_secs(5), || process_start_time(pid).is_none()).await);
+    pm.shutdown().await;
+}
+
+fn generation(pm: &ProcessManager, name: &str) -> u64 {
+    pm.procs().get(name).unwrap().generation
+}
+
+/// A replaced or stopped supervisor's late `set_reach` never changes the
+/// targets: not the successor's entry, not a removed one. Then the same
+/// with the late writes racing the replacements from another thread: the
+/// watch always ends equal to the current child's reach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_supervisors_late_reach_never_lands() {
+    let dir = tempfile::tempdir().unwrap();
+    // Never listens: each child stays Down.
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = manager(l.clone(), dir.path(), quick_web_policy());
+    let stale: Url = "http://127.0.0.1:1/mcp".parse().unwrap();
+    pm.ensure("web", web_spec(None, None)).await.unwrap();
+    let old = generation(&pm, "web");
+    pm.ensure("web", web_spec(None, Some("/x"))).await.unwrap();
+    let mut rx = pm.subscribe_targets();
+    let current = rx.borrow_and_update().get("web").cloned();
+    assert!(matches!(current, Some(Reach::Down { .. })));
+    pm.inner.set_reach("web", old, Reach::Up(stale.clone()));
+    assert!(
+        !rx.has_changed().unwrap(),
+        "the old generation's Up never lands"
+    );
+    assert_eq!(rx.borrow().get("web").cloned(), current);
+    let new = generation(&pm, "web");
+    pm.stop("web").await;
+    pm.inner.set_reach("web", new, Reach::Up(stale.clone()));
+    assert!(!pm.subscribe_targets().borrow().contains_key("web"));
+
+    // Racing: late Ups from old generations while children are replaced.
+    let inner = pm.inner.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stop2, stale2) = (stop.clone(), stale.clone());
+    let writer = std::thread::spawn(move || {
+        while !stop2.load(Ordering::SeqCst) {
+            // Generations before the newest one handed out: all replaced.
+            let g = inner.next_gen.load(Ordering::SeqCst);
+            for old in g.saturating_sub(4)..g.saturating_sub(1) {
+                inner.set_reach("race", old, Reach::Up(stale2.clone()));
+            }
+        }
+    });
+    for i in 0..50 {
+        let path = format!("/p{i}");
+        pm.ensure("race", web_spec(None, Some(&path)))
+            .await
+            .unwrap();
+    }
+    stop.store(true, Ordering::SeqCst);
+    writer.join().unwrap();
+    let mine = pm.reach("race");
+    assert_eq!(pm.subscribe_targets().borrow().get("race").cloned(), mine);
+    assert!(matches!(mine, Some(Reach::Down { .. })), "{mine:?}");
+    pm.shutdown().await;
 }

@@ -28,6 +28,7 @@ pub enum Target {
         /// Names of the env vars set for it; values live in the keychain.
         env_keys: Vec<String>,
         cwd: Option<PathBuf>,
+        transport: Transport,
     },
     /// A server installed from npm or PyPI and run here. Stores intent
     /// only: the install dir and runtime paths are resolved at every start.
@@ -42,10 +43,58 @@ pub enum Target {
         args: Vec<String>,
         env_keys: Vec<String>,
         cwd: Option<PathBuf>,
+        transport: Transport,
     },
     /// A target type this version doesn't know (written by a newer app).
     /// Kept as is and written back unchanged; the server doesn't run.
     Unknown(Value),
+}
+
+/// How a process-backed server talks MCP (docs/PHASE3.md §10).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum Transport {
+    /// Over stdin/stdout, behind the stdio bridge.
+    #[default]
+    Stdio,
+    /// The program serves Streamable HTTP itself on a loopback port.
+    Http {
+        /// Fixed by the user (the program is told it in `PORT`); `None`:
+        /// mcpwarp picks a free port at every start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+        /// The MCP endpoint's path; `None`: found at start (`/mcp`, `/`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+}
+
+impl Transport {
+    pub fn is_stdio(&self) -> bool {
+        matches!(self, Self::Stdio)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        match self {
+            Self::Stdio => Ok(()),
+            Self::Http { port, path } => {
+                if *port == Some(0) {
+                    return Err(ConfigError::InvalidPort);
+                }
+                if let Some(p) = path
+                    && !valid_http_path(p)
+                {
+                    return Err(ConfigError::InvalidPath(p.clone()));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// `/` then printable ASCII with no spaces or fragment, as a request path.
+pub fn valid_http_path(p: &str) -> bool {
+    p.starts_with('/') && p.len() <= 512 && p.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
 }
 
 /// Where a package comes from.
@@ -86,6 +135,8 @@ enum Known {
         env_keys: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Transport::is_stdio")]
+        transport: Transport,
     },
     Package {
         registry: Registry,
@@ -99,6 +150,8 @@ enum Known {
         env_keys: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Transport::is_stdio")]
+        transport: Transport,
     },
 }
 
@@ -113,11 +166,13 @@ impl Serialize for Target {
                 args,
                 env_keys,
                 cwd,
+                transport,
             } => Known::Stdio {
                 command,
                 args,
                 env_keys,
                 cwd,
+                transport,
             }
             .serialize(s),
             Self::Package {
@@ -128,6 +183,7 @@ impl Serialize for Target {
                 args,
                 env_keys,
                 cwd,
+                transport,
             } => Known::Package {
                 registry,
                 package,
@@ -136,6 +192,7 @@ impl Serialize for Target {
                 args,
                 env_keys,
                 cwd,
+                transport,
             }
             .serialize(s),
             Self::Unknown(v) => v.serialize(s),
@@ -164,11 +221,13 @@ impl<'de> Deserialize<'de> for Target {
                 args,
                 env_keys,
                 cwd,
+                transport,
             } => Self::Stdio {
                 command,
                 args,
                 env_keys,
                 cwd,
+                transport,
             },
             Known::Package {
                 registry,
@@ -178,6 +237,7 @@ impl<'de> Deserialize<'de> for Target {
                 args,
                 env_keys,
                 cwd,
+                transport,
             } => Self::Package {
                 registry,
                 package,
@@ -186,6 +246,7 @@ impl<'de> Deserialize<'de> for Target {
                 args,
                 env_keys,
                 cwd,
+                transport,
             },
         })
     }
@@ -318,7 +379,25 @@ impl Target {
         }
     }
 
+    /// `None` for targets that don't run a process.
+    pub fn transport(&self) -> Option<&Transport> {
+        match self {
+            Self::Stdio { transport, .. } | Self::Package { transport, .. } => Some(transport),
+            _ => None,
+        }
+    }
+
+    pub fn transport_mut(&mut self) -> Option<&mut Transport> {
+        match self {
+            Self::Stdio { transport, .. } | Self::Package { transport, .. } => Some(transport),
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(t) = self.transport() {
+            t.validate()?;
+        }
         match self {
             Self::Http { url } => {
                 if url.scheme() != "http" {
@@ -424,6 +503,10 @@ pub enum ConfigError {
     InvalidVersion(String),
     #[error("this server needs a newer version of mcpwarp")]
     NeedsNewerVersion,
+    #[error("the port must be a number from 1 to 65535")]
+    InvalidPort,
+    #[error("“{0}” isn't a path; it starts with / and has no spaces")]
+    InvalidPath(String),
     #[error("only http:// addresses are supported, not {0}://")]
     UnsupportedScheme(String),
     #[error("the address has no host")]
@@ -527,6 +610,7 @@ mod tests {
                 args: vec![],
                 env_keys: env_keys.iter().map(|s| (*s).to_owned()).collect(),
                 cwd: None,
+                transport: Transport::Stdio,
             },
             enabled: true,
         }
@@ -615,6 +699,7 @@ mod tests {
             args: vec!["server.js".into()],
             env_keys: vec!["KEY".into()],
             cwd: Some("/tmp".into()),
+            transport: Transport::Stdio,
         };
         assert_eq!(
             serde_json::to_value(&full).unwrap(),
@@ -710,6 +795,7 @@ mod tests {
                 args: vec!["--ignore-robots-txt".into()],
                 env_keys: vec![],
                 cwd: None,
+                transport: Transport::Stdio,
             }
         );
         for s in &cfg.servers {
@@ -774,12 +860,93 @@ mod tests {
             args: vec![],
             env_keys: vec![],
             cwd: None,
+            transport: Transport::Stdio,
         };
         assert!(matches!(
             t("latest").validate(),
             Err(ConfigError::InvalidVersion(_))
         ));
         assert!(t("1.0.0").validate().is_ok());
+    }
+
+    #[test]
+    fn web_server_packages_keep_their_mode_and_old_files_read_as_stdio() {
+        let doc = json!({
+            "version": 2,
+            "servers": [
+                {"name":"nest","enabled":true,
+                 "target":{"type":"package","registry":"npm","package":"nest-mcp","version":"1.0.0",
+                           "transport":{"mode":"http","path":"/mcp"}}},
+                {"name":"fixed","enabled":true,
+                 "target":{"type":"stdio","command":"node",
+                           "transport":{"mode":"http","port":8080}}},
+                {"name":"plain","enabled":true,
+                 "target":{"type":"package","registry":"npm","package":"x","version":"1.0.0"}}
+            ]
+        });
+        let cfg = AppConfig::from_slice(doc.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            cfg.servers[0].target.transport(),
+            Some(&Transport::Http {
+                port: None,
+                path: Some("/mcp".into())
+            })
+        );
+        assert_eq!(
+            cfg.servers[1].target.transport(),
+            Some(&Transport::Http {
+                port: Some(8080),
+                path: None
+            })
+        );
+        assert_eq!(cfg.servers[2].target.transport(), Some(&Transport::Stdio));
+        // Stdio is the default and never written, so old files round-trip byte for byte.
+        assert_eq!(cfg.to_json()["servers"], doc["servers"]);
+        for s in &cfg.servers {
+            s.validate().unwrap();
+        }
+        assert_eq!(
+            serde_json::to_value(Transport::Stdio).unwrap(),
+            json!({"mode":"stdio"})
+        );
+
+        let with = |transport: Transport| Target::Stdio {
+            command: "node".into(),
+            args: vec![],
+            env_keys: vec![],
+            cwd: None,
+            transport,
+        };
+        let http = |port: Option<u16>, path: Option<&str>| Transport::Http {
+            port,
+            path: path.map(str::to_owned),
+        };
+        assert!(matches!(
+            with(http(Some(0), None)).validate(),
+            Err(ConfigError::InvalidPort)
+        ));
+        for bad in ["mcp", "/a b", "/x#y", ""] {
+            assert!(
+                matches!(
+                    with(http(None, Some(bad))).validate(),
+                    Err(ConfigError::InvalidPath(_))
+                ),
+                "{bad}"
+            );
+        }
+        for good in ["/", "/mcp", "/api/v1/mcp?x=1"] {
+            assert!(
+                with(http(Some(3000), Some(good))).validate().is_ok(),
+                "{good}"
+            );
+        }
+        assert_eq!(
+            Target::Http {
+                url: "http://127.0.0.1:1/".parse().unwrap()
+            }
+            .transport(),
+            None
+        );
     }
 
     #[test]

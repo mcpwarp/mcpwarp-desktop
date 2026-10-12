@@ -8,7 +8,7 @@ use ws_mixer::{Phase, Stream, TokenError};
 
 use crate::config::Target;
 use crate::processes::RestartPolicy;
-use crate::processes::tests::{Act, FakeLauncher, manager, until};
+use crate::processes::tests::{Act, FakeLauncher, init, manager, post, until};
 
 const URL_ECHO: &str = "https://echo-alice.tunnel.mcpwarp.io/mcp";
 const URL_FILES: &str = "https://files-alice.tunnel.mcpwarp.io/mcp";
@@ -1154,9 +1154,21 @@ fn stdio(name: &str, enabled: bool) -> ServerConfig {
             args: vec![],
             env_keys: vec![],
             cwd: None,
+            transport: Transport::Stdio,
         },
         enabled,
     }
+}
+
+fn web(name: &str) -> ServerConfig {
+    let mut cfg = stdio(name, true);
+    if let Some(t) = cfg.target.transport_mut() {
+        *t = Transport::Http {
+            port: None,
+            path: None,
+        };
+    }
+    cfg
 }
 
 fn process(s: &EngineSnapshot, name: &str) -> Option<ProcessState> {
@@ -1385,6 +1397,151 @@ async fn the_public_url_answers_503_while_the_child_is_starting() {
     assert!(text.starts_with("http/1.1 503 "), "{text}");
     assert!(text.contains("retry-after: 1"), "{text}");
     assert!(text.contains("the server is starting."), "{text}");
+    pm.shutdown().await;
+}
+
+/// A public `initialize` through the relay; the raw response.
+async fn relay_initialize(t: &Harness, host: &str) -> String {
+    let body = init().to_string();
+    let (stream, mut peer) = Stream::new_in_memory(3);
+    peer.write(
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    peer.close();
+    t.ev(Event::Stream(stream));
+    let raw = tokio::time::timeout(Duration::from_secs(5), peer.read_to_end())
+        .await
+        .unwrap()
+        .unwrap();
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+/// A web server child is reached without a bridge, on its own port. It
+/// dies, something else takes that port meanwhile: while it's down the
+/// public URL answers 503 and never reaches the squatter, and the
+/// restarted child gets another port, which the route follows.
+#[tokio::test]
+async fn a_web_server_childs_route_follows_it_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Mcp);
+    // Room for a slow CI machine to take the port before the restart.
+    let policy = RestartPolicy {
+        backoff: vec![Duration::from_secs(3)],
+        ..quick_policy()
+    };
+    let pm = manager(l.clone(), dir.path(), policy);
+    let mut t = Harness::spawn_with(vec![web("files")], false, Some(pm.clone()));
+    t.h.start().await.unwrap();
+    t.wait(|s| running(s, "files").is_some()).await;
+    t.connect(1, false);
+    t.next_sent().await;
+    t.app(
+        1,
+        registered(
+            json!([{"name":"files","id":"srv_1","url":URL_FILES}]),
+            json!([]),
+        ),
+    );
+    t.wait(|s| active(s, "files")).await;
+    let host = "files-alice.tunnel.mcpwarp.io";
+    let first = t.h.routes().get(host).unwrap().target.unwrap();
+    assert_eq!(
+        (first.host_str(), first.path()),
+        (Some("127.0.0.1"), "/mcp")
+    );
+    assert_eq!(pm.target("files"), Some(first.clone()));
+    let text = relay_initialize(&t, host).await;
+    assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+    assert!(text.contains("fake-mcp"), "{text}");
+
+    // It dies; while it waits to restart, another program takes its port.
+    let pid = running(&t.h.snapshot(), "files").expect("running");
+    let (_, sid, _) = post(&first, &init(), None).await;
+    let die = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"exit","arguments":{"code":3}}});
+    post(&first, &die, sid.as_deref()).await;
+    t.wait(|s| matches!(process(s, "files"), Some(ProcessState::Restarting { .. })))
+        .await;
+    let port = first.port().unwrap();
+    let mut squatter = None;
+    assert!(
+        until(Duration::from_millis(2500), || {
+            squatter = std::net::TcpListener::bind(("127.0.0.1", port)).ok();
+            squatter.is_some()
+        })
+        .await,
+        "the dead child's port frees up"
+    );
+    let squatter = squatter.unwrap();
+    squatter.set_nonblocking(true).unwrap();
+    let route = t.h.routes().get(host).unwrap();
+    assert_eq!(route.target, None);
+    assert!(route.down.is_some());
+    let text = relay_initialize(&t, host).await;
+    assert!(text.starts_with("HTTP/1.1 503 "), "{text}");
+    assert!(
+        text.to_ascii_lowercase().contains("retry-after: "),
+        "{text}"
+    );
+    assert!(
+        squatter.accept().is_err(),
+        "the public request never reached the program on the old port"
+    );
+    t.wait(|s| running(s, "files").is_some_and(|p| p != pid))
+        .await;
+    assert!(
+        until(Duration::from_secs(5), || t
+            .h
+            .routes()
+            .get(host)
+            .and_then(|r| r.target)
+            .is_some_and(|u| u.port() != Some(port)))
+        .await,
+        "the route moved off the taken port"
+    );
+    let moved = t.h.routes().get(host).unwrap().target.unwrap();
+    assert_eq!(pm.target("files"), Some(moved.clone()));
+    assert_eq!(moved.path(), "/mcp");
+    let text = relay_initialize(&t, host).await;
+    assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+    assert!(text.contains("fake-mcp"), "{text}");
+    drop(squatter);
+    pm.shutdown().await;
+    assert_eq!(l.live(), 0);
+}
+
+/// A server that failed on a bad transport from disk starts once fixed,
+/// and is registered then.
+#[tokio::test]
+async fn fixing_a_bad_transport_starts_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Mcp);
+    let pm = manager(l.clone(), dir.path(), quick_policy());
+    let mut bad = web("files");
+    if let Some(t) = bad.target.transport_mut() {
+        *t = Transport::Http {
+            port: Some(0),
+            path: None,
+        };
+    }
+    let mut t = Harness::spawn_with(vec![bad], false, Some(pm.clone()));
+    t.h.start().await.unwrap();
+    t.connect(1, false);
+    t.wait(|s| s.tunnel == TunnelState::Connected).await;
+    assert!(matches!(t.state("files"), ServerState::Failed { .. }));
+    assert_eq!(l.launches(), 0);
+    let fixed = Transport::Http {
+        port: None,
+        path: None,
+    };
+    assert!(t.h.set_transport("files", fixed).await.unwrap());
+    t.wait(|s| running(s, "files").is_some()).await;
+    let reg = t.next_sent().await;
+    assert_eq!(names(&reg, "register"), ["files"]);
     pm.shutdown().await;
 }
 

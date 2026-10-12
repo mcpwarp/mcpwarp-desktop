@@ -8,6 +8,9 @@
 //! `ping_client` (pings the client), `stats` (what the server has seen),
 //! `exit {code}` (dies mid-request; the bridge must answer for it).
 //!
+//! [`serve_http`] puts any handler on a plain loopback HTTP port, for
+//! servers that speak HTTP themselves.
+//!
 //! Self-contained (no `crate::` paths): `src/bin/fake-mcp.rs` includes it.
 
 use std::collections::HashMap;
@@ -165,6 +168,61 @@ impl FakeServer {
         let task = tokio::spawn(Self::run(srd, swr, cfg));
         let (rd, wr) = tokio::io::split(ours);
         (rd, wr, task)
+    }
+}
+
+/// What [`serve_http`] answers with.
+pub type HttpBody = http_body_util::combinators::UnsyncBoxBody<
+    bytes::Bytes,
+    Box<dyn std::error::Error + Send + Sync>,
+>;
+
+/// Plain HTTP/1.1 on `listener`: requests to `path` go to `handler` (body
+/// read whole), anything else is a 404. No Host or token check: a stand-in
+/// for a package that serves MCP over HTTP itself (put a `Bridge` over
+/// [`FakeServer::pipe`] behind it). Runs until the task is dropped.
+pub async fn serve_http<F, Fut, B>(listener: tokio::net::TcpListener, path: String, handler: F)
+where
+    F: Fn(http::Request<bytes::Bytes>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = http::Response<B>> + Send + 'static,
+    B: http_body::Body<Data = bytes::Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    use http_body_util::BodyExt;
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            r = listener.accept() => {
+                let Ok((sock, _)) = r else { continue };
+                let (handler, path) = (handler.clone(), path.clone());
+                conns.spawn(async move {
+                    let svc = hyper::service::service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let (handler, path) = (handler.clone(), path.clone());
+                        async move {
+                            let resp: http::Response<HttpBody> = if req.uri().path() != path {
+                                let body = http_body_util::Full::new(bytes::Bytes::from_static(b"Not found.\n"))
+                                    .map_err(|never| match never {})
+                                    .boxed_unsync();
+                                let mut r = http::Response::new(body);
+                                *r.status_mut() = http::StatusCode::NOT_FOUND;
+                                r
+                            } else {
+                                let (parts, body) = req.into_parts();
+                                let bytes = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+                                handler(http::Request::from_parts(parts, bytes))
+                                    .await
+                                    .map(|b| b.map_err(Into::into).boxed_unsync())
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(sock), svc)
+                        .await;
+                });
+            }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+        }
     }
 }
 

@@ -1,5 +1,7 @@
 //! Glue: one run of a child, its bridge attached to an [`Endpoint`]. The
 //! endpoint outlives the run; a supervisor starts a new run after an exit.
+//! A child that serves HTTP itself runs without either
+//! ([`StdioServer::start_web`]).
 
 use std::io;
 use std::time::Duration;
@@ -12,6 +14,19 @@ use crate::{BridgeEvent, Endpoint, EventSink, stderr};
 
 /// How long a dead child's last stdout may take to reach the bridge.
 const STDOUT_DRAIN: Duration = Duration::from_millis(200);
+
+/// A grandchild may still hold an output pipe open: stop reading after
+/// [`stderr::DRAIN`], so no line lands after `Exited`.
+async fn drain(mut task: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(stderr::DRAIN, &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+        // Resolves once the task is gone, mid-line or not.
+        let _ = task.await;
+    }
+}
 
 /// A running child. Dropping it stops the child gracefully in the
 /// background.
@@ -60,17 +75,48 @@ impl StdioServer {
             };
             let _ = tokio::time::timeout(STDOUT_DRAIN, bridge.closed()).await;
             bridge.close();
-            // A grandchild may still hold stderr open: stop reading after
-            // the drain, so no stderr line lands after `Exited`.
-            let mut stderr_task = stderr_task;
-            if tokio::time::timeout(stderr::DRAIN, &mut stderr_task)
-                .await
-                .is_err()
-            {
-                stderr_task.abort();
-                // Resolves once the task is gone, mid-line or not.
-                let _ = stderr_task.await;
-            }
+            drain(stderr_task).await;
+            events(BridgeEvent::Exited(exit.clone()));
+            exit_tx.send_replace(Some(exit));
+        });
+        Ok(Self {
+            pid,
+            stop: Some(stop_tx),
+            exit: exit_rx,
+        })
+    }
+
+    /// Spawns a child that serves HTTP itself (docs/PHASE3.md §10): no
+    /// bridge and no endpoint. Its stdout lines go out as `StdoutNoise`
+    /// and its stderr lines as `Stderr`; stdin stays open and unused until
+    /// the stop, so a server that quits on EOF keeps running.
+    pub fn start_web(
+        spec: &LaunchSpec,
+        timings: StopTimings,
+        events: EventSink,
+    ) -> io::Result<Self> {
+        let (mut child, pipes) = ChildProcess::spawn(spec)?;
+        let pid = child.pid();
+        events(BridgeEvent::Spawned { pid });
+        let stdout_task = tokio::spawn(stderr::pump_as(
+            pipes.stdout,
+            events.clone(),
+            BridgeEvent::StdoutNoise,
+        ));
+        let stderr_task = tokio::spawn(stderr::pump(pipes.stderr, events.clone()));
+        let stdin = pipes.stdin;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (exit_tx, exit_rx) = watch::channel(None);
+        tokio::spawn(async move {
+            let exit = tokio::select! {
+                e = child.wait() => e,
+                _ = stop_rx => {
+                    drop(stdin);
+                    child.stop(timings).await
+                }
+            };
+            drain(stdout_task).await;
+            drain(stderr_task).await;
             events(BridgeEvent::Exited(exit.clone()));
             exit_tx.send_replace(Some(exit));
         });

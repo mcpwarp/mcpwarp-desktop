@@ -160,6 +160,15 @@ impl LineGate {
 }
 
 pub(crate) async fn pump<R: AsyncRead + Unpin>(rd: R, events: EventSink) {
+    pump_as(rd, events, BridgeEvent::Stderr).await;
+}
+
+/// [`pump`] for any output stream, each line reported as `kind(line)`.
+pub(crate) async fn pump_as<R: AsyncRead + Unpin>(
+    rd: R,
+    events: EventSink,
+    kind: fn(String) -> BridgeEvent,
+) {
     let mut rd = BufReader::new(rd);
     let mut gate = LineGate::new();
     let mut buf = Vec::new();
@@ -191,7 +200,7 @@ pub(crate) async fn pump<R: AsyncRead + Unpin>(rd: R, events: EventSink) {
         };
         if !buf.is_empty() || !ended {
             for line in gate.pass(&buf, truncated, Instant::now()) {
-                events(BridgeEvent::Stderr(line));
+                events(kind(line));
             }
         }
         if ended {
@@ -199,7 +208,7 @@ pub(crate) async fn pump<R: AsyncRead + Unpin>(rd: R, events: EventSink) {
         }
     }
     if let Some(line) = gate.finish() {
-        events(BridgeEvent::Stderr(line));
+        events(kind(line));
     }
 }
 

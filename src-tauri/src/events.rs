@@ -186,6 +186,7 @@ mod tests {
                 args: vec!["-y".into()],
                 env_keys: vec!["TOKEN".into()],
                 cwd: None,
+                transport: Default::default(),
             },
             enabled: true,
             state: ServerState::Pending,
@@ -217,6 +218,7 @@ mod tests {
                 args: vec![],
                 env_keys: vec![],
                 cwd: None,
+                transport: Default::default(),
             },
             process: Some(ProcessState::Installing {
                 phase: mcpwarp_core::processes::ProgressPhase::Downloading,
@@ -230,6 +232,17 @@ mod tests {
                               "version": "2025.4.7"},
                    "enabled": true, "state": {"state": "pending"},
                    "process": {"state": "installing", "phase": "downloading"}})
+        );
+        let mut web = pkg.clone();
+        if let Some(t) = web.target.transport_mut() {
+            *t = mcpwarp_core::config::Transport::Http {
+                port: Some(3000),
+                path: None,
+            };
+        }
+        assert_eq!(
+            serde_json::to_value(&web).unwrap()["target"]["transport"],
+            json!({"mode": "http", "port": 3000})
         );
         assert_eq!(
             serde_json::to_value(mcpwarp_core::processes::PackageProgress {

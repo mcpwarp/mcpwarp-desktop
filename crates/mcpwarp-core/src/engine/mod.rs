@@ -22,10 +22,10 @@ pub use state::{
 };
 pub use transport::{AppSender, BoxFuture, Connector, EventSource, TunnelClient, WsMixerConnector};
 
-use crate::config::{ConfigError, ServerConfig};
+use crate::config::{ConfigError, ServerConfig, Transport};
 use crate::logs::{LogBook, LogLine};
-use crate::processes::{ProcessManager, ProcessState, RunSpec};
-use crate::relay::{Relay, RelayConfig, Route, RouteTable, route_key};
+use crate::processes::{ProcessManager, ProcessState, Reach, RunSpec};
+use crate::relay::{Relay, RelayConfig, Route, RouteDown, RouteTable, route_key};
 
 /// Why a process-backed server can't run when there is no manager.
 const NO_PROCESSES: &str = "Local commands can't run here.";
@@ -75,9 +75,11 @@ enum Cmd {
     SetEnabled(String, bool, oneshot::Sender<Result<(), EngineError>>),
     /// `None`: every rejected server.
     Retry(Option<String>, oneshot::Sender<Result<(), EngineError>>),
-    SetEnvKeys(
+    /// Env var names and/or transport; `None` keeps one.
+    SetRun(
         String,
-        Vec<String>,
+        Option<Vec<String>>,
+        Option<Transport>,
         oneshot::Sender<Result<bool, EngineError>>,
     ),
 }
@@ -129,6 +131,10 @@ impl EngineHandle {
             logs: opts.logs.clone(),
             shut_down: false,
             proc_states: opts.processes.as_ref().map(ProcessManager::subscribe),
+            proc_targets: opts
+                .processes
+                .as_ref()
+                .map(ProcessManager::subscribe_targets),
             processes: opts.processes,
             snapshot: watch::Sender::new(EngineSnapshot {
                 tunnel: TunnelState::Idle,
@@ -204,8 +210,31 @@ impl EngineHandle {
     /// Replaces the env var names of a process-backed server. A changed
     /// set restarts its child (if enabled); returns whether it changed.
     pub async fn set_env_keys(&self, name: &str, keys: Vec<String>) -> Result<bool, EngineError> {
+        self.set_run(name, Some(keys), None).await
+    }
+
+    /// Replaces how a process-backed server talks MCP (docs/PHASE3.md
+    /// §10). A change restarts its child (if enabled); returns whether it
+    /// changed.
+    pub async fn set_transport(
+        &self,
+        name: &str,
+        transport: Transport,
+    ) -> Result<bool, EngineError> {
+        self.set_run(name, None, Some(transport)).await
+    }
+
+    /// Both at once (`None` keeps one): a change restarts the child once.
+    /// A server that failed on its old settings gets a fresh start.
+    pub async fn set_run(
+        &self,
+        name: &str,
+        keys: Option<Vec<String>>,
+        transport: Option<Transport>,
+    ) -> Result<bool, EngineError> {
         let name = name.to_owned();
-        self.call(|tx| Cmd::SetEnvKeys(name, keys, tx)).await?
+        self.call(|tx| Cmd::SetRun(name, keys, transport, tx))
+            .await?
     }
 
     pub fn list(&self) -> Vec<ServerView> {
@@ -268,8 +297,9 @@ struct Entry {
     retries: u32,
     /// When the next retry of a transient rejection is due.
     retry_at: Option<Instant>,
-    /// Where a process-backed server's bridge listens.
-    local_url: Option<Url>,
+    /// How a process-backed server's child is reached: its bridge, or the
+    /// web server it runs (down while that isn't listening).
+    local: Option<Reach>,
 }
 
 impl Entry {
@@ -280,15 +310,31 @@ impl Entry {
             remote_id: None,
             retries: 0,
             retry_at: None,
-            local_url: None,
+            local: None,
         }
     }
 
     /// What the relay forwards to.
     fn local_target(&self) -> Option<Url> {
-        self.local_url
-            .clone()
-            .or_else(|| self.cfg.target.http_url().cloned())
+        match &self.local {
+            Some(Reach::Up(u)) => Some(u.clone()),
+            Some(Reach::Down { .. }) => None,
+            None => self.cfg.target.http_url().cloned(),
+        }
+    }
+
+    /// Why the relay answers 503 for now, if it does.
+    fn local_down(&self) -> Option<RouteDown> {
+        match &self.local {
+            Some(Reach::Down {
+                reason,
+                retry_after,
+            }) => Some(RouteDown {
+                reason: reason.clone(),
+                retry_after: retry_after.as_secs_f64().ceil().max(1.0) as u64,
+            }),
+            _ => None,
+        }
     }
 
     /// Whether this server should be registered with the tunnel.
@@ -335,10 +381,12 @@ struct Engine {
     shut_down: bool,
     processes: Option<ProcessManager>,
     proc_states: Option<watch::Receiver<BTreeMap<String, ProcessState>>>,
+    /// Where each child is reached now; routes follow it.
+    proc_targets: Option<watch::Receiver<BTreeMap<String, Reach>>>,
     snapshot: watch::Sender<EngineSnapshot>,
 }
 
-async fn proc_changed(rx: &mut Option<watch::Receiver<BTreeMap<String, ProcessState>>>) -> bool {
+async fn proc_changed<T>(rx: &mut Option<watch::Receiver<T>>) -> bool {
     match rx {
         Some(r) => r.changed().await.is_ok(),
         None => std::future::pending().await,
@@ -406,6 +454,14 @@ impl Engine {
             let next_retry = self.servers.iter().filter_map(|s| s.retry_at).min();
             tokio::select! {
                 alive = proc_changed(&mut self.proc_states) => if !alive { self.proc_states = None },
+                alive = proc_changed(&mut self.proc_targets) => {
+                    if alive {
+                        self.follow_targets();
+                    } else {
+                        self.proc_targets = None;
+                    }
+                    continue;
+                }
                 cmd = rx.recv() => match cmd {
                     Some(cmd) => self.on_cmd(cmd).await,
                     None => break,
@@ -542,10 +598,40 @@ impl Engine {
                 self.publish();
                 let _ = reply.send(r);
             }
-            Cmd::SetEnvKeys(name, keys, reply) => {
-                let r = self.set_env_keys(&name, keys).await;
+            Cmd::SetRun(name, keys, transport, reply) => {
+                let r = self.set_run(&name, keys, transport).await;
                 self.publish();
                 let _ = reply.send(r);
+            }
+        }
+    }
+
+    /// Points each running server's route where its child is reached now,
+    /// or marks it down.
+    fn follow_targets(&mut self) {
+        let Some(rx) = self.proc_targets.as_mut() else {
+            return;
+        };
+        let targets = rx.borrow_and_update().clone();
+        for entry in &mut self.servers {
+            if !entry.cfg.enabled || !entry.cfg.target.is_process() {
+                continue;
+            }
+            // Gone from the map (a manager shutdown): nothing to forward to.
+            let reach = targets
+                .get(&entry.cfg.name)
+                .cloned()
+                .unwrap_or(Reach::Down {
+                    reason: "The server isn't running.".into(),
+                    retry_after: Duration::from_secs(5),
+                });
+            if entry.local.as_ref() != Some(&reach) {
+                entry.local = Some(reach);
+                let (target, down) = (entry.local_target(), entry.local_down());
+                self.routes.update_server(&entry.cfg.name, |r| {
+                    r.target = target.clone();
+                    r.down = down.clone();
+                });
             }
         }
     }
@@ -570,14 +656,17 @@ impl Engine {
         match pm.ensure(&name, spec).await {
             Ok(url) => {
                 let entry = &mut self.servers[idx];
-                entry.local_url = Some(url.clone());
-                self.routes
-                    .update_server(&name, |r| r.target = Some(url.clone()));
+                entry.local = Some(pm.reach(&name).unwrap_or(Reach::Up(url)));
+                let (target, down) = (entry.local_target(), entry.local_down());
+                self.routes.update_server(&name, |r| {
+                    r.target = target.clone();
+                    r.down = down.clone();
+                });
             }
             Err(e) => {
                 tracing::error!(error = %e, name, "could not start the server's process");
                 let entry = &mut self.servers[idx];
-                entry.local_url = None;
+                entry.local = None;
                 entry.state = ServerState::Failed {
                     message: e.to_string(),
                 };
@@ -587,7 +676,7 @@ impl Engine {
 
     fn stop_process(&mut self, idx: usize) {
         let entry = &mut self.servers[idx];
-        entry.local_url = None;
+        entry.local = None;
         if entry.cfg.target.is_process()
             && let Some(pm) = &self.processes
         {
@@ -595,22 +684,58 @@ impl Engine {
         }
     }
 
-    async fn set_env_keys(&mut self, name: &str, keys: Vec<String>) -> Result<bool, EngineError> {
+    async fn set_run(
+        &mut self,
+        name: &str,
+        keys: Option<Vec<String>>,
+        transport: Option<Transport>,
+    ) -> Result<bool, EngineError> {
         let idx = self
             .find(name)
             .ok_or_else(|| EngineError::NotFound(name.to_owned()))?;
-        let Some(env_keys) = self.servers[idx].cfg.target.env_keys_mut() else {
+        if !self.servers[idx].cfg.target.is_process() {
             return Ok(false);
-        };
-        if let Some(bad) = keys.iter().find(|k| !crate::config::valid_env_name(k)) {
+        }
+        if let Some(bad) = keys
+            .iter()
+            .flatten()
+            .find(|k| !crate::config::valid_env_name(k))
+        {
             return Err(ConfigError::InvalidEnvName(bad.clone()).into());
         }
-        if *env_keys == keys {
+        if let Some(t) = &transport {
+            t.validate()?;
+        }
+        let target = &mut self.servers[idx].cfg.target;
+        let mut changed = false;
+        if let (Some(keys), Some(current)) = (keys, target.env_keys_mut())
+            && *current != keys
+        {
+            *current = keys;
+            changed = true;
+        }
+        if let (Some(t), Some(current)) = (transport, target.transport_mut())
+            && *current != t
+        {
+            *current = t;
+            changed = true;
+        }
+        if !changed {
             return Ok(false);
         }
-        *env_keys = keys;
-        // A different spec: `ensure` replaces the child.
+        // Settings that failed (a bad transport from disk) get a fresh start.
+        let entry = &mut self.servers[idx];
+        let was_failed = matches!(entry.state, ServerState::Failed { .. });
+        if was_failed {
+            entry.state = initial_state(&entry.cfg);
+        }
+        // A different spec: `ensure` replaces the child, once.
         self.ensure_process(idx).await;
+        let entry = &self.servers[idx];
+        if was_failed && entry.wants_registration() {
+            let r = entry.service_ref();
+            self.send_register(vec![r]).await;
+        }
         Ok(true)
     }
 
@@ -865,6 +990,7 @@ impl Engine {
                                     public_path,
                                     target: entry.local_target(),
                                     enabled: true,
+                                    down: entry.local_down(),
                                 },
                             );
                             self.logs.push(&s.name, format!("Online at {url}"));

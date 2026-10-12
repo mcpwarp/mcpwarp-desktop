@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use mcpwarp_core::auth::AuthStatus;
 use mcpwarp_core::config::{
-    Registry, ServerConfig, Target, exact_version, valid_env_name, valid_package_name,
+    Registry, ServerConfig, Target, Transport, exact_version, valid_env_name, valid_http_path,
+    valid_package_name,
 };
 use mcpwarp_core::engine::{EngineError, ServerView, TunnelState};
 use mcpwarp_core::logs::LogLine;
@@ -55,6 +56,8 @@ pub enum TargetInput {
         env: BTreeMap<String, String>,
         #[serde(default)]
         cwd: Option<String>,
+        #[serde(default)]
+        transport: Transport,
     },
     /// `version` left out (or a tag) is resolved to the latest exact one
     /// before saving.
@@ -80,6 +83,12 @@ pub struct PackageInput {
     /// `package_test` only: install, don't start (Add without a test).
     #[serde(default)]
     pub install_only: bool,
+    /// Stdio (the default) or a web server on a port (docs/PHASE3.md §10).
+    #[serde(default)]
+    pub transport: Transport,
+    /// `package_test` only: a port the last test saw it announce.
+    #[serde(default)]
+    pub port_hint: Option<u16>,
 }
 
 impl std::fmt::Debug for PackageInput {
@@ -92,6 +101,7 @@ impl std::fmt::Debug for PackageInput {
             .field("args", &self.args.len())
             .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("cwd", &self.cwd)
+            .field("transport", &self.transport)
             .finish()
     }
 }
@@ -106,12 +116,14 @@ impl std::fmt::Debug for TargetInput {
                 args,
                 env,
                 cwd,
+                transport,
             } => f
                 .debug_struct("Stdio")
                 .field("command", command)
                 .field("args", &args.len())
                 .field("env", &env.keys().collect::<Vec<_>>())
                 .field("cwd", cwd)
+                .field("transport", transport)
                 .finish(),
             Self::Package(p) => p.fmt(f),
         }
@@ -142,6 +154,26 @@ fn trimmed(s: Option<String>) -> Option<String> {
     s.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
+/// A web server's port and path as the form sent them: an empty path is
+/// "find it", a port must be 1–65535 and a path start with `/`.
+fn checked_transport(t: Transport) -> Res<Transport> {
+    match t {
+        Transport::Stdio => Ok(Transport::Stdio),
+        Transport::Http { port, path } => {
+            if port == Some(0) {
+                return Err("The port must be a number from 1 to 65535.".into());
+            }
+            let path = trimmed(path);
+            if let Some(p) = &path
+                && !valid_http_path(p)
+            {
+                return Err("The path must start with / and have no spaces, like /mcp.".into());
+            }
+            Ok(Transport::Http { port, path })
+        }
+    }
+}
+
 impl PackageInput {
     fn checked_package(&self) -> Res<String> {
         let package = self.package.trim().to_owned();
@@ -168,6 +200,8 @@ impl PackageInput {
             cwd: working_folder(self.cwd.as_deref())?,
             args: self.args,
             install_only: self.install_only,
+            transport: checked_transport(self.transport)?,
+            port_hint: self.port_hint.filter(|p| *p != 0),
         })
     }
 
@@ -186,6 +220,7 @@ impl PackageInput {
                 args: self.args,
                 env_keys: values.keys().cloned().collect(),
                 cwd,
+                transport: checked_transport(self.transport)?,
             },
             values,
         ))
@@ -257,6 +292,7 @@ impl TargetInput {
                 args,
                 env,
                 cwd,
+                transport,
             } => {
                 let command = command.trim().to_owned();
                 if command.is_empty() {
@@ -270,6 +306,7 @@ impl TargetInput {
                         args,
                         env_keys: values.keys().cloned().collect(),
                         cwd,
+                        transport: checked_transport(transport)?,
                     },
                     values,
                 ))
@@ -577,15 +614,19 @@ pub async fn server_restart(state: State<'_, AppState>, name: String) -> Res<()>
     Ok(())
 }
 
-/// Upserts env values (`null` deletes one): values to the keychain, names
-/// to the config, then the process restarts if it runs. Values never come
-/// back to the UI. Undone if saving the config fails.
+/// The Settings sheet's Save. Upserts env values (`null` deletes one):
+/// values to the keychain, names to the config. `transport`, when given,
+/// sets how it talks MCP: over stdio, or as a web server on a port
+/// (docs/PHASE3.md §10). Anything changed restarts the process once if it
+/// runs. Values never come back to the UI. Undone if saving the config
+/// fails.
 #[tauri::command]
 pub async fn server_set_env(
     state: State<'_, AppState>,
     name: String,
     env: BTreeMap<String, Option<String>>,
     renames: Option<BTreeMap<String, String>>,
+    transport: Option<Transport>,
 ) -> Res<()> {
     let _guard = state.guard().await;
     let _servers = state.servers_lock().await;
@@ -619,17 +660,28 @@ pub async fn server_set_env(
     let keys: Vec<String> = next.keys().cloned().collect();
     let mut sorted_old = old_keys.clone();
     sorted_old.sort();
-    if next == current && keys == sorted_old {
+    let env_changed = !(next == current && keys == sorted_old);
+    let old_transport = server.target.transport().cloned();
+    let transport = transport
+        .map(checked_transport)
+        .transpose()?
+        .filter(|t| Some(t) != old_transport.as_ref());
+    if !env_changed && transport.is_none() {
         // Nothing changed: no write, no restart.
         return Ok(());
     }
-    state.save_env(&name, &next).await?;
+    if env_changed {
+        state.save_env(&name, &next).await?;
+    }
     let restore = || async {
-        if let Err(e) = state.save_env(&name, &old).await {
+        if env_changed && let Err(e) = state.save_env(&name, &old).await {
             tracing::error!(error = %e, name, "could not restore a server's settings");
         }
     };
-    let changed = match engine.set_env_keys(&name, keys).await {
+    let changed = match engine
+        .set_run(&name, env_changed.then_some(keys), transport.clone())
+        .await
+    {
         Ok(c) => c,
         Err(e) => {
             restore().await;
@@ -637,13 +689,18 @@ pub async fn server_set_env(
         }
     };
     if let Err(e) = state.persist_servers().await {
-        if changed && let Err(re) = engine.set_env_keys(&name, old_keys).await {
+        if changed
+            && let Err(re) = engine
+                .set_run(&name, Some(old_keys), transport.and(old_transport))
+                .await
+        {
             tracing::error!(error = %re, name, "could not undo unsaved settings");
         }
         restore().await;
         return Err(format!("{e} “{name}” keeps its old settings."));
     }
-    // New names already gave it a new process; new values need a restart.
+    // New names or a new mode already gave it a new process; new values
+    // alone need a restart.
     if !changed {
         state.processes().restart(&name);
     }
@@ -909,6 +966,7 @@ mod tests {
                     args: vec![],
                     env_keys: vec!["K".into()],
                     cwd: None,
+                    transport: Transport::Stdio,
                 },
             ),
             (
@@ -950,6 +1008,7 @@ mod tests {
                 ],
                 env_keys: vec!["B".into(), "TOKEN".into()],
                 cwd: None,
+                transport: Transport::Stdio,
             }
         );
         assert_eq!(env["TOKEN"], "s3cret");
@@ -986,6 +1045,65 @@ mod tests {
     }
 
     #[test]
+    fn web_server_mode_is_carried_through_and_checked() {
+        let t: TargetInput = serde_json::from_value(serde_json::json!({
+            "type": "package", "registry": "npm", "package": "nest-mcp", "version": "1.0.0",
+            "transport": {"mode": "http", "path": " /api/mcp "}
+        }))
+        .unwrap();
+        let (target, _) = t.into_target().unwrap();
+        assert_eq!(
+            target.transport(),
+            Some(&Transport::Http {
+                port: None,
+                path: Some("/api/mcp".into())
+            })
+        );
+        // An empty path means "find it".
+        let p: PackageInput = serde_json::from_value(serde_json::json!({
+            "registry": "npm", "package": "nest-mcp",
+            "transport": {"mode": "http", "port": 8080, "path": "  "}, "port_hint": 3000
+        }))
+        .unwrap();
+        let spec = p.into_test_spec().unwrap();
+        assert_eq!(
+            spec.transport,
+            Transport::Http {
+                port: Some(8080),
+                path: None
+            }
+        );
+        assert_eq!(spec.port_hint, Some(3000));
+        // Left out: stdio, as before.
+        let p: PackageInput =
+            serde_json::from_value(serde_json::json!({"registry": "npm", "package": "x"})).unwrap();
+        assert_eq!(p.into_test_spec().unwrap().transport, Transport::Stdio);
+        assert_eq!(
+            checked_transport(Transport::Http {
+                port: Some(0),
+                path: None
+            })
+            .unwrap_err(),
+            "The port must be a number from 1 to 65535."
+        );
+        assert!(
+            checked_transport(Transport::Http {
+                port: None,
+                path: Some("mcp".into())
+            })
+            .unwrap_err()
+            .contains("start with /")
+        );
+        assert!(
+            serde_json::from_value::<TargetInput>(serde_json::json!({
+                "type": "stdio", "command": "x", "transport": {"mode": "http", "port": 70000}
+            }))
+            .is_err(),
+            "not a port"
+        );
+    }
+
+    #[test]
     fn package_targets_pin_a_version_and_split_names_from_values() {
         let t: TargetInput = serde_json::from_value(serde_json::json!({
             "type": "package", "registry": "npm", "package": " @modelcontextprotocol/server-github ",
@@ -1005,6 +1123,7 @@ mod tests {
                 args: vec!["--x".into()],
                 env_keys: vec!["GITHUB_TOKEN".into()],
                 cwd: None,
+                transport: Transport::Stdio,
             }
         );
         assert_eq!(env["GITHUB_TOKEN"], "ghp_s3cret");

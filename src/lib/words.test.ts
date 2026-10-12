@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ProcessState, ServerView, TunnelState } from "./api";
-import { clock, exitWords, formatCode, serverStatus, tunnelStatus } from "./words";
+import { clock, exitWords, formatCode, runsAs, serverStatus, tunnelStatus } from "./words";
 
 const connected: TunnelState = { state: "connected" };
 
@@ -29,7 +29,10 @@ describe("process words", () => {
 
   it("covers every state that isn't running", () => {
     expect(serverStatus(command({ state: "starting" }, active), connected)).toEqual({ word: "Starting…", tone: "busy" });
-    const r = serverStatus(command({ state: "restarting", in_ms: 4200, attempt: 2, last_exit: exit1 }, active), connected);
+    const r = serverStatus(
+      command({ state: "restarting", in_ms: 4200, attempt: 2, last_exit: exit1, message: null }, active),
+      connected,
+    );
     expect(r.word).toBe("Restarting in 5 s");
     expect(r.detail).toBe("It stopped unexpectedly (exit code 1). mcpwarp is starting it again.");
     const k = serverStatus(
@@ -59,8 +62,34 @@ describe("process words", () => {
     );
     expect(ninety.detail).toBe("Couldn't install x 1.0.0. Trying again in 90 s.");
     expect(
-      serverStatus(command({ state: "restarting", in_ms: 300_000, attempt: 9, last_exit: exit1 }), connected).word,
+      serverStatus(command({ state: "restarting", in_ms: 300_000, attempt: 9, last_exit: exit1, message: null }), connected)
+        .word,
     ).toBe("Restarting in 5 min");
+    // A web address that didn't open: said as such, not as "it stopped".
+    const slow = serverStatus(
+      command({
+        state: "restarting",
+        in_ms: 2000,
+        attempt: 1,
+        last_exit: { code: null, signal: "SIGTERM", uptime_ms: 20_000 },
+        message: "Its web address didn't open within 20 s. mcpwarp is trying again.",
+      }),
+      connected,
+    );
+    expect(slow.word).toBe("Restarting in 2 s");
+    expect(slow.detail).toBe("Its web address didn't open within 20 s. mcpwarp is trying again.");
+    const never = serverStatus(
+      command({
+        state: "crashed",
+        last_exit: null,
+        message: "Its web address never opened, so mcpwarp stopped trying.",
+        gave_up: true,
+        retry_in_ms: null,
+      }),
+      connected,
+    );
+    expect(never.word).toBe("Couldn't start");
+    expect(never.detail).toBe("Its web address never opened, so mcpwarp stopped trying.");
     expect(serverStatus(command({ state: "stopped" }), connected).word).toBe("Stopped");
     expect(serverStatus(command({ state: "installing", phase: "downloading" }), connected).word).toBe("Installing…");
   });
@@ -82,6 +111,14 @@ describe("process words", () => {
     expect(exitWords({ code: 3, signal: null, uptime_ms: 0 })).toBe("(exit code 3)");
     expect(exitWords({ code: null, signal: "SIGKILL", uptime_ms: 0 })).toBe("(the system stopped it)");
     expect(exitWords(null)).toBe("");
+  });
+
+  it("says how a web server is reached, and nothing for a direct one", () => {
+    expect(runsAs(undefined)).toBeNull();
+    expect(runsAs({ mode: "stdio" })).toBeNull();
+    expect(runsAs({ mode: "http", port: 3000 })).toBe("Runs as: web server on port 3000");
+    expect(runsAs({ mode: "http" })).toBe("Runs as: web server on a port mcpwarp picks");
+    expect(runsAs({ mode: "http", path: "/api/mcp" })).toBe("Runs as: web server on a port mcpwarp picks, at /api/mcp");
   });
 
   it("a target from a newer app", () => {

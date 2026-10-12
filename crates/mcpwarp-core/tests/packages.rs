@@ -66,6 +66,7 @@ async fn test_one(pm: &ProcessManager, registry: Registry, package: &str) -> (St
             tool_count,
             tool_names,
             server_info,
+            ..
         } => {
             println!(
                 "{registry} {package} {version}: Works: {tool_count} tools in {:.1} s ({:?} {:?}) {tool_names:?}",
@@ -89,6 +90,7 @@ fn spec(registry: Registry, package: &str, version: &str) -> RunSpec {
         args: vec![],
         env_keys: vec![],
         cwd: None,
+        transport: Default::default(),
     })
     .unwrap()
 }

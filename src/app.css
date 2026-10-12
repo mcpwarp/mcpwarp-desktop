@@ -220,6 +220,30 @@ button {
   color: var(--bad);
 }
 
+/* Segmented control (a radiogroup of buttons) */
+.segmented {
+  display: inline-flex;
+  width: fit-content;
+  padding: 2px;
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+  gap: 2px;
+}
+.segmented button {
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 12px;
+  border-radius: calc(var(--r-sm) - 2px);
+}
+.segmented button.on {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.12);
+}
+
 /* Status dot */
 .dot {
   width: 8px;

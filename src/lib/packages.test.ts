@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { PackageTestResult } from "./api";
 import {
   canAddAnyway,
   envChanges,
@@ -6,6 +7,7 @@ import {
   isSnippet,
   listKey,
   normalizePypi,
+  offersWebServer,
   packageLabel,
   parseInput,
   stepOf,
@@ -153,6 +155,7 @@ describe("test panel", () => {
         server_info: { name: "x", version: "1", protocol_version: null },
         tool_count: 12,
         tool_names: [],
+        transport: { mode: "stdio" },
       },
       "npm",
     );
@@ -169,15 +172,44 @@ describe("test panel", () => {
     );
   });
 
-  it("words a web server, with or without its port", () => {
-    const web = verdict({ result: "looks_like_http", port: 3000, log_tail: [] }, "npm");
-    expect(web.line).toBe("It's a web server, not a direct one");
+  it("words a web server, with or without its port, and offers to run it as one", () => {
+    const found: PackageTestResult = { result: "looks_like_http", port: 3000, log_tail: [] };
+    const web = verdict(found, "npm");
+    expect(web.line).toBe("This one runs as a web server");
     expect(web.detail).toBe(
-      "It started, but it's serving a web address instead of talking to mcpwarp directly. Add it with 'Running on my computer' using port 3000 from its output, or check its docs for a stdio option.",
+      "It started, but it opened a web address on port 3000 instead of talking to mcpwarp directly. mcpwarp can run it that way.",
     );
     expect(verdict({ result: "looks_like_http", port: null, log_tail: [] }, "npm").detail).toBe(
-      "It started, but it's serving a web address instead of talking to mcpwarp directly. Add it with 'Running on my computer', or check its docs for a stdio option.",
+      "It started, but it opened a web address instead of talking to mcpwarp directly. mcpwarp can run it that way.",
     );
+    expect(offersWebServer(found)).toBe(true);
+    expect(offersWebServer({ result: "not_listening", port: 1, log_tail: [] })).toBe(false);
+    expect(offersWebServer(null)).toBe(false);
+  });
+
+  it("says what went wrong as a web server, and where to fix it, without jargon", () => {
+    const quiet = verdict({ result: "not_listening", port: 51234, log_tail: [] }, "npm");
+    expect(quiet.line).toBe("Its web address never opened");
+    expect(quiet.detail).toBe(
+      "It started, but nothing answered on port 51234 within 20 seconds. If its instructions name a port, set it under More options and test again, or check its instructions (README) for what it needs.",
+    );
+    const lost = verdict({ result: "no_endpoint", port: 3000, tried: ["/mcp", "/"], log_tail: [] }, "npm");
+    expect(lost.line).toBe("It started, but didn't answer like an MCP server");
+    expect(lost.detail).toBe(
+      "Something answers on port 3000, but not at /mcp or /. If its instructions give a different path, set it under More options and test again, or check its instructions (README).",
+    );
+    const taken = verdict({ result: "port_in_use", port: 3000 }, "npm");
+    expect(taken.line).toBe("Port 3000 is taken");
+    expect(taken.detail).toBe(
+      "Another program on this computer is using port 3000, so mcpwarp didn't start it there. Close that program, or set another port under More options (or leave Port empty) and test again.",
+    );
+    expect(canAddAnyway({ result: "port_in_use", port: 3000 })).toBe(false);
+    for (const v of [quiet, lost, taken, web()]) {
+      expect(`${v.line} ${v.detail}`).not.toMatch(/stdio|HTTP|transport|PORT/);
+    }
+    function web() {
+      return verdict({ result: "looks_like_http", port: 3000, log_tail: [] }, "npm");
+    }
   });
 
   it("offers Add anyway only once it installed", () => {
@@ -191,6 +223,8 @@ describe("test panel", () => {
     expect(canAddAnyway({ result: "cancelled" })).toBe(false);
     expect(canAddAnyway({ result: "not_mcp", detail: "x", log_tail: [] })).toBe(true);
     expect(canAddAnyway({ result: "timeout", phase: "listing", log_tail: [] })).toBe(true);
+    expect(canAddAnyway({ result: "not_listening", port: 1, log_tail: [] })).toBe(true);
+    expect(canAddAnyway({ result: "no_endpoint", port: 1, tried: [], log_tail: [] })).toBe(true);
     expect(canAddAnyway({ result: "choose_command", package: "x", version: "1.0.0", options: ["a", "b"] })).toBe(
       false,
     );
@@ -202,6 +236,7 @@ describe("test panel", () => {
         server_info: { name: null, version: null, protocol_version: null },
         tool_count: 1,
         tool_names: ["t"],
+        transport: { mode: "stdio" },
       }),
     ).toBe(false);
   });

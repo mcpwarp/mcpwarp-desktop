@@ -158,6 +158,58 @@ async fn round_trip_through_a_real_child_and_a_clean_stop() {
     assert!(matches!(events.last(), Some(BridgeEvent::Exited(_))));
 }
 
+/// A child that serves HTTP itself: no bridge, it listens on `$PORT`, its
+/// output lands as events, and the stop takes it down (stdin closing
+/// alone doesn't: it never reads it).
+#[tokio::test]
+async fn a_web_child_serves_its_own_port_and_stops() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (sink, events) = recorder();
+    let mut s = spec(&["--http"]);
+    s.env = vec![("PORT".into(), port.to_string())];
+    let server = StdioServer::start_web(&s, quick(), sink).unwrap();
+    let announced = format!("fake-mcp listening on http://127.0.0.1:{port}/mcp");
+    let deadline = std::time::Instant::now() + LIMIT;
+    while !events
+        .lock()
+        .unwrap()
+        .contains(&BridgeEvent::Stderr(announced.clone()))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            events.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let c = Client {
+        port,
+        path: "/mcp".into(),
+    };
+    let sid = handshake(&c).await;
+    let m = messages(
+        c.post(&tool(1, "echo", json!({"text":"web"})), Some(&sid))
+            .await,
+    )
+    .await;
+    assert_eq!(m[0]["result"]["content"][0]["text"], "web");
+
+    tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "the port is closed"
+    );
+    let events = events.lock().unwrap();
+    assert!(matches!(events[0], BridgeEvent::Spawned { .. }));
+    assert!(matches!(events.last(), Some(BridgeEvent::Exited(_))));
+}
+
 #[tokio::test]
 async fn child_death_answers_in_flight_requests_with_an_error() {
     let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();

@@ -1,28 +1,38 @@
 <script lang="ts">
   // A server's settings (env vars), for servers that run on this computer.
   // Values never come back from Rust: saved ones show as empty fields that
-  // keep their value unless something is typed.
-  import { api, errorText, type ServerView } from "$lib/api";
+  // keep their value unless something is typed. How it talks to mcpwarp
+  // (direct or web server) is under More options.
+  import { api, errorText, type ServerView, type Transport } from "$lib/api";
   import { envProblem } from "$lib/command";
   import { envChanges, type SettingsRow } from "$lib/packages";
+  import { fieldsOf, fieldsProblem, sameTransport, toTransport } from "$lib/transport";
+  import { runsAs } from "$lib/words";
   import EnvRows from "./EnvRows.svelte";
+  import ModeFields from "./ModeFields.svelte";
   import Sheet from "./Sheet.svelte";
 
   let { server, onclose }: { server: ServerView; onclose: () => void } = $props();
 
   // svelte-ignore state_referenced_locally
-  const saved: string[] =
-    server.target.type === "stdio" || server.target.type === "package" ? (server.target.env_keys ?? []) : [];
+  const target = server.target;
+  const saved: string[] = target.type === "stdio" || target.type === "package" ? (target.env_keys ?? []) : [];
+  const savedTransport: Transport | undefined =
+    target.type === "stdio" || target.type === "package" ? target.transport : undefined;
   // `saved` remembers each row's original name, so a rename keeps its value.
   let rows = $state<SettingsRow[]>(saved.map((name) => ({ name, value: "", saved: name })));
+  let mode = $state(fieldsOf(savedTransport));
+  let moreOpen = $state(false);
   let saving = $state(false);
   let error = $state<string | null>(null);
 
   const changes = $derived(envChanges(saved, rows));
+  const envChanged = $derived(Object.keys(changes.env).length + Object.keys(changes.renames).length > 0);
+  const modeError = $derived(fieldsProblem(mode));
+  const modeChanged = $derived(modeError === null && !sameTransport(savedTransport, toTransport(mode)));
+  const runs = $derived(runsAs(savedTransport));
   const canSave = $derived(
-    !saving &&
-      envProblem(rows) === null &&
-      Object.keys(changes.env).length + Object.keys(changes.renames).length > 0,
+    !saving && envProblem(rows) === null && modeError === null && (envChanged || modeChanged),
   );
 
   async function save(e: SubmitEvent) {
@@ -31,7 +41,13 @@
     saving = true;
     error = null;
     try {
-      await api.serverSetEnv(server.name, changes.env, changes.renames);
+      // One call, so one restart.
+      await api.serverSetEnv(
+        server.name,
+        changes.env,
+        changes.renames,
+        modeChanged ? toTransport(mode) : undefined,
+      );
       onclose();
     } catch (err) {
       error = errorText(err);
@@ -51,12 +67,19 @@
 
 <Sheet title="Settings for {server.name}" width={540} {footer} {onclose}>
   <form id="server-settings" class="form" onsubmit={save}>
+    {#if runs}<p class="runs">{runs}</p>{/if}
     <EnvRows
       bind:rows
       kept={saved}
       disabled={saving}
       hint="Keys and tokens the server reads, like GITHUB_TOKEN. Kept in your system keychain; mcpwarp never shows them again."
     />
+    <div class="more">
+      <button class="link" type="button" aria-expanded={moreOpen} onclick={() => (moreOpen = !moreOpen)}>
+        {moreOpen ? "Fewer options" : "More options"}
+      </button>
+      {#if moreOpen}<ModeFields bind:fields={mode} disabled={saving} />{/if}
+    </div>
     {#if error}<p class="save-error">{error}</p>{/if}
   </form>
 </Sheet>
@@ -65,6 +88,14 @@
   .form {
     display: grid;
     gap: 14px;
+  }
+  .more {
+    display: grid;
+    gap: 14px;
+  }
+  .runs {
+    font-size: 13px;
+    color: var(--ink-2);
   }
   .warn {
     margin-right: auto;

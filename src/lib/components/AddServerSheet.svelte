@@ -36,6 +36,7 @@
   let packagePassed = $state(false);
   let packageAdding = $state(false);
   let packageOfferAnyway = $state(false);
+  let packageOfferWeb = $state(false);
 
   let address = $state("");
   let showPath = $state(false);
@@ -203,7 +204,13 @@
     <button class="btn quiet" type="button" disabled={!packageCanTest} onclick={() => packageForm?.test()}>
       Test only
     </button>
-    <button class="btn primary" type="button" disabled={!packageCanAdd} onclick={() => packageForm?.add()}>
+    <button
+      class="btn"
+      class:primary={!packageOfferWeb}
+      type="button"
+      disabled={!packageCanAdd}
+      onclick={() => packageForm?.add()}
+    >
       {packageAdding ? "Adding…" : "Add server"}
     </button>
   {/if}
@@ -249,6 +256,7 @@
       bind:passed={packagePassed}
       bind:adding={packageAdding}
       bind:offerAnyway={packageOfferAnyway}
+      bind:offerWeb={packageOfferWeb}
     />
   {:else}
     <form id="add-server" class="form" onsubmit={save}>

@@ -473,12 +473,35 @@ export function verdict(r: PackageTestResult, registry: Registry): Verdict {
     case "looks_like_http":
       return {
         ok: false,
-        line: "It's a web server, not a direct one",
-        detail: `It started, but it's serving a web address instead of talking to mcpwarp directly. Add it with 'Running on my computer'${r.port !== null ? ` using port ${r.port} from its output` : ""}, or check its docs for a stdio option.`,
+        line: "This one runs as a web server",
+        detail: `It started, but it opened a web address${r.port !== null ? ` on port ${r.port}` : ""} instead of talking to mcpwarp directly. mcpwarp can run it that way.`,
+      };
+    case "port_in_use":
+      return {
+        ok: false,
+        line: `Port ${r.port} is taken`,
+        detail: `Another program on this computer is using port ${r.port}, so mcpwarp didn't start it there. Close that program, or set another port under More options (or leave Port empty) and test again.`,
+      };
+    case "not_listening":
+      return {
+        ok: false,
+        line: "Its web address never opened",
+        detail: `It started, but nothing answered on port ${r.port} within 20 seconds. If its instructions name a port, set it under More options and test again, or check its instructions (README) for what it needs.`,
+      };
+    case "no_endpoint":
+      return {
+        ok: false,
+        line: "It started, but didn't answer like an MCP server",
+        detail: `Something answers on port ${r.port}, but not at ${r.tried.length > 0 ? r.tried.join(" or ") : "/mcp"}. If its instructions give a different path, set it under More options and test again, or check its instructions (README).`,
       };
     case "cancelled":
       return { ok: false, line: "Stopped" };
   }
+}
+
+/** Whether to offer "Run as web server": the test found a web server instead. */
+export function offersWebServer(r: PackageTestResult | null): r is Extract<PackageTestResult, { result: "looks_like_http" }> {
+  return r?.result === "looks_like_http";
 }
 
 /**
@@ -490,6 +513,8 @@ export function canAddAnyway(r: PackageTestResult): boolean {
     case "exited":
     case "not_mcp":
     case "looks_like_http":
+    case "not_listening":
+    case "no_endpoint":
       return true;
     case "timeout":
       return r.phase !== "install";

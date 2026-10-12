@@ -14,6 +14,7 @@
     type PackageTestResult,
     type ProgressPhase,
     type Registry,
+    type Transport,
   } from "$lib/api";
   import { envMap, envProblem, type EnvRow } from "$lib/command";
   import { slugify, validateName } from "$lib/normalize";
@@ -23,6 +24,7 @@
     exactVersion,
     isSnippet,
     listKey,
+    offersWebServer,
     parseInput,
     registryLabel,
     stepOf,
@@ -33,8 +35,10 @@
     verdict,
   } from "$lib/packages";
   import { app } from "$lib/state.svelte";
+  import { fieldsProblem, toTransport, type TransportFields } from "$lib/transport";
   import CopyButton from "./CopyButton.svelte";
   import EnvRows from "./EnvRows.svelte";
+  import ModeFields from "./ModeFields.svelte";
 
   let {
     onclose,
@@ -44,6 +48,7 @@
     passed = $bindable(false),
     adding = $bindable(false),
     offerAnyway = $bindable(false),
+    offerWeb = $bindable(false),
   }: {
     onclose: () => void;
     canTest?: boolean;
@@ -52,6 +57,8 @@
     passed?: boolean;
     adding?: boolean;
     offerAnyway?: boolean;
+    /** The panel offers "Run as web server", the one primary button then. */
+    offerWeb?: boolean;
   } = $props();
 
   const uid = $props.id();
@@ -71,6 +78,12 @@
   let rows = $state<EnvRow[]>([]);
   let command = $state("");
   let cwd = $state("");
+  /** Direct or web server; only More options shows it. */
+  let mode = $state<TransportFields>({ mode: "stdio", port: "", path: "" });
+  /** The port a "web server" diagnosis named, watched on the next test. */
+  let portHint: number | null = null;
+  /** The package "Run as web server" switched the mode for; another one switches it back. */
+  let modeFor: string | null = null;
   let moreOpen = $state(false);
   let name = $state("");
   let nameTouched = $state(false);
@@ -145,13 +158,15 @@
       ? "Use a full path, like /Users/you/Documents."
       : null,
   );
+  const modeError = $derived(fieldsProblem(mode));
+  const transport = $derived<Transport>(modeError ? { mode: "stdio" } : toTransport(mode));
   // A choice to make only after a test said the package has several.
   const packageKey = $derived(`${registry} ${pkg}`);
   // Only for the package a test listed them for.
   const options = $derived(picked?.for === packageKey ? picked.options : []);
   const mustPick = $derived(options.length > 1 && command.trim() === "");
   const specKey = $derived(
-    JSON.stringify([registry, pkg, version.trim(), command.trim(), args, envMap(rows), cwd.trim()]),
+    JSON.stringify([registry, pkg, version.trim(), command.trim(), args, envMap(rows), cwd.trim(), transport]),
   );
   const current = $derived(result !== null && resultKey === specKey ? result : null);
   const steps = $derived(flow === "add" ? [...STEPS, ADD_STEP] : STEPS);
@@ -167,12 +182,14 @@
     busy = working;
     passed = current?.result === "ok";
     offerAnyway = !working && flow === "add" && current !== null && canAddAnyway(current);
+    offerWeb = !working && offersWebServer(current);
     canTest =
       pkg !== "" &&
       trusted &&
       envError === null &&
       versionError === null &&
       cwdError === null &&
+      modeError === null &&
       !mustPick &&
       !working;
     canAdd = canTest && nameError === null;
@@ -191,6 +208,16 @@
     versionFor = key;
     version = "";
     versionTouched = false;
+  });
+
+  // "Run as web server" was about one package: another one runs directly
+  // again (a mode picked by hand under More options stays).
+  $effect(() => {
+    if (modeFor !== null && packageKey !== modeFor) {
+      modeFor = null;
+      portHint = null;
+      mode = { mode: "stdio", port: "", path: "" };
+    }
   });
 
   // A version in the input (`pkg@1.2.3`) fills the field, unless one was typed.
@@ -396,7 +423,7 @@
     revealMiss = true;
   }
 
-  function spec(pinned?: string): PackageInput {
+  function spec(pinned?: string, how: Transport = transport): Omit<PackageInput, "install_only" | "port_hint"> {
     return {
       registry,
       package: found?.package ?? pkg,
@@ -405,6 +432,7 @@
       args,
       env: envMap(rows),
       cwd: cwd.trim() || undefined,
+      transport: how,
     };
   }
 
@@ -426,8 +454,9 @@
     if (testId !== id) return null;
     let r: PackageTestResult;
     started = true;
+    const hint = transport.mode === "http" && portHint !== null ? { port_hint: portHint } : {};
     try {
-      r = await api.packageTest(id, spec());
+      r = await api.packageTest(id, { ...spec(), ...hint });
     } catch (e) {
       // The command refused (a bad folder, no runtimes): say it as it is.
       if (testId === id) {
@@ -444,6 +473,8 @@
       picked = { for: packageKey, options: r.options };
       moreOpen = true;
     }
+    // Their fix (a port or a path) is under More options.
+    if (r.result === "not_listening" || r.result === "no_endpoint" || r.result === "port_in_use") moreOpen = true;
     result = r;
     resultKey = specKey;
     running = false;
@@ -463,11 +494,24 @@
     // Already passed for exactly this form: add the version it resolved.
     if (current?.result === "ok") {
       flow = "add";
-      await save(current.version);
+      await save(current.version, current.transport);
       return;
     }
     const r = await run("add");
-    if (r?.result === "ok") await save(r.version);
+    if (r?.result === "ok") await save(r.version, r.transport);
+  }
+
+  /**
+   * After a test found a web server: test it again as one and, inside
+   * "Add server", add it once it works, like a test that passed.
+   */
+  export async function runAsWebServer() {
+    if (!offersWebServer(current) || running || adding) return;
+    portHint = current.port;
+    modeFor = packageKey;
+    mode = { mode: "http", port: "", path: "" };
+    if (flow === "add") await add();
+    else await test();
   }
 
   /** After "Add server" found it installed but not working. */
@@ -478,11 +522,12 @@
     await save(exactVersion(registry, v) ? v : found?.version);
   }
 
-  async function save(pinned?: string) {
+  /** `how`: what the test found (a web server's path), else the form's choice. */
+  async function save(pinned?: string, how?: Transport) {
     adding = true;
     saveError = null;
     try {
-      await api.serverAdd(name, { type: "package", ...spec(pinned) });
+      await api.serverAdd(name, { type: "package", ...spec(pinned, how) });
       onclose();
     } catch (e) {
       saveError = errorText(e);
@@ -688,6 +733,7 @@
         />
         {#if cwdError}<p class="error-text">{cwdError}</p>{/if}
       </div>
+      <ModeFields bind:fields={mode} disabled={busy} />
     {/if}
   </div>
 
@@ -752,6 +798,11 @@
             <pre class="lines selectable">{tail.slice(-6).join("\n")}</pre>
           {/if}
           {#if outcome.detail}<p class="detail">{outcome.detail}</p>{/if}
+          {#if offersWebServer(current) && !adding}
+            <div class="next">
+              <button class="btn primary" type="button" onclick={runAsWebServer}>Run as web server</button>
+            </div>
+          {/if}
         {/if}
       {/if}
       {#if details.length > 0}
@@ -854,28 +905,6 @@
   .found .mono {
     color: var(--ink);
   }
-  .segmented {
-    display: inline-flex;
-    width: fit-content;
-    padding: 2px;
-    border-radius: var(--r-sm);
-    background: var(--sunken);
-    gap: 2px;
-  }
-  .segmented button {
-    border: 0;
-    background: transparent;
-    color: var(--ink-2);
-    font: inherit;
-    font-size: 13px;
-    padding: 4px 12px;
-    border-radius: calc(var(--r-sm) - 2px);
-  }
-  .segmented button.on {
-    background: var(--surface);
-    color: var(--ink);
-    box-shadow: 0 1px 2px rgb(0 0 0 / 0.12);
-  }
   .more {
     display: grid;
     gap: 14px;
@@ -942,6 +971,9 @@
   .detail {
     font-size: 12px;
     color: var(--ink-2);
+  }
+  .next {
+    display: flex;
   }
   .disclosure {
     display: flex;

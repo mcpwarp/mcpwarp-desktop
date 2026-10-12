@@ -262,6 +262,8 @@ impl ProcessManager {
     pub fn stop(&self, name: &str) -> impl Future<Output = ()> + Send + 'static;
     pub fn restart(&self, name: &str);         // user "Try again"; clears the crash-loop cap
     pub fn subscribe(&self) -> watch::Receiver<BTreeMap<String, ProcessState>>;
+    /// How each child is reached now (`Reach::Up(url)` / `Down{reason, retry_after}`, §10).
+    pub fn subscribe_targets(&self) -> watch::Receiver<BTreeMap<String, Reach>>;
     pub async fn shutdown(&self);              // quit; bounded by the caller
 }
 ```
@@ -320,7 +322,7 @@ pub enum ProcessState {
     Installing { phase: ProgressPhase },              // downloading | installing (resolving only happens in the test step)
     Starting,                                          // spawned, < 1 s alive
     Running { pid: u32, since_ms: u64 },
-    Restarting { in_ms: u64, attempt: u32, last_exit: Exit },
+    Restarting { in_ms: u64, attempt: u32, last_exit: Exit, message: Option<String> }, // message: §10
     Crashed { last_exit: Option<Exit>, message: String, gave_up: bool, retry_in_ms: Option<u64> },
     Stopped,
 }
@@ -344,9 +346,11 @@ pub enum Target {
     Http { url: Url },
     /// Developer-only "Custom command". Runs `command` as given; `node`, `npx`,
     /// `npm`, `uv`, `uvx` as a bare name resolve to the bundled runtimes.
-    Stdio { command: String, args: Vec<String>, env_keys: Vec<String>, cwd: Option<PathBuf> },
+    Stdio { command: String, args: Vec<String>, env_keys: Vec<String>, cwd: Option<PathBuf>,
+            transport: Transport },
     Package { registry: Registry, package: String, version: String,
-              command: Option<String>, args: Vec<String>, env_keys: Vec<String>, cwd: Option<PathBuf> },
+              command: Option<String>, args: Vec<String>, env_keys: Vec<String>, cwd: Option<PathBuf>,
+              transport: Transport },   // Stdio (default) | Http { port, path }: §10
 }
 pub enum Registry { Npm, Pypi }
 ```
@@ -870,7 +874,8 @@ server starting (`http_chatter`: case-insensitive `listening`, `mapped {`,
 sign, since servers print the APIs they call; lines mentioning `stdio`,
 `stdin` or `stdout` don't count) is `looks_like_http`, with the first port
 (80 and up) from an `http://` or `https://host:port` or a `port N` in that
-output.
+output. Such a package can be run as a web server instead (§10), which
+adds `not_listening` and `no_endpoint` and a `transport` on `ok`.
 
 ### Trust warning (shown in every package add form, above Install)
 
@@ -926,18 +931,19 @@ asks again.
 
 ```ts
 type Registry = "npm" | "pypi";
+type Transport = { mode: "stdio" } | { mode: "http"; port?: number; path?: string }; // §10
 type Target =
   | { type: "http"; url: string }
-  | { type: "stdio"; command: string; args: string[]; env_keys: string[]; cwd?: string }
+  | { type: "stdio"; command: string; args: string[]; env_keys: string[]; cwd?: string; transport?: Transport }
   | { type: "package"; registry: Registry; package: string; version: string;
-      command?: string; args: string[]; env_keys: string[]; cwd?: string }
+      command?: string; args: string[]; env_keys: string[]; cwd?: string; transport?: Transport }
   | { type: "unknown" };
 type Exit = { code: number | null; signal: string | null; uptime_ms: number };
 type ProcessState =
   | { state: "installing"; phase: "downloading" | "installing" }
   | { state: "starting" }
   | { state: "running"; pid: number; since_ms: number }
-  | { state: "restarting"; in_ms: number; attempt: number; last_exit: Exit }
+  | { state: "restarting"; in_ms: number; attempt: number; last_exit: Exit; message: string | null }
   | { state: "crashed"; last_exit: Exit | null; message: string; gave_up: boolean; retry_in_ms: number | null }
   | { state: "stopped" };
 type ServerView = { name; target: Target; enabled; state: ServerState; process: ProcessState | null };
@@ -986,14 +992,15 @@ type LogLine = { seq; name; ts; line; source: "app" | "stderr" | "stdout" };
   install or child.
 - `server_restart(name)`: restart the child now and clear the crash-loop
   cap. No-op for HTTP servers.
-- `server_set_env(name, env: Record<string, string | null>, renames?: Record<string, string>)`: upsert, `null`
-  deletes; `renames` (`{old: new}`, applied first) moves a saved value to a
+- `server_set_env(name, env: Record<string, string | null>, renames?: Record<string, string>, transport?: Transport)`: upsert, `null`
+  deletes; `transport` sets direct or web server in the same save (§10),
+  so one Save restarts the child once; `renames` (`{old: new}`, applied first) moves a saved value to a
   new name, since the UI never has the values; saves names to config and values to the keychain; restarts the
   child if it's running (not when nothing changed). If saving the config
   fails, the old keychain values are restored. Values are never returned to
   the UI. (Editing other
-  fields = remove and re-add; a general `server_update` waits for a real
-  need.)
+  fields = remove and re-add, except the transport: an optional
+  `transport` here, §10; a general `server_update` waits for a real need.)
 - `runtimes_status()` →
   `{node: {present, version, path}, uv: {present, version, path}, debug_build}`
   (`version`/`path` null when missing; `path` is the executable). Settings
@@ -1147,7 +1154,8 @@ active throughout. Outcomes:
 | exited | ● **It stopped right away** | "Its last words:" + last stderr lines. "If its instructions mention a key or token, add it under Settings and test again." |
 | not_mcp | ● **It started, but didn't answer like an MCP server** | Check the package name; some packages need an option to start in server mode. |
 | timeout | ● **It took too long to answer** | phase-specific line ("It didn't say hello within 20 seconds.", plus for PyPI "A first Python run can be slow; try again.") + Copy details |
-| looks_like_http | ● **It's a web server, not a direct one** | "It started, but it's serving a web address instead of talking to mcpwarp directly. Add it with 'Running on my computer' using port 3000 from its output, or check its docs for a stdio option." (no port clause when none was found) + its last words |
+| looks_like_http | ● **This one runs as a web server** | "It started, but it opened a web address on port 3000 instead of talking to mcpwarp directly. mcpwarp can run it that way." (no port clause when none was found) + its last words + **Run as web server** (§10) |
+| not_listening, no_endpoint | §10 | web server mode only |
 
 ### Server row
 
@@ -1165,7 +1173,7 @@ stopped, local process failures still show (like `failed` today).
 |---|---|---|---|
 | installing | Installing… (busy) | "Downloading the package. The first time can take a minute." | Logs |
 | starting | Starting… (busy) | — | Logs |
-| restarting | Restarting in 5 s (busy) | "It stopped unexpectedly (exit code 1). mcpwarp is starting it again." | Logs |
+| restarting | Restarting in 5 s (busy) | "It stopped unexpectedly (exit code 1). mcpwarp is starting it again." (or its `message`, e.g. "Its web address didn't open within 20 s. mcpwarp is trying again.", §10) | Logs |
 | crashed, gave_up, after exits | Keeps stopping (bad) | "It stopped 5 times in a few minutes, so mcpwarp stopped trying. The logs may say why." | **Open logs**, Try again |
 | crashed, spawn error | Couldn't start (bad) | the message ("This copy of mcpwarp is missing its Node.js/Python tools. Reinstall mcpwarp.") | Try again |
 | crashed, install failed | Couldn't install (bad) | "Check your internet connection. Trying again in 1 min." | Logs, Try again |
@@ -1184,7 +1192,7 @@ No network in any default test. Everything binds `127.0.0.1:0`.
 
 | Layer | How |
 |---|---|
-| Fake server | `stdio_bridge::testing::FakeServer` (feature `test-util`, as ws-mixer does): an in-process MCP server over any `AsyncRead/AsyncWrite`. The same code ships as bin `fake-mcp` (`src/bin/fake-mcp.rs`), reached from `crates/stdio-bridge/tests/*` via `env!("CARGO_BIN_EXE_fake-mcp")`. Pure Rust, all three OSes. Flags: `--tools N`, `--crash-after N`, `--exit-on-start CODE`, `--stdout-noise`, `--stderr-flood`, `--slow MS`, `--notify-every MS`, `--ignore-eof`, `--ignore-sigterm`, `--grandchild` (spawns a sleeper to test tree kill), `--echo-client-info`, `--close-stdout`; nothing lives past 60 s. Large results, server→client requests, progress, logging and dying mid-request are tools (`huge`, `sample`, `ping_client`, `progress`, `log`, `notify`, `exit`), not flags. The bin includes the same file via `#[path]`. |
+| Fake server | `stdio_bridge::testing::FakeServer` (feature `test-util`, as ws-mixer does): an in-process MCP server over any `AsyncRead/AsyncWrite`. The same code ships as bin `fake-mcp` (`src/bin/fake-mcp.rs`), reached from `crates/stdio-bridge/tests/*` via `env!("CARGO_BIN_EXE_fake-mcp")`. Pure Rust, all three OSes. Flags: `--tools N`, `--crash-after N`, `--exit-on-start CODE`, `--stdout-noise`, `--stderr-flood`, `--slow MS`, `--notify-every MS`, `--ignore-eof`, `--ignore-sigterm`, `--grandchild` (spawns a sleeper to test tree kill), `--echo-client-info`, `--close-stdout`, `--http` / `--http-path` / `--http-port` (a web server package, §10); nothing lives past 60 s. Large results, server→client requests, progress, logging and dying mid-request are tools (`huge`, `sample`, `ping_client`, `progress`, `log`, `notify`, `exit`), not flags. The bin includes the same file via `#[path]`. |
 | Bridge, pipe layer (unit, in-process duplex) | id rewriting under concurrent sessions with clashing ids; initialize caching; 404/400 rules; 2026 stateless passthrough; progress token mapping; routing server→client requests; cancellation both ways; budgets (slow GET consumer dropped, others unaffected); oversize line; stdout noise; batch rejection; Host/token checks; SSE vs JSON by `Accept`. |
 | Bridge, process layer (integration, `fake-mcp`) | graceful stop order and timings (`--ignore-eof`, `--ignore-sigterm`); grandchild killed with the group/job; in-flight requests get the error on child death; stderr rate limit; exit code/signal reporting. |
 | Supervisor (core, unit) | `trait Launcher` with a scripted fake child; `tokio::time::pause()` for backoff; crash-loop cap; reset after 60 s uptime; spawn error = no retry; install backoff; pause/resume/remove stop and start; `ensure` with the same spec is a no-op; shutdown is bounded. |
@@ -1360,3 +1368,224 @@ Answered 2026-10-11 by the product owner; the questions are kept for context.
    and a file picker, and it widens what support has to explain. Related
    default: npm/uv ignore the user's `~/.npmrc` and `uv.toml`, so private
    registries don't work. Say if corporate users matter.
+
+## 10. HTTP-mode packages
+
+Some npm/PyPI MCP servers only serve Streamable HTTP on a port (NestJS
+ones, for example). The test step already told them apart
+(`looks_like_http`, §4) but left the user at a dead end. Now mcpwarp runs
+them: installed and supervised exactly like a stdio package (same
+supervisor, pidfile, restart policy, install GC), but with no bridge. It
+tells the child a port, waits for it to listen, finds the MCP path, and
+points the existing HTTP relay route at `http://127.0.0.1:<port><path>`.
+
+### Config
+
+```rust
+pub enum Transport {                    // serde: tag "mode", lowercase
+    Stdio,                              // default
+    Http { port: Option<u16>, path: Option<String> },
+}
+// Target::Package { …, transport: Transport }   #[serde(default)]
+// Target::Stdio   { …, transport: Transport }   (dev Custom command, same mechanism)
+```
+
+```json
+{"type":"package","registry":"npm","package":"nest-mcp","version":"1.0.0",
+ "transport":{"mode":"http","path":"/mcp"}}
+```
+
+- `Stdio` is the default and is never written (`skip_serializing_if`), so
+  existing v2 files parse and round-trip unchanged: no version bump.
+- `port: None`: mcpwarp picks a free loopback port when the child is
+  first started in an app run (and again after a settings change);
+  `Some(p)`: fixed, because the user set it or the test saw that the
+  program ignores `PORT` (see Test step).
+- `path: None`: found at start; `Some`: the user's override (or what the
+  test found).
+- Validation: port 1–65535; path starts with `/`, printable ASCII, no
+  spaces or `#`, ≤ 512 bytes (`valid_http_path`).
+- `ServiceKind` stays `stdio` for packages and custom commands whatever
+  their transport: the tunnel sees HTTP either way and `kind` describes
+  where the server comes from.
+
+### Starting it (`ProcessManager::ensure` / `supervise`)
+
+| Step | What happens |
+|---|---|
+| Port | `port` from config, else a free one: bind `127.0.0.1:0`, read the port, release it, and skip it if `port_taken` says otherwise. A picked port is never the one of a child being replaced; a fixed one is the same port, so the new child waits (≤ 10 s in all) for the old supervisor to finish and then for the port to be free: on macOS a child another server spawns at that instant can inherit the old socket for a moment, since close-on-exec isn't set atomically there. |
+| Taken? (before every launch) | `port_taken`: something accepts a TCP connect on `127.0.0.1:<port>` or `[::1]:<port>` (a connect that lands on itself, because the OS picked `<port>` as the probe's own source port, doesn't count: picked ports come from the same ephemeral range), or `0.0.0.0:<port>` can't be bound. A loopback bind alone isn't a test: std sets `SO_REUSEADDR`, which on macOS lets it succeed next to a socket on `0.0.0.0` or `[::]` (Node's default). A picked port that's taken is replaced by a new one. A **fixed** port that's taken fails at once, without starting anything: `Crashed{gave_up: true}`, "Port N is in use by another program. Close it, or set another port under More options." Another program's listener is never mistaken for the child. |
+| URL returned at once | `http://127.0.0.1:<port>/mcp` (or the user's path): its address, provisional until the path is found. The route stays down until then (below). |
+| Spawn | `StdioServer::start_web`: same process group / job object, `KillOnDrop`, pidfile and graceful stop as a stdio child. Env as for stdio plus `PORT=<port>` last (it wins over a `PORT` in the user's settings). Stdin stays open and unused; stdout and stderr lines go to the log book (`stdout` / `stderr` sources). Stdio children get no `PORT`. |
+| Readiness | Every 100 ms, in this order: a TCP connect to `<port>` (`127.0.0.1`, then `[::1]` for servers that bind `localhost` and get only IPv6); then, for the test step, the port hint; then a port its output announces. `PORT` comes first: it is the one mcpwarp knows is free. Announced means a line with a serving sign (`listening`, `running on`, `started on`, `available at`, `server running`) and a port (`announced_port`, stricter than `http_chatter`: lines about connecting to something never count). Ports that were already listening before the launch (a hint, or a port the child chose itself last time) are ignored. The whole wait is bounded by `RestartPolicy::ready_timeout`, 20 s like `HELLO_TIMEOUT`. |
+| Not listening in time | Logged ("Nothing listened on port N within 20 s"), child stopped (`Outcome::NotReady`). Always a quick exit for the backoff and the crash-loop cap. The row reads "Restarting in N s" with "Its web address didn't open within 20 s. mcpwarp is trying again." (`ProcessState::Restarting.message`), and after the cap "Couldn't start" with "Its web address never opened, so mcpwarp stopped trying. …" (no exit code: mcpwarp stopped it, so its signal says nothing). |
+| Path | The first start runs the same discovery `server_discover_http` uses: `probe::discover_with` over `probe::DISCOVERY_PATHS` (`/mcp`, then `/`) with a loopback client; a user path is probed as is. Later starts probe the path found before once, and fall back to discovery if it doesn't answer. |
+| No MCP endpoint | Child stopped, `Crashed{gave_up: true, message}`: "Nothing on port N answered like an MCP server (mcpwarp tried /mcp, /). The logs may say why." Parked until "Try again" or a config change. The row reads "Couldn't start" with that line. A web page answering 200 at `/` is no MCP endpoint. |
+| Running | `Running`, and the route up, after every start once it listens and the path answers (not after the 1 s timer the stdio children use). |
+| Nothing persisted | `ensure` never writes the config; the test step decides what is saved. |
+
+**While a web server child is down** (installing, starting, restarting,
+gave up, stopped), its route is marked down: the relay answers 503 with
+`Retry-After` and a public reason ("The server is restarting.", "The
+server couldn't start." and so on, never local details), like a bridge
+does, and never connects to the port. Otherwise any local program that
+bound the dead child's port would receive the tunnel's public requests.
+
+### Route following
+
+Chosen: **keep the port, publish up and down.**
+
+1. The supervisor keeps the assigned port in its own state (`WebWire`)
+   and passes it again on every restart within the app run. Only if it
+   is taken (another program grabbed it while the child was down) a new
+   free one is picked; a fixed port is never moved (it fails instead).
+2. How each child is reached is a `Reach`: `Up(url)` or
+   `Down{reason, retry_after}`. A bridged child is always `Up` at its
+   bridge URL. A web server child starts `Down`, goes `Up` at its
+   address (possibly a port it chose itself, plus the found path) once
+   it answers, and goes `Down` again as soon as it exits, or before a
+   graceful stop begins (it may still listen while stopping).
+   Changes go through `Inner::set_reach`, which updates `Proc`
+   (`ensure` with the same spec returns its address, e.g. to a new engine
+   after an endpoint change; `ProcessManager::reach(name)` returns the
+   current `Reach`) and the `ProcessManager::subscribe_targets()` watch
+   (`BTreeMap<name, Reach>`). Every write to that watch happens under the
+   processes lock (always taken first), after the generation check, so a
+   replaced or stopped supervisor can't overwrite its successor's entry
+   or bring back a removed one. The engine selects on it and, for enabled
+   process servers, sets the route's `target` and `down`
+   (`relay::RouteDown`); a server missing from the map (after a manager
+   shutdown) counts as down. The map is never sent to the UI (a bridge URL
+   carries its token).
+
+Rejected: reporting the URL through `ProcessState` (the UI would see
+loopback URLs, and a bridge's token); a loopback proxy in front of the
+child so the route never changes (a second hop and a second listener for
+something a watch solves).
+
+Test: `engine::tests::a_web_server_childs_route_follows_it_across_a_restart`
+kills the child and takes its port while it waits to restart. It checks
+that the public URL answers 503 with `Retry-After` and never reaches the
+squatter, then that the route and a public request land on the new port.
+
+### Test step
+
+`TestSpec` gains `transport` and `port_hint`. For `Transport::Http`:
+install → check a fixed port isn't taken → start with `PORT` → wait for
+the port (also watching `port_hint`, unless something already listened
+there before the start) → find the path → `probe_tools` there → stop.
+Phases map onto the existing list: resolving → downloading → installing
+→ starting → hello (waiting for the port and the first probe) → listing.
+A cancel ends any of these at once.
+
+| Result | When |
+|---|---|
+| `ok{…, transport}` | Works. `transport` is what to save: `{mode:"stdio"}` for a stdio test; for a web server `{mode:"http", path:<found>, port}` with `port` only if the user fixed it or the program listened somewhere other than its `PORT` (it ignores `PORT`, so its own port is kept). |
+| `port_in_use{port}` | The fixed port is another program's; nothing was started. |
+| `not_listening{port, log_tail}` | Nothing listened within 20 s. |
+| `no_endpoint{port, tried, log_tail}` | It listens, but no path in `tried` answered `initialize`. |
+| `exited`, `not_mcp`, `timeout`, `cancelled` | As for stdio. |
+
+### UI
+
+The happy path needs no idea of transports. A user types the package and
+presses Add server; if the test ends in `looks_like_http`, the panel says
+so in plain words and offers one primary button:
+
+| Result | Line | Detail | Action |
+|---|---|---|---|
+| looks_like_http | **This one runs as a web server** | "It started, but it opened a web address on port 3000 instead of talking to mcpwarp directly. mcpwarp can run it that way." (no port clause when none was found) + its last words | **Run as web server** (primary; the footer's Add server turns secondary), Add anyway as before |
+| port_in_use | **Port N is taken** | "Another program on this computer is using port N, so mcpwarp didn't start it there. Close that program, or set another port under More options (or leave Port empty) and test again." | More options opens; no Add anyway |
+| not_listening | **Its web address never opened** | "It started, but nothing answered on port N within 20 seconds. If its instructions name a port, set it under More options and test again, or check its instructions (README) for what it needs." | Add anyway; More options opens |
+| no_endpoint | **It started, but didn't answer like an MCP server** | "Something answers on port N, but not at /mcp or /. If its instructions give a different path, set it under More options and test again, or check its instructions (README)." | Add anyway; More options opens |
+
+"Run as web server" switches the form to web server mode (port and path
+empty, the diagnosed port as `port_hint`) and tests again. Under Add
+server a pass goes straight on to "Adding it", like a green stdio test,
+with no extra confirmation, and saves the `transport` the test returned.
+The switch belongs to that package: another package name puts the form
+back to direct. Log tails stay one click away (Show details, Copy
+details).
+
+Only **More options** (collapsed) shows the mode and its fields:
+"How it talks to mcpwarp" with "Direct (stdio)" | "Web server (HTTP)",
+and for a web server Port ("mcpwarp picks one"; 1–65535) and Path
+("mcpwarp finds it"; starts with `/`), checked like the other fields
+(`src/lib/transport.ts`). The words stdio, HTTP, transport and PORT
+appear nowhere else. The same fields (`ModeFields.svelte`) are in the
+dev-only Custom command form.
+
+Deviation from the brief: the brief named this disclosure "Advanced". The
+package form already has a collapsed "More options" (program, working
+folder), so the fields went there rather than a second disclosure next
+to it; the Settings sheet uses the same name.
+
+Settings sheet: a web server shows "Runs as: web server on port 3000"
+(or "on a port mcpwarp picks", plus ", at /path" when a path is saved)
+above the env rows; a direct server shows nothing extra. The mode, port
+and path are editable under More options. Save is one call,
+`server_set_env(name, env, renames?, transport?)`, so env changes and a
+mode change together restart the child once. The server row is unchanged
+apart from its usual state words.
+
+### Commands
+
+- `package_test(test_id, spec)`: `spec.transport?` (default stdio) and
+  `spec.port_hint?`.
+- `server_add(name, target)`: package and stdio targets take
+  `transport?`; an empty path means "find it".
+- `server_set_env(name, env, renames?, transport?)`: `transport` (new,
+  optional) sets the mode in the same save (there was no
+  `server_update`); one change or both restart the child once, undone if
+  the config save fails. Ignored when unchanged. A server that had failed
+  on its old settings (a bad transport from disk) gets a fresh start and
+  is registered.
+
+### Security
+
+The child listens without auth on a port of its own choosing, reachable
+by any local process (and, if the package binds all interfaces rather
+than loopback, by the network), exactly as when the user runs it by hand.
+mcpwarp only ever connects to it over loopback, and only while it is
+ours: the route is down whenever the child isn't up (see "While a web
+server child is down"), and a fixed port another program holds is refused
+before anything starts. The public path is unchanged: the relay still
+matches the exact `Host` of a registered URL, and the tunnel URL is the
+only way in from outside. No `Origin` check is added, consistent with the
+bridge's documented decision. `HOST` is not set for the child (many
+packages read it for other things).
+
+### Testing
+
+| Test | What |
+|---|---|
+| `processes::web::tests::*` | `http_chatter` (moved), `announced_port` (serving lines only), free/taken ports including a squatter on `0.0.0.0`, readiness on the port, the hint, an announced port, a foreign port ignored, the wait bounded. |
+| `processes::tests::a_web_server_child_gets_a_port_and_keeps_it_across_restarts` | `PORT` in the env, `Down` until it answers, a restart keeps the port and URL, a fixed port is used as given, targets cleared on stop and shutdown. |
+| `…::a_web_server_childs_own_port_and_path_are_found_and_published` | a child that ignores `PORT` and serves `/`: found and published. |
+| `…::a_web_server_with_no_mcp_endpoint_fails_naming_the_port` | the gave-up message, the route down; a user path works. |
+| `…::a_web_server_that_never_listens_is_restarted_then_given_up_on` | readiness timeout → backoff → crash-loop cap, with the not-ready words, counted quick whatever the uptime. |
+| `…::a_plain_web_page_is_no_endpoint_not_a_server` | 200 HTML at `/` is `no_endpoint` in the test and never Running as a server. |
+| `…::a_fixed_port_another_program_holds_is_an_error_not_the_server` | a squatter on `0.0.0.0`: "Port N is in use…", nothing launched; `port_in_use` in the test. |
+| `…::a_hint_another_program_holds_is_not_taken_for_the_server` | a hint already listening before the start is ignored. |
+| `…::a_web_server_test_can_be_cancelled_at_every_step` | cancelled before the start, while waiting for the port, during discovery. |
+| `…::a_replaced_fixed_port_child_waits_for_its_predecessor` | a settings change on a fixed port shows no fake restart. |
+| `…::web_children_have_a_pidfile_until_they_stop` (Unix, real processes) | pidfiles for a web server child and a web test child, gone after. |
+| `…::the_test_step_runs_a_web_server_package` | phases in order, `transport` with the found path and no port. |
+| `…::looks_like_http_then_testing_it_as_a_web_server_works` | the LooksLikeHttp → web server re-test path, `port_hint`, the program's own port kept. |
+| `…::a_web_server_test_says_when_nothing_listens_or_answers` | `not_listening`, `no_endpoint`. |
+| `engine::tests::a_web_server_childs_route_follows_it_across_a_restart` | route following and the 503 while down (above). |
+| `engine::tests::fixing_a_bad_transport_starts_the_server` | a server failed on a bad transport from disk starts and registers once fixed. |
+| `relay::tests::down_is_503_with_retry_after_and_never_reaches_the_target` | a down route answers 503 + `Retry-After` and never connects. |
+| `stdio-bridge` `tests/process.rs::a_web_child_serves_its_own_port_and_stops` | `start_web` with the real `fake-mcp --http` on `$PORT`, output as events, stop closes the port. |
+
+The fakes: `FakeLauncher::launch_web` (in-process: `Act::Mcp` serves `/mcp`
+on `PORT`; `Act::Web{path, port}` serves elsewhere and announces it;
+`Act::Hang` accepts and never answers; `Act::Html` is a plain web page; as a
+stdio launch `Act::Web` only says it listens and never answers, which is
+how `looks_like_http` is produced), built on
+`stdio_bridge::testing::serve_http` (any handler on a plain loopback
+port; a `Bridge` over `FakeServer::pipe` behind it). `fake-mcp` gains
+`--http` (on `$PORT`, else any), `--http-path P` and `--http-port N`
+(ignores `PORT`), and prints `fake-mcp listening on http://127.0.0.1:<port><path>`.
+The gated network test (`tests/packages.rs`) has no HTTP-mode package: no
+small, reliable public one was found to pin.

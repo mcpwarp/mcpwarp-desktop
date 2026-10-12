@@ -69,10 +69,17 @@ export type ServerState =
 
 export type Registry = "npm" | "pypi";
 
-/** Empty `args` / `env_keys` and a missing `command` / `cwd` are left out. */
+/**
+ * How a server that runs here talks MCP: directly over stdio, or as a web
+ * server on a port (`port` left out: mcpwarp picks one at every start;
+ * `path` left out: found at start).
+ */
+export type Transport = { mode: "stdio" } | { mode: "http"; port?: number; path?: string };
+
+/** Empty `args` / `env_keys`, a missing `command` / `cwd` and a stdio `transport` are left out. */
 export type Target =
   | { type: "http"; url: string }
-  | { type: "stdio"; command: string; args?: string[]; env_keys?: string[]; cwd?: string }
+  | { type: "stdio"; command: string; args?: string[]; env_keys?: string[]; cwd?: string; transport?: Transport }
   | {
       type: "package";
       registry: Registry;
@@ -83,6 +90,7 @@ export type Target =
       args?: string[];
       env_keys?: string[];
       cwd?: string;
+      transport?: Transport;
     }
   /** Written by a newer mcpwarp; kept, but it doesn't run here. */
   | { type: "unknown" };
@@ -97,15 +105,26 @@ export interface PackageInput {
   args?: string[];
   env?: Record<string, string>;
   cwd?: string;
+  /** Left out: stdio. */
+  transport?: Transport;
   /** `package_test` only: install, don't start. */
   install_only?: boolean;
+  /** `package_test` only: a port the last test saw it announce. */
+  port_hint?: number;
 }
 
 /** What `server_add` takes. Env values go to the keychain, never back to the UI. */
 export type TargetInput =
   | { type: "http"; url: string }
-  | { type: "stdio"; command: string; args?: string[]; env?: Record<string, string>; cwd?: string }
-  | ({ type: "package" } & Omit<PackageInput, "install_only">);
+  | {
+      type: "stdio";
+      command: string;
+      args?: string[];
+      env?: Record<string, string>;
+      cwd?: string;
+      transport?: Transport;
+    }
+  | ({ type: "package" } & Omit<PackageInput, "install_only" | "port_hint">);
 
 /** What `package_lookup` read from the input (mirrors `src/lib/packages.ts`). */
 export interface ParsedInput {
@@ -152,6 +171,8 @@ export type PackageTestResult =
       server_info: McpServerInfo;
       tool_count: number;
       tool_names: string[];
+      /** How it ran, to save with it (a web server's path; its port only if fixed). */
+      transport: Transport;
     }
   | { result: "installed"; package: string; version: string }
   | { result: "choose_command"; package: string; version: string; options: string[] }
@@ -162,6 +183,12 @@ export type PackageTestResult =
   | { result: "timeout"; phase: "install" | "hello" | "listing"; log_tail: string[] }
   /** No hello, still running, and its output reads like a web server's. */
   | { result: "looks_like_http"; port: number | null; log_tail: string[] }
+  /** Web server mode: the fixed `port` is another program's; nothing was started. */
+  | { result: "port_in_use"; port: number }
+  /** Web server mode: nothing listened on `port` in time. */
+  | { result: "not_listening"; port: number; log_tail: string[] }
+  /** Web server mode: it listens on `port`, but no path `tried` answered like MCP. */
+  | { result: "no_endpoint"; port: number; tried: string[]; log_tail: string[] }
   | { result: "cancelled" };
 
 /** One autocomplete entry under the Package field (npm only). */
@@ -182,7 +209,8 @@ export type ProcessState =
   | { state: "installing"; phase: "downloading" | "installing" }
   | { state: "starting" }
   | { state: "running"; pid: number; since_ms: number }
-  | { state: "restarting"; in_ms: number; attempt: number; last_exit: Exit }
+  /** `message`: why, when it isn't just "it stopped" (a web address that didn't open in time). */
+  | { state: "restarting"; in_ms: number; attempt: number; last_exit: Exit; message: string | null }
   | { state: "crashed"; last_exit: Exit | null; message: string; gave_up: boolean; retry_in_ms: number | null }
   | { state: "stopped" };
 
@@ -312,9 +340,17 @@ export const api = {
   serverRetry: (name: string) => invoke<void>("server_retry", { name }),
   /** Restarts the server's process now ("Try again" after it kept stopping). */
   serverRestart: (name: string) => invoke<void>("server_restart", { name }),
-  /** Upserts env values; `null` deletes one. Restarts the process if it runs. */
-  serverSetEnv: (name: string, env: Record<string, string | null>, renames?: Record<string, string>) =>
-    invoke<void>("server_set_env", { name, env, renames: renames ?? null }),
+  /**
+   * The Settings sheet's Save: upserts env values (`null` deletes one) and,
+   * when given, sets direct or web server (port, path). Anything changed
+   * restarts the process once if it runs.
+   */
+  serverSetEnv: (
+    name: string,
+    env: Record<string, string | null>,
+    renames?: Record<string, string>,
+    transport?: Transport,
+  ) => invoke<void>("server_set_env", { name, env, renames: renames ?? null, transport: transport ?? null }),
   features: () => invoke<Features>("features"),
   runtimesStatus: () => invoke<RuntimesStatus>("runtimes_status"),
   serverProbeHttp: (url: string) => invoke<ProbeResult>("server_probe_http", { url }),
