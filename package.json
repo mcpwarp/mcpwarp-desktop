@@ -13,6 +13,7 @@
     "test": "vitest run",
     "runtimes": "node scripts/runtimes.mjs fetch",
     "runtimes:update": "node scripts/runtimes.mjs update",
+    "dev:signed": "tauri dev --runner ../scripts/dev-runner.sh",
     "tauri": "tauri"
   },
   "license": "MIT",
