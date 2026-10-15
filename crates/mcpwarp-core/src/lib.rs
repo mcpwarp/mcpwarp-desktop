@@ -10,5 +10,3 @@ pub mod processes;
 pub mod relay;
 pub mod settings;
 mod tls;
-
-pub use mcpwarp_proto as proto;

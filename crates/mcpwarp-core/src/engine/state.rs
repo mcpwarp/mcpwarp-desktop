@@ -1,7 +1,7 @@
-use mcpwarp_proto::ServiceErrorCode;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::time::Duration;
 use ws_mixer::{DisconnectReason, ErrorCode, TokenError};
+use ws_mixer_mcpwarp::RegisterErrorCode;
 
 use crate::config::{ServerConfig, Target, serialize_target_for_ui};
 use crate::processes::ProcessState;
@@ -56,8 +56,11 @@ pub enum ServerState {
         id: String,
         url: String,
     },
+    /// Refused by the tunnel (MCPWARP.md §2.5), or taken over by another
+    /// connection: code [`TAKEN_OVER`].
     Rejected {
-        code: ServiceErrorCode,
+        #[serde(serialize_with = "wire_code")]
+        code: RegisterErrorCode,
         message: String,
     },
     /// Disabled on the dashboard; config kept.
@@ -69,6 +72,14 @@ pub enum ServerState {
     Failed {
         message: String,
     },
+}
+
+/// The [`ServerState::Rejected`] code of a server another connection took
+/// over (MCPWARP.md §3.3), as the spec names that outcome.
+pub const TAKEN_OVER: &str = "TAKEN_OVER";
+
+fn wire_code<S: Serializer>(code: &RegisterErrorCode, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(code.as_str())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

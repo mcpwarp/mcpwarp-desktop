@@ -151,8 +151,15 @@ describe("serverStatus", () => {
     expect(other.word).toBe("Rejected: Nope");
   });
 
+  it("says a server taken over by another copy of mcpwarp, without blame", () => {
+    const s = serverStatus(server({ state: "rejected", code: "TAKEN_OVER", message: "detail" }), connected);
+    expect(s.word).toBe("Taken over by another copy of mcpwarp");
+    expect(s.tone).toBe("idle");
+    expect(s.detail).toContain("Try again");
+  });
+
   it("offers Try again on every rejection, and nowhere else", () => {
-    for (const code of ["USERNAME_REQUIRED", "QUOTA_EXCEEDED", "CONFLICT", "INVALID_NAME", "NEW_CODE"]) {
+    for (const code of ["USERNAME_REQUIRED", "QUOTA_EXCEEDED", "CONFLICT", "INVALID_NAME", "TAKEN_OVER", "NEW_CODE"]) {
       expect(serverStatus(server({ state: "rejected", code, message: "" }), connected).retry).toBe(true);
     }
     expect(serverStatus(server({ state: "pending" }), connected).retry).toBeUndefined();

@@ -5,10 +5,16 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use ws_mixer::{Client, Event, Events, SendAppError, Token};
+use ws_mixer_mcpwarp::{Agent, ConfigError, Identity};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Identifies mcpwarp desktop to the tunnel (`hello.meta.integration` and
+/// `X-Mcpwarp-Integration`): one UUID for the product, the same on every
+/// install and every version (MCPWARP.md §2.4). Never per install or user.
+pub const INTEGRATION: &str = "1c5a98a4-37f7-4b64-b053-4af491005594";
 
 /// The sending side of a tunnel client.
 pub trait AppSender: Send + Sync + 'static {
@@ -18,6 +24,9 @@ pub trait AppSender: Send + Sync + 'static {
     /// Immediate close with no drain: open streams fail at once. Returns
     /// once every connection has closed.
     fn close_now(&self, reason: &str) -> BoxFuture<'_, ()>;
+    /// Take-over close (MCPWARP.md §3.3): `error{NO_ERROR}` and close 1000
+    /// at once, no drain, nothing reconnects.
+    fn close_immediate(&self, message: &str) -> BoxFuture<'_, ()>;
 }
 
 /// The event side of a tunnel client. Dropping it closes the client.
@@ -45,6 +54,10 @@ impl AppSender for Client {
     fn close_now(&self, reason: &str) -> BoxFuture<'_, ()> {
         Box::pin(Client::close_with(self, reason.to_owned()))
     }
+
+    fn close_immediate(&self, message: &str) -> BoxFuture<'_, ()> {
+        Box::pin(Client::close_immediate(self, message.to_owned()))
+    }
 }
 
 impl EventSource for Events {
@@ -53,7 +66,7 @@ impl EventSource for Events {
     }
 }
 
-/// The production connector: a ws-mixer client with the mcpwarp `hello.meta`.
+/// The production connector: a ws-mixer client carrying the SDK identity.
 pub struct WsMixerConnector {
     pub url: String,
     pub token: Token,
@@ -61,20 +74,24 @@ pub struct WsMixerConnector {
 }
 
 impl WsMixerConnector {
-    pub fn hello_meta(&self) -> Value {
-        json!({
-            "client": "mcpwarp-desktop",
-            "version": self.app_version,
-            "os": std::env::consts::OS,
-        })
+    /// `hello.meta` is the SDK's (`client: "sdk-rust"`); the product is
+    /// [`INTEGRATION`] and `hello.agent.runtime`.
+    pub fn identity(&self) -> Result<Identity, ConfigError> {
+        Identity::new(
+            INTEGRATION,
+            &Agent {
+                runtime: Some(format!("mcpwarp-desktop/{}", self.app_version)),
+                os: None,
+            },
+        )
     }
 }
 
 impl Connector for WsMixerConnector {
     fn connect(&self) -> Result<TunnelClient, String> {
-        let (client, events) = Client::builder(&self.url)
-            .token(self.token.clone())
-            .hello_meta(self.hello_meta())
+        let identity = self.identity().map_err(|e| e.to_string())?;
+        let (client, events) = identity
+            .apply(Client::builder(&self.url).token(self.token.clone()))
             .connect()
             .map_err(|e| e.to_string())?;
         Ok((Arc::new(client), Box::new(events)))

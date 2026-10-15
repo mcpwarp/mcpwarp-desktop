@@ -5,15 +5,48 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mcpwarp_proto::{NameError, ServiceKind, validate_name};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use url::Url;
+use ws_mixer_mcpwarp::{SERVICE_NAME_MAX, ServiceKind, is_valid_service_name};
 
 use crate::settings::Endpoints;
 
 /// What `config.json` is written as. A file without `version` is 1.
 pub const CONFIG_VERSION: u32 = 2;
+
+/// Why a server name is refused, for the person who typed it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NameError {
+    #[error("name is empty")]
+    Empty,
+    #[error("name is longer than {SERVICE_NAME_MAX} characters")]
+    TooLong,
+    #[error("name may only contain lowercase letters, digits and hyphens")]
+    InvalidChar,
+    #[error("name must start and end with a letter or digit")]
+    EdgeHyphen,
+}
+
+/// The mcpwarp name rule is `ws_mixer_mcpwarp::is_valid_service_name`;
+/// this only says which part of it a refused name breaks.
+pub fn validate_name(name: &str) -> Result<(), NameError> {
+    if is_valid_service_name(name) {
+        return Ok(());
+    }
+    Err(if name.is_empty() {
+        NameError::Empty
+    } else if name.len() > SERVICE_NAME_MAX {
+        NameError::TooLong
+    } else if name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        NameError::EdgeHyphen
+    } else {
+        NameError::InvalidChar
+    })
+}
 
 /// What a public URL forwards to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -342,11 +375,12 @@ fn semver(v: &str) -> bool {
 }
 
 impl Target {
-    pub fn kind(&self) -> ServiceKind {
+    /// `register.services[].kind`; `None` for a target this app can't run.
+    pub fn kind(&self) -> Option<ServiceKind> {
         match self {
-            Self::Http { .. } => ServiceKind::Http,
-            Self::Stdio { .. } | Self::Package { .. } => ServiceKind::Stdio,
-            Self::Unknown(_) => ServiceKind::Unknown,
+            Self::Http { .. } => Some(ServiceKind::Http),
+            Self::Stdio { .. } | Self::Package { .. } => Some(ServiceKind::Stdio),
+            Self::Unknown(_) => None,
         }
     }
 
@@ -617,6 +651,21 @@ mod tests {
     }
 
     #[test]
+    fn name_reasons_follow_the_sdk_rule() {
+        for ok in ["a", "0", "ab", "a-b", "a--b", "abc123", &"a".repeat(30)] {
+            assert_eq!(validate_name(ok), Ok(()), "{ok}");
+        }
+        assert_eq!(validate_name(""), Err(NameError::Empty));
+        assert_eq!(validate_name(&"a".repeat(31)), Err(NameError::TooLong));
+        for edge in ["-a", "a-", "-"] {
+            assert_eq!(validate_name(edge), Err(NameError::EdgeHyphen), "{edge}");
+        }
+        for bad in ["A", "a_b", "a.b", "a b", "é", "-A"] {
+            assert_eq!(validate_name(bad), Err(NameError::InvalidChar), "{bad}");
+        }
+    }
+
+    #[test]
     fn validate() {
         assert!(http("echo", "http://127.0.0.1:3000/mcp").validate().is_ok());
         assert!(matches!(
@@ -629,7 +678,7 @@ mod tests {
         ));
         let fs = stdio("fs", "npx", &["GITHUB_TOKEN", "_X1"]);
         assert!(fs.validate().is_ok());
-        assert_eq!(fs.target.kind(), ServiceKind::Stdio);
+        assert_eq!(fs.target.kind(), Some(ServiceKind::Stdio));
         assert!(matches!(
             stdio("fs", "  ", &[]).validate(),
             Err(ConfigError::EmptyCommand)
@@ -801,7 +850,7 @@ mod tests {
         for s in &cfg.servers {
             s.validate().unwrap();
             assert!(s.target.is_process());
-            assert_eq!(s.target.kind(), ServiceKind::Stdio);
+            assert_eq!(s.target.kind(), Some(ServiceKind::Stdio));
         }
         assert_eq!(cfg.to_json()["servers"], doc["servers"]);
         assert_eq!(

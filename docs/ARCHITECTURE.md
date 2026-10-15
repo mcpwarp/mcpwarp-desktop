@@ -8,9 +8,13 @@ background. It is a clean-slate project. It shares no code with
 ## Stack (decided, do not reopen)
 
 - Tauri 2, Rust core in-process (no sidecar), Svelte 5 with runes, Vite, pnpm.
-- Transport: `ws-mixer = { path = "../ws-mixer-rust" }`, lib `ws_mixer`.
-  Use its defaults (rustls + platform verifier + `ring`). Pin every other
-  rustls user in the graph to `ring`; never enable `aws-lc-rs`.
+- Transport: `ws-mixer = { path = "../ws-mixer-rust" }`, lib `ws_mixer`,
+  and the mcpwarp layer on top of it,
+  `ws-mixer-mcpwarp = { path = "../ws-mixer-rust/ws-mixer-mcpwarp" }`, lib
+  `ws_mixer_mcpwarp`: both from the one checkout pinned in `ws-mixer.ref`
+  ([PHASE4-TRANSPORT.md](PHASE4-TRANSPORT.md)). Use their defaults (rustls
+  + platform verifier + `ring`). Pin every other rustls user in the graph
+  to `ring`; never enable `aws-lc-rs`.
 - Edition 2024. Rust 1.92 and Node 24 are installed locally.
 - Bundle identifier `io.mcpwarp.desktop`, product name `mcpwarp`.
 - Bundled Node 24 LTS and uv runtimes (phase 3, not now).
@@ -24,7 +28,6 @@ mcpwarp-desktop/
   src/                     Svelte 5 UI (runes only, no Svelte 4 stores/legacy syntax)
   src-tauri/               Tauri app: commands, events, tray, keychain, runtime wiring
   crates/
-    mcpwarp-proto/         mcpwarp app envelope types + (de)serialisation, no I/O
     mcpwarp-core/          state machine, auth, relay, supervisor; no Tauri dependency
     stdio-bridge/          phase 3, stdio <-> streamable HTTP (and plain children that serve HTTP themselves)
   Cargo.toml               workspace: src-tauri + crates/*
@@ -73,22 +76,33 @@ tested.
 
 ### Tunnel connection
 
-- `ws_mixer::Client::builder(connect_url).token(provider)...connect()`.
+- `Identity::apply(ws_mixer::Client::builder(connect_url).token(provider))...connect()`.
   Token provider returns `TokenError::Unavailable` for transient refresh
   failures and `TokenError::Fatal` for logged-out.
-- `hello.meta = {"client":"mcpwarp-desktop","version":<app ver>,"os":<os>}`.
+- Identity is the SDK's: `hello.meta = {"client":"sdk-rust","version":<ws-mixer-mcpwarp ver>,"os":<os>,"integration":<uuid>}`,
+  `X-Mcpwarp-Integration` and `User-Agent` on the upgrade. The product is
+  identified by `integration`, one constant UUID for mcpwarp desktop
+  (`engine::INTEGRATION`, never per install), and
+  `hello.agent.runtime = "mcpwarp-desktop/<app ver>"`.
 - Hold the `Events` receiver in one long-lived task for the connection's
   lifetime; dropping it closes the client.
 - `Connected { reconnect: true }` for a new connection may arrive BEFORE the
   previous connection's `Disconnected`. Key all per-connection state on
   `conn_id`, never on event order.
-- On EVERY `Connected`, send `register` for all locally enabled servers.
-  `send_app` is never queued across reconnects.
+- One `ws_mixer_mcpwarp::session::Session` per enabled server, all on the
+  one client. On EVERY `Connected`, `on_welcome` on every session (that is
+  the `register`); every `app`, `drain` and `disconnected` goes to every
+  session; the engine runs the commands they queue and never encodes a
+  `register` itself. `send_app` is never queued across reconnects.
 - First token rejection is handled silently by the crate; a `Disconnected`
   with `fatal` and auth codes (401/403/4011) means "signed out, show login".
 - 4014 with `close_reason` starting `CONNECTION_LIMIT:` = too many agents on
   the account; not fatal, reconnect with jitter and show a hint.
-- Keepalive, backoff, drain are handled by the crate.
+- A `drain` with reason `replaced` is a take-over of the whole connection:
+  no redial (vetoed by `Identity::apply`), close at once
+  (`close_immediate`), tunnel `Closed` (not fatal) with a hint.
+- Keepalive, backoff, drain are handled by the crate. `Redial` events are
+  logged; they add nothing the `Backoff` state lacks.
 
 ### App envelope (stream 0 `app` messages)
 
@@ -96,19 +110,31 @@ Every message is `{"mcpwarp":{"v":1,"op":"<op>", ...}}`.
 
 | op | dir | payload |
 |---|---|---|
-| `register` | out | `services:[{name, kind:"stdio"\|"http"}]` (≤100) |
+| `register` | out | `services:[{name, kind:"stdio"\|"http"}]`, exactly one service |
 | `registered` | in | `services:[{name,id,url,created}]`, `errors:[{name,code,message,id?}]` |
-| `unregister` | out | `services:[{name}]` |
+| `unregister` | out | `services:[{name}]`, exactly one service |
 | `unregistered` | in | `services:[{name,id}]` |
 | `disable` | in | `{id, reason}` — dashboard disabled it; stop serving, keep config |
 | `enable` | in | `{id, name}` — resume and re-register |
-| `error` | in | `{code, message}`; `UNSUPPORTED_VERSION` is fatal; `OVERLOADED` → pause sends ~1 s |
+| `conflict` | in | `{id, name, reason}` — another connection took this name; that server stops and is never re-registered by itself |
+| `error` | in | `{code, message}`; `UNSUPPORTED_VERSION` is fatal; `OVERLOADED` → each session re-sends its outstanding message after 1 s |
 
-Per-service error codes: `INVALID_NAME`, `USERNAME_REQUIRED` (user must pick a
-username on the dashboard once), `SERVER_DISABLED`, `QUOTA_EXCEEDED` (link to
-`{web}/settings`), `CONFLICT`, `INTERNAL`. Message-level: `BAD_REQUEST`,
-`UNSUPPORTED_VERSION`, `UNKNOWN_OP`, `TOO_MANY_SERVICES`, `OVERLOADED`,
-`CONNECTION_LIMIT`.
+The crate encodes and decodes all of this (`ws_mixer_mcpwarp::session`,
+`decode_envelope`, `encode_unregister`); the engine never builds a
+`register`. Per-service error codes (`RegisterErrorCode`, MCPWARP.md §2.5):
+transient ones (`INTERNAL`, `NO_RESPONDERS`, `TIMEOUT`, `ABORTED`,
+`CONNECTION_LOST`, `MALFORMED_REPLY`, `UNAVAILABLE`, `SERVICE_ERROR`) are
+retried by the session on the same connection after `1 s, 2 s, 4 s … 30 s`
+and never shown as rejected; `SERVER_DISABLED` is the dashboard pause;
+everything else, unknown codes included, is a refusal (`Rejected`):
+`INVALID_NAME`, `USERNAME_REQUIRED` (user must pick a username on the
+dashboard once), `QUOTA_EXCEEDED` (link to `{web}/settings`), `CONFLICT`,
+the RPC pass-throughs. A per-service `conflict` shows as `Rejected` with
+code `TAKEN_OVER`; only that server's own `server_retry` (also while
+offline: the next welcome registers it), resume or re-add takes the name
+back. The retry of rejected servers on window focus skips it (§3.3, no
+ping-pong). Message-level: `BAD_REQUEST`, `UNSUPPORTED_VERSION`,
+`UNKNOWN_OP`, `TOO_MANY_SERVICES`, `OVERLOADED`, `CONNECTION_LIMIT`.
 
 Name rule `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`, 1–30 chars, unique per account.
 Public URL is `https://<name>-<username>.tunnel.mcpwarp.io/mcp` but the app
@@ -118,21 +144,32 @@ must display the `url` returned in `registered`, never build it.
 
 Each public MCP request becomes one server-opened `ws_mixer::Stream`:
 raw HTTP/1.1 request bytes, then half-close; the agent writes a raw HTTP/1.1
-response and half-closes. Streams carry no metadata: route by the `Host`
-header against the hostnames of registered `url`s. Unknown host → 404,
-disabled → 503, a server that runs here but isn't listening (a web
-server child down, PHASE3.md §10) → 503 with `Retry-After`, no target →
-502. Forward to the local target with hop-by-hop
-headers stripped, `Host` rewritten to the target, no response-body deadline
-(SSE must stream), compression off. Inbound path equal to the public URL path
-(`/mcp`) maps to the target's path; otherwise pass the path through.
-While waiting for response headers and while streaming the response, the
-relay waits on the stream's close notification (`closed()`: reset or
-connection loss, never a half-close) and on it drops the local request at
-once.
-Timeouts: 5 s connect, 30 s response headers. Use `hyper` 1.x for the local
-HTTP client and a small hand-rolled HTTP/1.1 head parser (`httparse`) on the
-stream side.
+response and half-closes. Each stream goes to
+`ws_mixer_mcpwarp::bridge::serve_stream` with one `Host`-dispatching
+handler (`relay::Dispatch`); the SDK owns the HTTP side: 64 KiB / 10 s
+head limits, only `/mcp` is served (any other path `404
+{"error":"not_found"}`, never passed through), the body is buffered up to
+4 MiB (`413` above), responses stream chunk by chunk (SSE), and a reset
+or lost connection (never a half-close) drops the handler and its local
+request at once. Streams carry no metadata: route by the `Host` header
+against the hostnames of registered `url`s; `Host` is the security
+boundary. Unknown host → `404 {"error":"not_found"}`, paused here or
+disabled on the dashboard → `503 {"error":"service disabled"}`, a server
+that runs here but isn't listening (a web server child down, PHASE3.md
+§10) → 503 with `Retry-After` and a fixed public reason, no target → 502.
+Otherwise the request goes to the server's cached
+`ws_mixer_mcpwarp::bridge::Target` (one per server and local URL, rebuilt
+when the URL changes): `/mcp` maps onto the target's whole path, the
+inbound query is appended after the target's own, `Host` becomes the
+target's, `x-forwarded-host`/`x-forwarded-proto` carry the public ones,
+compression off, no response-body deadline. 30 s for response headers
+(`504`), unreachable `502`; both are the SDK's byte-exact replies.
+Known deviation from MCPWARP.md §4.4, caused by the crate: the SDK reads
+the body before the handler runs and its state callback can't tell hosts
+apart, so the unknown-host `404` and the disabled/down `503`s come after
+the body is read and capped (a paused host sent more than 4 MiB gets
+`413`, not `503`; a refused body is read, not discarded unread). See
+PHASE4-TRANSPORT.md §2.
 
 ## Local model
 
@@ -283,5 +320,7 @@ by hand; the public path still goes only through the relay's exact
 - Never commit. The user commits.
 - Never read or import from `../mcpwarp-tui-cli`.
 - Protocol questions: read `../mcpwarp-saas/docs/planning/` and
-  `../ws-mixer-spec/docs/`, and `../ws-mixer-rust/src` for the crate API.
+  `../ws-mixer-spec/docs/` (`MCPWARP.md` for the mcpwarp layer), and
+  `../ws-mixer-rust/src` and `../ws-mixer-rust/ws-mixer-mcpwarp/src` for
+  the crate APIs.
 - No background processes left running; bound anything you spawn.

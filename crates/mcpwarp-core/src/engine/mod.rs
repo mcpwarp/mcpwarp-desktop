@@ -1,45 +1,63 @@
 //! The tunnel state machine. One task owns the ws-mixer client and its
-//! event receiver, applies the mcpwarp app protocol to per-server state,
+//! event receiver, runs one mcpwarp registration session per server on it,
 //! hands server-opened streams to the relay, and publishes snapshots.
 
 mod state;
 mod transport;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mcpwarp_proto::{self as proto, Op, ServiceErrorCode, ServiceRef};
-use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use url::Url;
-use ws_mixer::{AppMessage, ConnId, Connected, DisconnectReason, Event, SendAppError};
+use ws_mixer::{AppMessage, ConnId, Connected, DisconnectReason, DrainNotice, DrainReason, Event};
+use ws_mixer_mcpwarp::session::{
+    Command, ErrorOrigin, ExposeState, Session, SessionEvent, TAKEN_OVER_MESSAGE, TimerId,
+    UNREGISTER_BUDGET,
+};
+use ws_mixer_mcpwarp::{
+    AppErrorCode, InboundEnvelope, McpwarpErrorCode, RegisterErrorCode, decode_envelope,
+    encode_unregister,
+};
 
 pub use state::{
-    EngineSnapshot, ServerState, ServerView, TunnelHint, TunnelState, classify_disconnect,
+    EngineSnapshot, ServerState, ServerView, TAKEN_OVER, TunnelHint, TunnelState,
+    classify_disconnect,
 };
-pub use transport::{AppSender, BoxFuture, Connector, EventSource, TunnelClient, WsMixerConnector};
+pub use transport::{
+    AppSender, BoxFuture, Connector, EventSource, INTEGRATION, TunnelClient, WsMixerConnector,
+};
 
 use crate::config::{ConfigError, ServerConfig, Transport};
 use crate::logs::{LogBook, LogLine};
 use crate::processes::{ProcessManager, ProcessState, Reach, RunSpec};
-use crate::relay::{Relay, RelayConfig, Route, RouteDown, RouteTable, route_key};
+use crate::relay::{Off, Relay, RelayConfig, Route, RouteDown, RouteTable, route_host};
 
 /// Why a process-backed server can't run when there is no manager.
 const NO_PROCESSES: &str = "Local commands can't run here.";
 
-/// How long sends pause after an `OVERLOADED` error.
-pub const OVERLOAD_PAUSE: Duration = Duration::from_secs(1);
-/// How often a transient per-service rejection (`INTERNAL` or a code this
-/// app does not know) is retried while connected before it sticks.
-pub const REGISTER_RETRIES: u32 = 3;
-/// Delay before the first such retry; it doubles with each one.
-pub const REGISTER_RETRY_BASE: Duration = Duration::from_secs(1);
 /// The close reason the tunnel sees when the user stops all traffic. Starts
 /// with a stable token, as WIRE.md §2.8 asks of application closes.
 pub const STOPPED_REASON: &str = "CLIENT_STOPPED: traffic stopped by the user";
+
+/// How long [`EngineHandle::shutdown`] gives the graceful close, after the
+/// unregister wait (`UNREGISTER_BUDGET`, 2 s).
+pub const SHUTDOWN_CLOSE_BUDGET: Duration = Duration::from_millis(2500);
+
+/// The longest [`EngineHandle::shutdown`] takes: the unregister wait plus
+/// the close. Callers that bound it should allow at least this.
+pub const SHUTDOWN_BUDGET: Duration = UNREGISTER_BUDGET.saturating_add(SHUTDOWN_CLOSE_BUDGET);
+
+/// What the status bar says after another copy of mcpwarp took the whole
+/// connection over (`drain` with reason `replaced`).
+pub const TAKEN_OVER_HINT: &str =
+    "Another copy of mcpwarp on your account took over. Reconnect to bring your servers back here.";
+
+/// The message of a server another connection took the name of.
+const TAKEN_OVER_DETAIL: &str = "Another copy of mcpwarp on your account put a server with this name online, so it runs there now.";
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -121,10 +139,9 @@ impl EngineHandle {
             tunnel,
             traffic_stopped: opts.traffic_stopped,
             servers,
-            outbox: VecDeque::new(),
-            paused_until: None,
-            resend_after_pause: false,
-            unacked_unregisters: BTreeSet::new(),
+            closing: Vec::new(),
+            timers: Vec::new(),
+            next_svc: 0,
             relay,
             relays: JoinSet::new(),
             routes: routes.clone(),
@@ -163,9 +180,10 @@ impl EngineHandle {
         self.call(Cmd::Stop).await
     }
 
-    /// For app exit: unregisters every enabled server, then closes the
-    /// tunnel and returns only once the close has finished. Callers bound
-    /// it with a timeout; servers stay configured. Final: a later
+    /// For app exit: unregisters every registered server, waits for the
+    /// tunnel to confirm (at most `UNREGISTER_BUDGET`), then closes the
+    /// tunnel (at most [`SHUTDOWN_CLOSE_BUDGET`]); [`SHUTDOWN_BUDGET`] in
+    /// all. Servers stay configured. Final: a later
     /// [`start`](Self::start) is ignored.
     pub async fn shutdown(&self) -> Result<(), EngineError> {
         self.call(Cmd::Shutdown).await
@@ -194,15 +212,17 @@ impl EngineHandle {
         self.call(|tx| Cmd::SetEnabled(name, enabled, tx)).await?
     }
 
-    /// Registers a rejected server again, e.g. after the user fixed the
-    /// cause on the dashboard. A no-op unless it is rejected and the tunnel
-    /// is connected.
+    /// Registers a rejected (or taken over) server again, e.g. after the
+    /// user fixed the cause on the dashboard. A no-op unless it is
+    /// rejected; while disconnected it waits for the next welcome.
     pub async fn retry(&self, name: &str) -> Result<(), EngineError> {
         let name = name.to_owned();
         self.call(|tx| Cmd::Retry(Some(name), tx)).await?
     }
 
-    /// [`retry`](Self::retry) for every rejected server, in one batch.
+    /// [`retry`](Self::retry) for every rejected server, except ones taken
+    /// over by another connection: only a per-server retry, resume or
+    /// re-add takes those back. A no-op while disconnected.
     pub async fn retry_rejected(&self) -> Result<(), EngineError> {
         self.call(|tx| Cmd::Retry(None, tx)).await?
     }
@@ -288,15 +308,20 @@ fn initial_state(cfg: &ServerConfig) -> ServerState {
     }
 }
 
+/// One registration session and the id its timers are keyed on.
+struct Svc {
+    id: u64,
+    session: Session,
+}
+
 struct Entry {
     cfg: ServerConfig,
     state: ServerState,
-    /// Server id from `registered`, or from a `SERVER_DISABLED` rejection.
-    remote_id: Option<String>,
-    /// Transient rejections retried since the last `Connected`.
-    retries: u32,
-    /// When the next retry of a transient rejection is due.
-    retry_at: Option<Instant>,
+    /// Its registration on the current client, if it wants one.
+    session: Option<Svc>,
+    /// Another connection took this name (MCPWARP.md §3.3). Sticky: nothing
+    /// registers it again until the user retries, resumes or re-adds it.
+    taken_over: bool,
     /// How a process-backed server's child is reached: its bridge, or the
     /// web server it runs (down while that isn't listening).
     local: Option<Reach>,
@@ -307,9 +332,8 @@ impl Entry {
         Self {
             cfg,
             state,
-            remote_id: None,
-            retries: 0,
-            retry_at: None,
+            session: None,
+            taken_over: false,
             local: None,
         }
     }
@@ -342,12 +366,24 @@ impl Entry {
         self.cfg.enabled && !matches!(self.state, ServerState::Failed { .. })
     }
 
-    fn service_ref(&self) -> ServiceRef {
-        ServiceRef {
-            name: self.cfg.name.clone(),
-            kind: Some(self.cfg.target.kind()),
-        }
+    /// Whether it should have a session on the current client.
+    fn wants_session(&self) -> bool {
+        self.wants_registration() && !self.taken_over
     }
+
+    fn rejected(&self) -> bool {
+        matches!(self.state, ServerState::Rejected { .. })
+    }
+}
+
+/// How a client is closed.
+#[derive(Copy, Clone)]
+enum CloseKind {
+    Graceful,
+    /// The kill switch: no drain.
+    Stopped,
+    /// The connection was taken over: `error{NO_ERROR}` + 1000 at once.
+    TakenOver,
 }
 
 struct Engine {
@@ -362,15 +398,12 @@ struct Engine {
     /// The kill switch: while set, `Start` is ignored.
     traffic_stopped: bool,
     servers: Vec<Entry>,
-    /// App messages waiting for the overload pause to end. Never kept
-    /// across a reconnect: every `Connected` re-registers from scratch.
-    outbox: VecDeque<Value>,
-    paused_until: Option<Instant>,
-    resend_after_pause: bool,
-    /// Names sent in an `unregister` on this connection that no
-    /// `unregistered` has confirmed; re-sent when an overload pause ends,
-    /// since the tunnel may have dropped that message.
-    unacked_unregisters: BTreeSet<String>,
+    /// Sessions of paused or removed servers, waiting for `unregistered`
+    /// (or their budget) before they are dropped.
+    closing: Vec<Svc>,
+    /// Session timers: (session id, timer, when).
+    timers: Vec<(u64, TimerId, Instant)>,
+    next_svc: u64,
     relay: Relay,
     /// One task per server-opened stream, so stopping traffic can abort
     /// requests in flight instead of letting them finish.
@@ -400,26 +433,16 @@ async fn next_event(events: &mut Option<Box<dyn EventSource>>) -> Option<Event> 
     }
 }
 
-fn unregister_msg(names: Vec<String>) -> Value {
-    proto::encode(Op::Unregister {
-        services: names
-            .into_iter()
-            .map(|name| ServiceRef { name, kind: None })
-            .collect(),
-    })
-}
-
-/// Closes `client`, refusing streams that arrive meanwhile. `now` skips the
-/// drain.
+/// Closes `client`, refusing streams that arrive meanwhile.
 async fn close_gracefully(
     client: Arc<dyn AppSender>,
     events: Option<Box<dyn EventSource>>,
-    now: bool,
+    kind: CloseKind,
 ) {
-    let close = if now {
-        client.close_now(STOPPED_REASON)
-    } else {
-        client.close()
+    let close = match kind {
+        CloseKind::Graceful => client.close(),
+        CloseKind::Stopped => client.close_now(STOPPED_REASON),
+        CloseKind::TakenOver => client.close_immediate(TAKEN_OVER_MESSAGE),
     };
     tokio::pin!(close);
     if let Some(mut events) = events {
@@ -451,7 +474,7 @@ impl Engine {
         }
         self.publish();
         loop {
-            let next_retry = self.servers.iter().filter_map(|s| s.retry_at).min();
+            let next_timer = self.next_timer();
             tokio::select! {
                 alive = proc_changed(&mut self.proc_states) => if !alive { self.proc_states = None },
                 alive = proc_changed(&mut self.proc_targets) => {
@@ -470,8 +493,7 @@ impl Engine {
                     Some(ev) => self.on_event(ev).await,
                     None => self.on_client_finished(),
                 },
-                _ = wake_at(self.paused_until) => self.on_pause_end().await,
-                _ = wake_at(next_retry) => self.on_retry_due().await,
+                _ = wake_at(next_timer) => self.fire_timers().await,
                 Some(r) = self.relays.join_next(), if !self.relays.is_empty() => {
                     if let Err(e) = r
                         && e.is_panic()
@@ -520,6 +542,7 @@ impl Engine {
                         Ok((client, events)) => {
                             self.client = Some(client);
                             self.events = Some(events);
+                            self.relay.set_taken_over(false);
                             self.tunnel = TunnelState::Dialing;
                         }
                         Err(e) => {
@@ -545,7 +568,7 @@ impl Engine {
                     tracing::info!("stopping all traffic");
                     self.traffic_stopped = true;
                     self.relays.abort_all();
-                    self.release_client(true);
+                    self.release_client(CloseKind::Stopped);
                 } else if !stopped && self.traffic_stopped {
                     tracing::info!("traffic allowed again");
                     self.traffic_stopped = false;
@@ -558,21 +581,24 @@ impl Engine {
             }
             Cmd::Shutdown(reply) => {
                 self.shut_down = true;
-                let client = self.client.take();
-                let events = self.events.take();
-                if let Some(client) = client {
-                    let names: Vec<String> = self
-                        .servers
-                        .iter()
-                        .filter(|s| s.wants_registration())
-                        .map(|s| s.cfg.name.clone())
-                        .collect();
-                    if self.connected() && !names.is_empty() {
-                        // Best effort: the connection may already be gone.
-                        let _ = client.send_app(unregister_msg(names)).await;
+                if self.client.is_some() {
+                    if self.connected() {
+                        self.unregister_all().await;
                     }
-                    self.shutdown_client();
-                    close_gracefully(client, events, false).await;
+                    let client = self.client.take();
+                    let events = self.events.take();
+                    self.forget_client();
+                    if let Some(client) = client {
+                        let close = close_gracefully(client, events, CloseKind::Graceful);
+                        // Past the budget the close is dropped, and with it
+                        // the event receiver, which closes the client.
+                        if tokio::time::timeout(SHUTDOWN_CLOSE_BUDGET, close)
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!("tunnel did not close gracefully in time");
+                        }
+                    }
                 }
                 self.tunnel = self.resting();
                 self.publish();
@@ -731,10 +757,8 @@ impl Engine {
         }
         // A different spec: `ensure` replaces the child, once.
         self.ensure_process(idx).await;
-        let entry = &self.servers[idx];
-        if was_failed && entry.wants_registration() {
-            let r = entry.service_ref();
-            self.send_register(vec![r]).await;
+        if was_failed {
+            self.start_session(idx).await;
         }
         Ok(true)
     }
@@ -745,21 +769,31 @@ impl Engine {
         {
             return Err(EngineError::NotFound(name.to_owned()));
         }
-        if !self.connected() {
-            return Ok(());
-        }
-        let mut refs = Vec::new();
-        for s in &mut self.servers {
-            let picked = name.is_none_or(|n| s.cfg.name == n);
-            if picked && s.wants_registration() && matches!(s.state, ServerState::Rejected { .. }) {
-                s.state = ServerState::Pending;
-                s.retries = 0;
-                s.retry_at = None;
-                self.logs.push(&s.cfg.name, "Trying again");
-                refs.push(s.service_ref());
+        for idx in 0..self.servers.len() {
+            let s = &mut self.servers[idx];
+            if !s.wants_registration() || !s.rejected() {
+                continue;
+            }
+            match name {
+                // Only the user's own Try again takes a name back from
+                // another connection (MCPWARP.md §3.3: no ping-pong). While
+                // disconnected, the next welcome registers it.
+                Some(n) if s.cfg.name == n => {
+                    s.taken_over = false;
+                    self.logs.push(&s.cfg.name, "Trying again");
+                    if self.current.is_some() {
+                        self.start_session(idx).await;
+                    } else {
+                        s.state = ServerState::Pending;
+                    }
+                }
+                None if !s.taken_over && self.current.is_some() => {
+                    self.logs.push(&s.cfg.name, "Trying again");
+                    self.start_session(idx).await;
+                }
+                _ => {}
             }
         }
-        self.send_register(refs).await;
         Ok(())
     }
 
@@ -774,11 +808,7 @@ impl Engine {
         self.servers.push(entry);
         let idx = self.servers.len() - 1;
         self.ensure_process(idx).await;
-        let entry = &self.servers[idx];
-        let register = entry.wants_registration().then(|| entry.service_ref());
-        if let Some(r) = register {
-            self.send_register(vec![r]).await;
-        }
+        self.start_session(idx).await;
         Ok(())
     }
 
@@ -787,11 +817,12 @@ impl Engine {
             .find(name)
             .ok_or_else(|| EngineError::NotFound(name.to_owned()))?;
         self.stop_process(idx);
-        let entry = self.servers.remove(idx);
+        let mut entry = self.servers.remove(idx);
         self.routes.remove_server(name);
+        self.relay.forget(name);
         self.logs.clear(name);
-        if entry.cfg.enabled {
-            self.send_unregister(vec![name.to_owned()]).await;
+        if let Some(svc) = entry.session.take() {
+            self.close_session(svc).await;
         }
         Ok(())
     }
@@ -805,36 +836,354 @@ impl Engine {
             return Ok(());
         }
         entry.cfg.enabled = enabled;
+        entry.taken_over = false;
         if enabled {
             entry.state = initial_state(&entry.cfg);
             self.logs.push(name, "Resumed");
             self.ensure_process(idx).await;
-            if self.servers[idx].wants_registration() {
-                let r = self.servers[idx].service_ref();
-                self.send_register(vec![r]).await;
-            }
+            self.start_session(idx).await;
         } else {
             entry.state = ServerState::DisabledLocal;
-            entry.retry_at = None;
-            self.routes.update_server(name, |r| r.enabled = false);
+            let session = entry.session.take();
+            self.routes
+                .update_server(name, |r| r.off = Some(Off::Paused));
             self.logs.push(name, "Paused");
             self.stop_process(idx);
-            self.send_unregister(vec![name.to_owned()]).await;
+            if let Some(svc) = session {
+                self.close_session(svc).await;
+            }
         }
         Ok(())
     }
 
+    // --- sessions ------------------------------------------------------------
+
+    /// Gives server `idx` a fresh session and, while connected, registers it
+    /// on the current connection. A no-op unless it wants one.
+    async fn start_session(&mut self, idx: usize) {
+        let Some(id) = self.new_session(idx) else {
+            return;
+        };
+        if let Some(conn) = self.current {
+            if let Some(s) = self.session_mut(id) {
+                s.on_welcome(conn);
+            }
+            self.drive(id).await;
+        }
+    }
+
+    /// A fresh session for server `idx`, not yet welcomed; `None` unless it
+    /// wants one.
+    fn new_session(&mut self, idx: usize) -> Option<u64> {
+        let entry = &mut self.servers[idx];
+        // A target this app can't run has no kind; it is `Failed` anyway.
+        let kind = entry.cfg.target.kind()?;
+        if !entry.wants_session() {
+            return None;
+        }
+        let id = self.next_svc;
+        self.next_svc += 1;
+        if let Some(old) = entry.session.replace(Svc {
+            id,
+            session: Session::new(entry.cfg.name.clone(), kind),
+        }) {
+            self.timers.retain(|(s, ..)| *s != old.id);
+        }
+        if !matches!(entry.state, ServerState::DisabledRemote { .. }) {
+            entry.state = ServerState::Pending;
+        }
+        Some(id)
+    }
+
+    /// Starts `svc`'s close (`unregister` if it registered on the live
+    /// connection) and keeps it until it is done.
+    async fn close_session(&mut self, mut svc: Svc) {
+        svc.session.close();
+        let id = svc.id;
+        self.closing.push(svc);
+        self.drive(id).await;
+    }
+
+    /// Ids of every session, live ones in config order, then closing ones.
+    fn session_ids(&self) -> Vec<u64> {
+        self.servers
+            .iter()
+            .filter_map(|e| e.session.as_ref())
+            .chain(&self.closing)
+            .map(|s| s.id)
+            .collect()
+    }
+
+    fn session_mut(&mut self, id: u64) -> Option<&mut Session> {
+        self.servers
+            .iter_mut()
+            .filter_map(|e| e.session.as_mut())
+            .chain(self.closing.iter_mut())
+            .find(|s| s.id == id)
+            .map(|s| &mut s.session)
+    }
+
+    /// The server whose live session is `id`.
+    fn owner(&self, id: u64) -> Option<usize> {
+        self.servers
+            .iter()
+            .position(|e| e.session.as_ref().is_some_and(|s| s.id == id))
+    }
+
+    /// Feeds `input` to every session, then runs what each one queued.
+    async fn each_session(&mut self, input: impl Fn(&mut Session)) {
+        for id in self.session_ids() {
+            if let Some(s) = self.session_mut(id) {
+                input(s);
+            }
+            self.drive(id).await;
+        }
+    }
+
+    /// Runs session `id`'s commands until it has none left.
+    async fn drive(&mut self, id: u64) {
+        while let Some(cmd) = self.session_mut(id).and_then(Session::poll_command) {
+            match cmd {
+                Command::SendApp { body, op } => {
+                    let sent = match &self.client {
+                        Some(c) => c.send_app(body).await,
+                        None => Err(ws_mixer::SendAppError::Closed),
+                    };
+                    if let Err(e) = sent {
+                        tracing::debug!(error = %e, ?op, "could not send app message");
+                        if let Some(s) = self.session_mut(id) {
+                            s.on_send_failed(op);
+                        }
+                    }
+                }
+                Command::StartTimer { id: timer, delay } => {
+                    self.timers.retain(|(s, t, _)| !(*s == id && *t == timer));
+                    self.timers.push((id, timer, Instant::now() + delay));
+                }
+                Command::CancelTimer(timer) => {
+                    self.timers.retain(|(s, t, _)| !(*s == id && *t == timer));
+                }
+                Command::Emit(ev) => self.on_session_event(id, ev),
+                Command::Fatal(e) => match (self.owner(id), e.code) {
+                    (Some(idx), McpwarpErrorCode::Register(code)) => {
+                        self.reject(idx, code, e.message);
+                    }
+                    // `UNSUPPORTED_VERSION` closes the tunnel in `on_app`.
+                    _ => self.drop_session(id),
+                },
+                Command::CloseImmediate { .. } => match self.owner(id) {
+                    Some(idx) => self.taken_over(idx),
+                    None => self.drop_session(id),
+                },
+                Command::CloseGraceful => self.drop_session(id),
+                other => tracing::debug!(?other, "ignoring unknown session command"),
+            }
+        }
+    }
+
+    fn on_session_event(&mut self, id: u64, ev: SessionEvent) {
+        let Some(idx) = self.owner(id) else {
+            return;
+        };
+        let name = self.servers[idx].cfg.name.clone();
+        match ev {
+            SessionEvent::State(ExposeState::Connecting | ExposeState::Registering) => {
+                let entry = &mut self.servers[idx];
+                if matches!(entry.state, ServerState::Active { .. }) {
+                    entry.state = ServerState::Pending;
+                }
+            }
+            SessionEvent::Registered(reg) => {
+                let entry = &mut self.servers[idx];
+                entry.state = ServerState::Active {
+                    id: reg.server_id,
+                    url: reg.url.clone(),
+                };
+                match route_host(&reg.url) {
+                    Some(host) => {
+                        self.routes.set_server(
+                            host,
+                            Route {
+                                name: name.clone(),
+                                target: entry.local_target(),
+                                off: None,
+                                down: entry.local_down(),
+                            },
+                        );
+                        self.logs.push(&name, format!("Online at {}", reg.url));
+                    }
+                    None => {
+                        self.routes.remove_server(&name);
+                        tracing::warn!(name, url = reg.url, "registered without a usable url");
+                        self.logs.push(
+                            &name,
+                            "Registered, but the tunnel sent no usable public URL",
+                        );
+                    }
+                }
+            }
+            SessionEvent::Disabled { reason, .. } => {
+                // "disabled" is the spec's default: no reason given.
+                let reason = if reason == "disabled" {
+                    String::new()
+                } else {
+                    reason
+                };
+                self.servers[idx].state = ServerState::DisabledRemote { reason };
+                self.routes
+                    .update_server(&name, |r| r.off = Some(Off::Dashboard));
+                self.logs.push(&name, "Disabled on the dashboard");
+            }
+            SessionEvent::Enabled { .. } => {
+                self.servers[idx].state = ServerState::Pending;
+                self.logs.push(&name, "Enabled on the dashboard");
+            }
+            SessionEvent::Retry { info, .. } => {
+                self.servers[idx].state = ServerState::Pending;
+                let why = info
+                    .reason
+                    .strip_prefix("register failed: ")
+                    .unwrap_or(&info.reason);
+                tracing::warn!(name, why, delay = ?info.delay, "registration failed for now; retrying");
+                self.logs.push(
+                    &name,
+                    format!(
+                        "Could not go online ({why}); retrying in {} s",
+                        info.delay.as_secs_f64().ceil() as u64
+                    ),
+                );
+            }
+            SessionEvent::Error { error, origin } => match (origin, error.code) {
+                // Refused after an earlier registration: nothing retries it.
+                (ErrorOrigin::RegisterRefusal, McpwarpErrorCode::Register(code)) => {
+                    self.reject(idx, code, error.message);
+                }
+                (_, code) => {
+                    tracing::debug!(name, %code, message = error.message, "session error");
+                }
+            },
+            SessionEvent::Conflict(c) => {
+                tracing::warn!(name, reason = c.reason, "taken over by another connection");
+            }
+            other => tracing::debug!(name, ?other, "session event"),
+        }
+    }
+
+    /// The tunnel refused server `idx`: its session ends, its route goes.
+    fn reject(&mut self, idx: usize, code: RegisterErrorCode, message: String) {
+        let line = if message.is_empty() {
+            format!("Rejected: {code}")
+        } else {
+            format!("Rejected: {message}")
+        };
+        self.end_registration(idx, code, message, line);
+    }
+
+    /// Another connection took server `idx`'s name; the others stay up.
+    fn taken_over(&mut self, idx: usize) {
+        self.end_registration(
+            idx,
+            RegisterErrorCode::Other(TAKEN_OVER.into()),
+            TAKEN_OVER_DETAIL.into(),
+            format!("Taken over: {TAKEN_OVER_DETAIL}"),
+        );
+        self.servers[idx].taken_over = true;
+    }
+
+    fn end_registration(
+        &mut self,
+        idx: usize,
+        code: RegisterErrorCode,
+        message: String,
+        line: String,
+    ) {
+        let entry = &mut self.servers[idx];
+        if let Some(svc) = entry.session.take() {
+            self.timers.retain(|(s, ..)| *s != svc.id);
+        }
+        let name = entry.cfg.name.clone();
+        entry.state = ServerState::Rejected { code, message };
+        self.routes.remove_server(&name);
+        self.logs.push(&name, line);
+    }
+
+    fn drop_session(&mut self, id: u64) {
+        self.closing.retain(|s| s.id != id);
+        if let Some(idx) = self.owner(id) {
+            self.servers[idx].session = None;
+        }
+        self.timers.retain(|(s, ..)| *s != id);
+    }
+
+    fn next_timer(&self) -> Option<Instant> {
+        self.timers.iter().map(|(.., at)| *at).min()
+    }
+
+    async fn fire_timers(&mut self) {
+        let now = Instant::now();
+        let mut due: Vec<_> = self
+            .timers
+            .iter()
+            .filter(|(.., at)| *at <= now)
+            .copied()
+            .collect();
+        due.sort_by_key(|(.., at)| *at);
+        self.timers.retain(|(.., at)| *at > now);
+        for (id, timer, _) in due {
+            if let Some(s) = self.session_mut(id) {
+                s.on_timer(timer);
+            }
+            self.drive(id).await;
+        }
+    }
+
+    /// For shutdown: closes every live session, then reads events until
+    /// the tunnel has confirmed every `unregister` or the budget is spent.
+    async fn unregister_all(&mut self) {
+        for idx in 0..self.servers.len() {
+            if let Some(svc) = self.servers[idx].session.take() {
+                self.close_session(svc).await;
+            }
+        }
+        let deadline = Instant::now() + UNREGISTER_BUDGET;
+        while !self.closing.is_empty() {
+            let next_timer = self.next_timer();
+            tokio::select! {
+                ev = next_event(&mut self.events) => match ev {
+                    Some(Event::App(m)) if self.live.contains(&m.conn_id) => {
+                        self.each_session(|s| s.on_app(m.conn_id, &m.body)).await;
+                    }
+                    Some(Event::Stream(s)) => s.refuse(),
+                    Some(Event::Disconnected(r)) => {
+                        if let Some(conn) = r.conn_id {
+                            self.live.remove(&conn);
+                        }
+                        if self.live.is_empty() {
+                            break;
+                        }
+                    }
+                    None => break,
+                    Some(_) => {}
+                },
+                _ = wake_at(next_timer) => self.fire_timers().await,
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+    }
+
+    // --- transport events ----------------------------------------------------
+
     async fn on_event(&mut self, ev: Event) {
         match ev {
             Event::Connected(c) => self.on_connected(c).await,
-            Event::Disconnected(r) => self.on_disconnected(r),
+            Event::Disconnected(r) => self.on_disconnected(r).await,
             Event::App(msg) => self.on_app(msg).await,
             Event::Stream(stream) => {
-                let relay = self.relay.clone();
-                self.relays.spawn(async move { relay.serve(stream).await });
+                self.relays.spawn(self.relay.serve(stream));
             }
-            Event::Drain(d) => {
-                tracing::info!(conn = %d.conn_id, reason = %d.reason, "tunnel connection draining");
+            Event::Drain(d) => self.on_drain(d).await,
+            Event::Redial(r) => {
+                tracing::info!(conn = ?r.conn_id, attempt = r.attempt, delay = ?r.delay, cause = %r.cause, "tunnel redial scheduled");
             }
             other => tracing::debug!(?other, "ignoring unknown tunnel event"),
         }
@@ -845,28 +1194,30 @@ impl Engine {
         self.live.insert(c.conn_id);
         self.current = Some(c.conn_id);
         self.tunnel = TunnelState::Connected;
-        self.outbox.clear();
-        self.paused_until = None;
-        self.resend_after_pause = false;
-        self.unacked_unregisters.clear();
-        let mut refs = Vec::new();
-        for s in &mut self.servers {
-            s.retries = 0;
-            s.retry_at = None;
-            if !s.wants_registration() {
-                continue;
+        for idx in 0..self.servers.len() {
+            if self.servers[idx].session.is_none() {
+                self.new_session(idx);
             }
-            if !matches!(s.state, ServerState::DisabledRemote { .. }) {
-                s.state = ServerState::Pending;
-            }
-            refs.push(s.service_ref());
         }
-        self.send_register(refs).await;
+        let conn = c.conn_id;
+        self.each_session(|s| s.on_welcome(conn)).await;
     }
 
-    fn on_disconnected(&mut self, r: DisconnectReason) {
-        if let Some(id) = r.conn_id {
-            self.live.remove(&id);
+    async fn on_disconnected(&mut self, r: DisconnectReason) {
+        if let Some(conn) = r.conn_id {
+            self.live.remove(&conn);
+            // An older connection ending while the current one is up only
+            // concerns sessions that saw it drained; one created since
+            // (welcomed on the current connection only) never knew it.
+            let older = self
+                .current
+                .is_some_and(|c| c != conn && self.live.contains(&c));
+            self.each_session(|s| {
+                if !older || s.is_superseded(conn) {
+                    s.on_disconnected(conn);
+                }
+            })
+            .await;
         }
         // A replacement may have been welcomed before this one ended.
         let superseded =
@@ -890,7 +1241,6 @@ impl Engine {
         tracing::info!(conn = ?r.conn_id, fatal = r.fatal, retry_in = ?r.retry_in, reason = %r, "tunnel disconnected");
         if self.live.is_empty() {
             self.current = None;
-            self.outbox.clear();
             for s in &mut self.servers {
                 if matches!(s.state, ServerState::Active { .. }) {
                     s.state = ServerState::Pending;
@@ -900,13 +1250,42 @@ impl Engine {
         self.tunnel = classify_disconnect(&r);
     }
 
+    async fn on_drain(&mut self, d: DrainNotice) {
+        tracing::info!(conn = %d.conn_id, reason = %d.reason, "tunnel connection draining");
+        if d.reason == DrainReason::Replaced {
+            // One that already ended takes nothing over.
+            if self.live.contains(&d.conn_id) {
+                self.take_over_connection();
+            }
+            return;
+        }
+        let (conn, reason) = (d.conn_id, d.reason);
+        self.each_session(|s| {
+            s.on_drain(conn, reason);
+        })
+        .await;
+    }
+
+    /// The whole connection was taken over (`drain` with reason `replaced`,
+    /// MCPWARP.md §3.3): no redial (vetoed by `Identity::apply`), close at
+    /// once, every session ends. Reconnect is the user's call.
+    fn take_over_connection(&mut self) {
+        tracing::warn!("tunnel connection taken over by another agent");
+        self.relay.set_taken_over(true);
+        self.release_client(CloseKind::TakenOver);
+        self.tunnel = TunnelState::Closed {
+            fatal: false,
+            hint: Some(TunnelHint::Error {
+                message: TAKEN_OVER_HINT.into(),
+            }),
+        };
+    }
+
     fn on_client_finished(&mut self) {
         tracing::info!("tunnel client finished");
         self.client = None;
         self.events = None;
-        self.live.clear();
-        self.current = None;
-        self.outbox.clear();
+        self.forget_client();
         if matches!(
             self.tunnel,
             TunnelState::Connected | TunnelState::Dialing | TunnelState::Backoff { .. }
@@ -922,22 +1301,27 @@ impl Engine {
     /// event receiver is drained meanwhile so new streams are refused
     /// rather than left waiting.
     fn shutdown_client(&mut self) {
-        self.release_client(false);
+        self.release_client(CloseKind::Graceful);
     }
 
-    /// [`shutdown_client`](Self::shutdown_client); `now` closes without a
-    /// drain, so open streams fail at once.
-    fn release_client(&mut self, now: bool) {
+    fn release_client(&mut self, kind: CloseKind) {
         let client = self.client.take();
         let events = self.events.take();
         if let Some(client) = client {
-            tokio::spawn(close_gracefully(client, events, now));
+            tokio::spawn(close_gracefully(client, events, kind));
         }
+        self.forget_client();
+    }
+
+    /// Everything tied to the client that just went: connections, sessions
+    /// and their timers. The next client starts every server afresh.
+    fn forget_client(&mut self) {
         self.live.clear();
         self.current = None;
-        self.outbox.clear();
-        self.paused_until = None;
+        self.closing.clear();
+        self.timers.clear();
         for s in &mut self.servers {
+            s.session = None;
             if matches!(s.state, ServerState::Active { .. }) {
                 s.state = ServerState::Pending;
             }
@@ -949,9 +1333,9 @@ impl Engine {
             tracing::debug!(conn = %msg.conn_id, "ignoring app message from a closed connection");
             return;
         }
-        let op = match proto::decode(&msg.body) {
-            Ok(op) => op,
-            Err(proto::DecodeError::NotMcpwarp) => {
+        let env = match decode_envelope(&msg.body) {
+            Ok(Some(env)) => env,
+            Ok(None) => {
                 tracing::debug!("ignoring non-mcpwarp app message");
                 return;
             }
@@ -960,285 +1344,78 @@ impl Engine {
                 return;
             }
         };
-        match op {
-            Op::Registered { services, errors } => {
-                let mut stale = Vec::new();
-                for s in services {
-                    let Some(idx) = self.find(&s.name) else {
-                        stale.push(s.name);
-                        continue;
-                    };
-                    let entry = &mut self.servers[idx];
-                    if !entry.cfg.enabled {
-                        stale.push(s.name);
-                        continue;
-                    }
-                    let url = s.url.unwrap_or_default();
-                    entry.remote_id = Some(s.id.clone());
-                    entry.retries = 0;
-                    entry.retry_at = None;
-                    entry.state = ServerState::Active {
-                        id: s.id,
-                        url: url.clone(),
-                    };
-                    match route_key(&url) {
-                        Some((host, public_path)) => {
-                            self.routes.set_server(
-                                host,
-                                Route {
-                                    name: s.name.clone(),
-                                    public_path,
-                                    target: entry.local_target(),
-                                    enabled: true,
-                                    down: entry.local_down(),
-                                },
-                            );
-                            self.logs.push(&s.name, format!("Online at {url}"));
-                        }
-                        None => {
-                            self.routes.remove_server(&s.name);
-                            tracing::warn!(name = s.name, url, "registered without a usable url");
-                            self.logs
-                                .push(&s.name, "Registered, but the tunnel sent no public URL");
-                        }
-                    }
-                }
-                let connected = self.connected();
-                for e in errors {
-                    let Some(idx) = self.find(&e.name) else {
-                        continue;
-                    };
-                    let entry = &mut self.servers[idx];
-                    let transient = matches!(
-                        e.code,
-                        ServiceErrorCode::Internal | ServiceErrorCode::Other(_)
-                    );
-                    if e.code == ServiceErrorCode::ServerDisabled {
-                        if e.id.is_some() {
-                            entry.remote_id = e.id;
-                        }
-                        entry.state = ServerState::DisabledRemote {
-                            reason: e.message.clone(),
-                        };
-                        self.routes.update_server(&e.name, |r| r.enabled = false);
-                        self.logs.push(&e.name, "Disabled on the dashboard");
-                    } else if transient
-                        && connected
-                        && entry.wants_registration()
-                        && entry.retries < REGISTER_RETRIES
-                    {
-                        let delay = REGISTER_RETRY_BASE * 2u32.pow(entry.retries);
-                        entry.retries += 1;
-                        entry.retry_at = Some(Instant::now() + delay);
-                        entry.state = ServerState::Pending;
-                        tracing::warn!(name = e.name, code = %e.code, message = e.message, ?delay, "transient registration error; retrying");
-                        self.logs.push(
-                            &e.name,
-                            format!(
-                                "Could not go online ({}: {}); retrying in {} s",
-                                e.code,
-                                e.message,
-                                delay.as_secs()
-                            ),
-                        );
-                    } else {
-                        entry.retry_at = None;
-                        entry.state = ServerState::Rejected {
-                            code: e.code,
-                            message: e.message.clone(),
-                        };
-                        self.routes.remove_server(&e.name);
-                        self.logs.push(&e.name, format!("Rejected: {}", e.message));
-                    }
-                }
-                self.send_unregister(stale).await;
-            }
-            Op::Unregistered { services } => {
-                let mut again = Vec::new();
-                for s in services {
-                    tracing::debug!(name = s.name, id = s.id, "unregistered");
-                    self.unacked_unregisters.remove(&s.name);
-                    if Some(msg.conn_id) != self.current {
-                        continue;
-                    }
-                    // The tunnel handles app messages concurrently, so an
-                    // unregister can overtake the register sent after it.
-                    let Some(idx) = self.find(&s.name) else {
-                        continue;
-                    };
-                    let entry = &mut self.servers[idx];
-                    if entry.wants_registration()
-                        && !matches!(entry.state, ServerState::DisabledRemote { .. })
-                    {
-                        entry.state = ServerState::Pending;
-                        again.push(entry.service_ref());
-                    }
-                }
-                if !again.is_empty() {
-                    tracing::info!(
-                        count = again.len(),
-                        "re-registering servers released out of order"
-                    );
-                }
-                self.send_register(again).await;
-            }
-            Op::Disable { id, reason } => {
-                match self
-                    .servers
-                    .iter_mut()
-                    .find(|s| s.remote_id.as_deref() == Some(id.as_str()))
-                {
-                    Some(entry) => {
-                        let name = entry.cfg.name.clone();
-                        entry.state = ServerState::DisabledRemote { reason };
-                        self.routes.update_server(&name, |r| r.enabled = false);
-                        self.logs.push(&name, "Disabled on the dashboard");
-                    }
-                    None => tracing::debug!(id, "disable for an unknown server"),
-                }
-            }
-            Op::Enable { id, name } => {
-                let idx = self.find(&name).or_else(|| {
-                    self.servers
-                        .iter()
-                        .position(|s| s.remote_id.as_deref() == Some(id.as_str()))
-                });
-                if let Some(idx) = idx {
-                    let entry = &mut self.servers[idx];
-                    entry.remote_id = Some(id);
-                    if entry.wants_registration() {
-                        entry.state = ServerState::Pending;
-                        let r = entry.service_ref();
-                        self.logs.push(&name, "Enabled on the dashboard");
-                        self.send_register(vec![r]).await;
-                    }
-                }
-            }
-            Op::Error { code, message } => self.on_app_error(code, message).await,
-            Op::Register { .. } | Op::Unregister { .. } | Op::Unknown => {
-                tracing::debug!("ignoring unexpected op from the tunnel");
-            }
-        }
-    }
-
-    async fn on_app_error(&mut self, code: proto::MessageErrorCode, message: String) {
-        use proto::MessageErrorCode as C;
-        match code {
-            C::UnsupportedVersion => {
+        match env {
+            InboundEnvelope::Error {
+                code: AppErrorCode::UnsupportedVersion,
+                message,
+            } => {
                 tracing::error!(message, "tunnel does not support this app version");
                 self.shutdown_client();
                 self.tunnel = TunnelState::Closed {
                     fatal: true,
                     hint: Some(TunnelHint::UnsupportedVersion { message }),
                 };
+                return;
             }
-            C::Overloaded => {
-                tracing::warn!(message, "tunnel overloaded; pausing sends");
-                // The tunnel dropped one of our messages without saying which.
-                self.paused_until = Some(Instant::now() + OVERLOAD_PAUSE);
-                self.resend_after_pause = true;
-            }
-            C::ConnectionLimit => {
+            InboundEnvelope::Error {
+                code: AppErrorCode::ConnectionLimit,
+                message,
+            } => {
                 tracing::warn!(message, "too many connections on this account");
                 self.tunnel = TunnelState::Backoff {
                     retry_in_ms: None,
                     hint: Some(TunnelHint::ConnectionLimit { message }),
                 };
             }
-            other => tracing::warn!(code = ?other, message, "tunnel reported an error"),
-        }
-    }
-
-    async fn on_pause_end(&mut self) {
-        self.paused_until = None;
-        if std::mem::take(&mut self.resend_after_pause) && self.connected() {
-            let refs: Vec<ServiceRef> = self
-                .servers
-                .iter()
-                .filter(|s| {
-                    s.wants_registration()
-                        && s.state == ServerState::Pending
-                        && s.retry_at.is_none()
-                })
-                .map(Entry::service_ref)
-                .collect();
-            let stale: Vec<String> = self
-                .unacked_unregisters
-                .iter()
-                .filter(|n| {
-                    self.find(n)
-                        .is_none_or(|i| !self.servers[i].wants_registration())
-                })
-                .cloned()
-                .collect();
-            // Both are rebuilt from current state; queued copies are stale.
-            self.outbox.retain(|m| {
-                !matches!(m["mcpwarp"]["op"].as_str(), Some("register" | "unregister"))
-            });
-            if !stale.is_empty() {
-                self.outbox.push_back(unregister_msg(stale));
+            InboundEnvelope::Error { code, message } => {
+                tracing::warn!(%code, message, "tunnel reported an error");
             }
-            for msg in proto::register_batches(&refs) {
-                self.outbox.push_back(msg);
-            }
-        }
-        self.flush().await;
-    }
-
-    /// Re-registers servers whose transient rejection is due for a retry.
-    async fn on_retry_due(&mut self) {
-        let now = Instant::now();
-        let mut refs = Vec::new();
-        for s in &mut self.servers {
-            if s.retry_at.is_some_and(|t| t <= now) {
-                s.retry_at = None;
-                if s.wants_registration() && s.state == ServerState::Pending {
-                    refs.push(s.service_ref());
+            InboundEnvelope::Registered { ref services, .. }
+                if Some(msg.conn_id) == self.current =>
+            {
+                // A name this app no longer serves (removed or paused while
+                // its register was in flight) is released again, unless a
+                // closing session is already unregistering it.
+                for s in services {
+                    let ours = self
+                        .find(&s.name)
+                        .is_some_and(|i| self.servers[i].session.is_some());
+                    let closing = self.closing.iter().any(|c| c.session.name() == s.name);
+                    if !ours && !closing {
+                        tracing::debug!(name = s.name, "releasing a stale registration");
+                        if let Some(client) = &self.client {
+                            let _ = client.send_app(encode_unregister(&s.name)).await;
+                        }
+                    }
                 }
             }
-        }
-        self.send_register(refs).await;
-    }
-
-    async fn send_register(&mut self, refs: Vec<ServiceRef>) {
-        for r in &refs {
-            self.unacked_unregisters.remove(&r.name);
-        }
-        if !self.connected() || refs.is_empty() {
-            return;
-        }
-        self.outbox.extend(proto::register_batches(&refs));
-        self.flush().await;
-    }
-
-    async fn send_unregister(&mut self, names: Vec<String>) {
-        if !self.connected() || names.is_empty() {
-            return;
-        }
-        self.unacked_unregisters.extend(names.iter().cloned());
-        self.outbox.push_back(unregister_msg(names));
-        self.flush().await;
-    }
-
-    async fn flush(&mut self) {
-        if self.paused_until.is_some() {
-            return;
-        }
-        let Some(client) = self.client.clone() else {
-            self.outbox.clear();
-            return;
-        };
-        while let Some(msg) = self.outbox.pop_front() {
-            match client.send_app(msg).await {
-                Ok(()) => {}
-                Err(SendAppError::NotConnected | SendAppError::Closed) => {
-                    // Everything is re-registered on the next Connected.
-                    self.outbox.clear();
-                    return;
+            InboundEnvelope::Unregistered { ref services } if Some(msg.conn_id) == self.current => {
+                // The tunnel handles app messages concurrently, so an
+                // unregister can overtake the register sent after it.
+                for s in services {
+                    let Some(idx) = self.find(&s.name) else {
+                        continue;
+                    };
+                    let entry = &self.servers[idx];
+                    let live = entry.session.as_ref().is_some_and(|svc| {
+                        matches!(
+                            svc.session.state(),
+                            ExposeState::Registering | ExposeState::Registered
+                        )
+                    });
+                    if live && !matches!(entry.state, ServerState::DisabledRemote { .. }) {
+                        tracing::info!(
+                            name = s.name,
+                            "re-registering a server released out of order"
+                        );
+                        self.start_session(idx).await;
+                    }
                 }
-                Err(e) => tracing::error!(error = %e, "could not send app message"),
             }
+            _ => {}
         }
+        let conn = msg.conn_id;
+        self.each_session(|s| s.on_app(conn, &msg.body)).await;
     }
 
     fn publish(&self) {

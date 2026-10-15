@@ -1,23 +1,30 @@
 use super::*;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 
-use http_body_util::Full;
+use http_body_util::channel::{Channel, Sender};
+use http_body_util::{BodyExt, Either};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use ws_mixer::ErrorCode;
 use ws_mixer::test_util::{PeerEvent, PeerHandle};
 
 const HOST: &str = "echo-alice.tunnel.mcpwarp.io";
+const OTHER: &str = "files-alice.tunnel.mcpwarp.io";
 
 #[derive(Default)]
 struct Upstream {
     /// Released by the test to let the SSE handler send its second event.
-    sse_gate: Mutex<Option<mpsc::Receiver<()>>>,
+    sse_gate: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+    /// Requests that reached the server.
+    requests: AtomicUsize,
+    /// Connections it accepted.
+    conns: AtomicUsize,
     /// Connections the server has finished serving.
     closed_conns: AtomicUsize,
     conn_closed: tokio::sync::Notify,
@@ -26,6 +33,10 @@ struct Upstream {
 }
 
 impl Upstream {
+    fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
     fn closed_conns(&self) -> usize {
         self.closed_conns.load(Ordering::SeqCst)
     }
@@ -42,57 +53,31 @@ impl Upstream {
     }
 }
 
-type Resp = hyper::Response<http_body_util::Either<Full<Bytes>, RelayBody>>;
+type Resp = hyper::Response<Either<Full<Bytes>, Channel<Bytes>>>;
 
 async fn handle(state: Arc<Upstream>, req: hyper::Request<Incoming>) -> Result<Resp, Infallible> {
-    use http_body_util::Either;
+    state.requests.fetch_add(1, Ordering::SeqCst);
     let path = req.uri().path().to_owned();
     match path.as_str() {
         "/sse" => {
             let gate = state.sse_gate.lock().unwrap().take();
-            let (tx, rx) = mpsc::channel(4);
+            let (mut tx, body): (Sender<Bytes>, _) = Channel::new(4);
             tokio::spawn(async move {
                 let _ = tx
-                    .send(Ok(Bytes::from_static(b"id: 0\ndata: first\n\n")))
+                    .send_data(Bytes::from_static(b"id: 0\ndata: first\n\n"))
                     .await;
                 if let Some(mut gate) = gate {
                     gate.recv().await;
                 }
                 let _ = tx
-                    .send(Ok(Bytes::from_static(b"id: 1\ndata: second\n\n")))
+                    .send_data(Bytes::from_static(b"id: 1\ndata: second\n\n"))
                     .await;
             });
             Ok(hyper::Response::builder()
                 .header("content-type", "text/event-stream")
                 .header("cache-control", "no-cache")
-                .body(Either::Right(RelayBody::channel(rx, None)))
+                .body(Either::Right(body))
                 .unwrap())
-        }
-        // Answers at once with an SSE stream that echoes each request body
-        // frame as it arrives.
-        "/duplex" => {
-            let (tx, rx) = mpsc::channel(4);
-            let mut body = req.into_body();
-            tokio::spawn(async move {
-                while let Some(Ok(frame)) = body.frame().await {
-                    let Ok(data) = frame.into_data() else {
-                        continue;
-                    };
-                    let event = format!("data: {}\n\n", String::from_utf8_lossy(&data));
-                    if tx.send(Ok(Bytes::from(event))).await.is_err() {
-                        return;
-                    }
-                }
-                let _ = tx.send(Ok(Bytes::from_static(b"data: end\n\n"))).await;
-            });
-            Ok(hyper::Response::builder()
-                .header("content-type", "text/event-stream")
-                .body(Either::Right(RelayBody::channel(rx, None)))
-                .unwrap())
-        }
-        "/slow" => {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            Ok(hyper::Response::new(Either::Left(Full::new(Bytes::new()))))
         }
         // Holds its headers far longer than any test waits.
         "/stall" => {
@@ -100,12 +85,6 @@ async fn handle(state: Arc<Upstream>, req: hyper::Request<Incoming>) -> Result<R
             tokio::time::sleep(Duration::from_secs(120)).await;
             Ok(hyper::Response::new(Either::Left(Full::new(Bytes::new()))))
         }
-        "/empty" => Ok(hyper::Response::builder()
-            .status(204)
-            .header("connection", "x-private")
-            .header("x-private", "1")
-            .body(Either::Left(Full::new(Bytes::new())))
-            .unwrap()),
         _ => {
             let method = req.method().to_string();
             let uri = req.uri().to_string();
@@ -119,7 +98,6 @@ async fn handle(state: Arc<Upstream>, req: hyper::Request<Incoming>) -> Result<R
                 "method": method,
                 "uri": uri,
                 "headers": headers,
-                "body_len": body.len(),
                 "body": String::from_utf8_lossy(&body),
             });
             Ok(hyper::Response::builder()
@@ -138,6 +116,7 @@ async fn upstream() -> (SocketAddr, Arc<Upstream>) {
     let st = state.clone();
     tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
+            st.conns.fetch_add(1, Ordering::SeqCst);
             let st = st.clone();
             tokio::spawn(async move {
                 let s = st.clone();
@@ -153,20 +132,30 @@ async fn upstream() -> (SocketAddr, Arc<Upstream>) {
     (addr, state)
 }
 
-fn relay_for(addr: Option<SocketAddr>, enabled: bool, cfg: RelayConfig) -> (Relay, LogBook) {
-    let routes = RouteTable::default();
-    routes.insert(
-        HOST.into(),
-        Route {
-            name: "echo".into(),
-            public_path: "/mcp".into(),
-            target: addr.map(|a| format!("http://{a}/api/mcp").parse().unwrap()),
-            enabled,
-            down: None,
-        },
-    );
+fn route(name: &str, target: Option<String>) -> Route {
+    Route {
+        name: name.into(),
+        target: target.map(|t| t.parse().unwrap()),
+        off: None,
+        down: None,
+    }
+}
+
+fn relay_with(routes: Vec<(&str, Route)>, cfg: RelayConfig) -> (Relay, LogBook) {
+    let table = RouteTable::default();
+    for (host, r) in routes {
+        table.insert(host.into(), r);
+    }
     let logs = LogBook::default();
-    (Relay::new(routes, logs.clone(), cfg), logs)
+    (Relay::new(table, logs.clone(), cfg), logs)
+}
+
+/// One route, `HOST` → `echo` at `http://<addr><path>`.
+fn relay_for(addr: SocketAddr, path: &str) -> (Relay, LogBook) {
+    relay_with(
+        vec![(HOST, route("echo", Some(format!("http://{addr}{path}"))))],
+        RelayConfig::default(),
+    )
 }
 
 /// Sends `request` on a fresh in-memory stream served by `relay`.
@@ -174,18 +163,17 @@ fn start(relay: &Relay, request: &[u8]) -> PeerHandle {
     let (stream, peer) = Stream::new_in_memory(1);
     peer.write(request).unwrap();
     peer.close();
-    let relay = relay.clone();
-    tokio::spawn(async move { relay.serve(stream).await });
+    tokio::spawn(relay.serve(stream));
     peer
 }
 
-struct Response {
+struct Parsed {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
-impl Response {
+impl Parsed {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -198,173 +186,245 @@ impl Response {
     }
 }
 
-fn parse_response(raw: &[u8]) -> Response {
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut resp = httparse::Response::new(&mut headers);
-    let httparse::Status::Complete(len) = resp.parse(raw).unwrap() else {
-        panic!("incomplete head: {}", String::from_utf8_lossy(raw));
-    };
-    let headers: Vec<(String, String)> = resp
-        .headers
-        .iter()
-        .map(|h| {
-            (
-                h.name.to_ascii_lowercase(),
-                String::from_utf8_lossy(h.value).into(),
-            )
+/// Parses a whole HTTP/1.1 response, decoding a chunked body.
+fn parse_response(raw: &[u8]) -> Parsed {
+    let text = String::from_utf8_lossy(raw);
+    let (head, rest) = text.split_once("\r\n\r\n").expect("a complete head");
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap().split(' ').nth(1).unwrap();
+    let headers: Vec<(String, String)> = lines
+        .map(|l| {
+            let (n, v) = l.split_once(':').unwrap();
+            (n.trim().to_ascii_lowercase(), v.trim().to_owned())
         })
         .collect();
-    let rest = &raw[len..];
     let chunked = headers
         .iter()
         .any(|(n, v)| n == "transfer-encoding" && v == "chunked");
     let body = if chunked {
-        let mut dec = ChunkedDecoder::default();
-        let mut buf = BytesMut::from(rest);
         let mut out = Vec::new();
-        assert!(
-            dec.decode(&mut buf, &mut out).unwrap(),
-            "chunked body not terminated"
-        );
-        assert!(buf.is_empty());
-        out.concat()
+        let mut rest = rest;
+        loop {
+            let (size, after) = rest.split_once("\r\n").expect("chunk size line");
+            let size = usize::from_str_radix(size, 16).unwrap();
+            if size == 0 {
+                break;
+            }
+            out.extend_from_slice(&after.as_bytes()[..size]);
+            rest = &after[size + 2..];
+        }
+        out
     } else {
-        rest.to_vec()
+        rest.as_bytes().to_vec()
     };
-    Response {
-        status: resp.code.unwrap(),
+    Parsed {
+        status: status.parse().unwrap(),
         headers,
         body,
     }
 }
 
-async fn roundtrip(relay: &Relay, request: &[u8]) -> Response {
+async fn raw_roundtrip(relay: &Relay, request: &[u8]) -> Vec<u8> {
     let mut peer = start(relay, request);
-    let raw = tokio::time::timeout(Duration::from_secs(10), peer.read_to_end())
+    tokio::time::timeout(Duration::from_secs(10), peer.read_to_end())
         .await
         .expect("response within 10 s")
-        .expect("clean close");
-    parse_response(&raw)
+        .expect("clean close")
+}
+
+async fn roundtrip(relay: &Relay, request: &[u8]) -> Parsed {
+    parse_response(&raw_roundtrip(relay, request).await)
+}
+
+fn post(host: &str, target: &str, body: &str) -> Vec<u8> {
+    format!(
+        "POST {target} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\nMcp-Session-Id: s1\r\nConnection: x-private\r\nX-Private: 1\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
 }
 
 #[tokio::test]
-async fn forwards_with_host_rewrite_path_mapping_and_hop_by_hop_stripped() {
-    let (addr, _) = upstream().await;
-    let (relay, logs) = relay_for(Some(addr), true, RelayConfig::default());
-    let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-    let req = format!(
-        "POST /mcp?session=1 HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: keep-alive, X-Hop\r\nX-Hop: drop-me\r\n\
-         Keep-Alive: timeout=5\r\nTE: trailers\r\nAccept-Encoding: gzip\r\nX-Custom: kept\r\n\r\n{body}",
-        body.len()
+async fn dispatches_by_host_to_each_servers_target() {
+    let (addr, state) = upstream().await;
+    let (relay, logs) = relay_with(
+        vec![
+            (
+                HOST,
+                route("echo", Some(format!("http://{addr}/a/mcp?k=v"))),
+            ),
+            (OTHER, route("files", Some(format!("http://{addr}/b/mcp")))),
+        ],
+        RelayConfig::default(),
     );
-    let resp = roundtrip(&relay, req.as_bytes()).await;
+
+    let resp = roundtrip(&relay, &post(HOST, "/mcp?x=1", r#"{"id":1}"#)).await;
     assert_eq!(resp.status, 200);
-    assert_eq!(resp.header("keep-alive"), None);
-    assert_eq!(resp.header("content-type"), Some("application/json"));
     let echo = resp.json();
     assert_eq!(echo["method"], "POST");
-    assert_eq!(echo["uri"], "/api/mcp?session=1");
-    assert_eq!(echo["body"], body);
-    let h = &echo["headers"];
-    assert_eq!(h["host"], addr.to_string());
-    assert_eq!(h["x-custom"], "kept");
-    assert_eq!(h["accept-encoding"], "identity");
-    assert_eq!(h["content-length"], body.len().to_string());
-    for gone in [
-        "connection",
-        "x-hop",
-        "keep-alive",
-        "te",
-        "transfer-encoding",
-    ] {
-        assert!(h.get(gone).is_none(), "{gone} was forwarded");
-    }
-    let lines = logs.lines("echo");
-    assert!(lines[0].line.starts_with("POST /mcp → 200"), "{lines:?}");
-}
+    // `/mcp` maps onto the target's whole path; its query comes first.
+    assert_eq!(echo["uri"], "/a/mcp?k=v&x=1");
+    assert_eq!(echo["body"], r#"{"id":1}"#);
+    let headers = &echo["headers"];
+    assert_eq!(headers["host"], addr.to_string());
+    assert_eq!(headers["x-forwarded-host"], HOST);
+    assert_eq!(headers["x-forwarded-proto"], "https");
+    assert_eq!(headers["accept-encoding"], "identity");
+    assert_eq!(headers["mcp-session-id"], "s1");
+    assert!(headers.get("x-private").is_none(), "Connection-listed");
+    assert!(resp.header("keep-alive").is_none(), "hop-by-hop");
 
-#[tokio::test]
-async fn other_paths_pass_through() {
-    let (addr, _) = upstream().await;
-    let (relay, _) = relay_for(Some(addr), true, RelayConfig::default());
-    let req = format!(
-        "GET /.well-known/oauth-protected-resource?a=b HTTP/1.1\r\nHost: {HOST}:443\r\n\r\n"
-    );
-    let resp = roundtrip(&relay, req.as_bytes()).await;
-    assert_eq!(resp.status, 200);
-    assert_eq!(
-        resp.json()["uri"],
-        "/.well-known/oauth-protected-resource?a=b"
-    );
-}
-
-#[tokio::test]
-async fn chunked_request_body_is_decoded_and_large_bodies_survive() {
-    let (addr, _) = upstream().await;
-    let (relay, _) = relay_for(Some(addr), true, RelayConfig::default());
-    let big = "x".repeat(256 * 1024);
-    let mut req =
-        format!("POST /mcp HTTP/1.1\r\nHost: {HOST}\r\nTransfer-Encoding: chunked\r\n\r\n")
-            .into_bytes();
-    for piece in big.as_bytes().chunks(10_000) {
-        req.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
-        req.extend_from_slice(piece);
-        req.extend_from_slice(b"\r\n");
-    }
-    req.extend_from_slice(b"0\r\n\r\n");
-    let resp = roundtrip(&relay, &req).await;
-    assert_eq!(resp.status, 200);
-    let echo = resp.json();
-    assert_eq!(echo["body_len"], big.len());
-    assert!(
-        echo["headers"]
-            .get("transfer-encoding")
-            .is_some_and(|v| v == "chunked")
-    );
-}
-
-#[tokio::test]
-async fn sse_arrives_incrementally() {
-    let (addr, state) = upstream().await;
-    let (gate_tx, gate_rx) = mpsc::channel(1);
-    *state.sse_gate.lock().unwrap() = Some(gate_rx);
-    let (relay, _) = relay_for(Some(addr), true, RelayConfig::default());
-    let req = format!("GET /sse HTTP/1.1\r\nHost: {HOST}\r\nAccept: text/event-stream\r\n\r\n");
-    let mut peer = start(&relay, req.as_bytes());
-
-    // The first event must reach the peer while the upstream is still
-    // holding back the second one.
-    let mut got = Vec::new();
-    let first = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match peer.recv().await {
-                Some(PeerEvent::Data(d)) => {
-                    got.extend_from_slice(&d);
-                    if String::from_utf8_lossy(&got).contains("data: first") {
-                        break;
-                    }
-                }
-                other => panic!("stream ended early: {other:?}"),
-            }
-        }
-    })
+    let resp = roundtrip(&relay, &post(OTHER, "/mcp", "{}")).await;
+    assert_eq!(resp.json()["uri"], "/b/mcp");
+    // Host is matched without case, port or trailing dot.
+    let resp = roundtrip(
+        &relay,
+        &post("FILES-alice.tunnel.mcpwarp.io.:443", "/mcp", "{}"),
+    )
     .await;
-    assert!(first.is_ok(), "first event never arrived");
-    assert!(!String::from_utf8_lossy(&got).contains("second"));
+    assert_eq!(resp.json()["uri"], "/b/mcp");
+    assert_eq!(state.requests(), 3);
 
-    gate_tx.send(()).await.unwrap();
-    let rest = tokio::time::timeout(Duration::from_secs(10), peer.read_to_end())
-        .await
-        .unwrap()
-        .unwrap();
-    got.extend_from_slice(&rest);
-    let resp = parse_response(&got);
-    assert_eq!(resp.status, 200);
-    assert_eq!(resp.header("content-type"), Some("text/event-stream"));
+    let lines = logs.lines("echo");
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].line.starts_with("POST /mcp → 200 ("),
+        "{}",
+        lines[0].line
+    );
+    assert_eq!(logs.lines("files").len(), 2);
+}
+
+#[tokio::test]
+async fn unknown_hosts_and_other_paths_are_404_and_never_reach_a_target() {
+    let (addr, state) = upstream().await;
+    let (relay, _) = relay_for(addr, "/mcp");
+    let raw = raw_roundtrip(&relay, &post("nobody.tunnel.mcpwarp.io", "/mcp", "{}")).await;
+    let resp = parse_response(&raw);
+    assert_eq!(resp.status, 404);
+    assert_eq!(resp.json(), json!({"error": "not_found"}));
+    // Host is matched exactly: no prefix, suffix or subdomain lookalikes.
+    for host in [
+        "xecho-alice.tunnel.mcpwarp.io",
+        "echo-alice.tunnel.mcpwarp.io.evil",
+        "echo-alice.tunnel.mcpwarp.io.evil.example",
+        "a.echo-alice.tunnel.mcpwarp.io",
+        "echo-alice.tunnel.mcpwarp",
+    ] {
+        let resp = roundtrip(&relay, &post(host, "/mcp", "{}")).await;
+        assert_eq!(resp.status, 404, "{host}");
+    }
+    for path in [
+        "/",
+        "/mcp/",
+        "/MCP",
+        "/healthz",
+        "/.well-known/oauth-protected-resource",
+    ] {
+        let resp = roundtrip(&relay, &post(HOST, path, "{}")).await;
+        assert_eq!(resp.status, 404, "{path}");
+    }
+    assert_eq!(state.requests(), 0);
+}
+
+#[tokio::test]
+async fn a_route_turned_off_is_503_service_disabled() {
+    let (addr, state) = upstream().await;
+    for (off, logged) in [
+        (Off::Paused, "POST /mcp → 503 server is paused"),
+        (Off::Dashboard, "POST /mcp → 503 disabled on the dashboard"),
+    ] {
+        let mut r = route("echo", Some(format!("http://{addr}/mcp")));
+        r.off = Some(off);
+        let (relay, logs) = relay_with(vec![(HOST, r)], RelayConfig::default());
+        let resp = roundtrip(&relay, &post(HOST, "/mcp", "{}")).await;
+        assert_eq!(resp.status, 503);
+        assert_eq!(resp.json(), json!({"error": "service disabled"}));
+        assert!(resp.header("retry-after").is_none());
+        assert_eq!(logs.lines("echo")[0].line, logged);
+    }
+    assert_eq!(state.requests(), 0);
+}
+
+#[tokio::test]
+async fn down_is_503_with_retry_after_and_never_reaches_the_target() {
+    let (addr, state) = upstream().await;
+    let mut r = route("echo", Some(format!("http://{addr}/mcp")));
+    r.down = Some(RouteDown {
+        reason: "The server is restarting.".into(),
+        retry_after: 7,
+    });
+    let (relay, logs) = relay_with(vec![(HOST, r)], RelayConfig::default());
+    let resp = roundtrip(&relay, &post(HOST, "/mcp", "{}")).await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.header("retry-after"), Some("7"));
     assert_eq!(
-        String::from_utf8_lossy(&resp.body),
-        "id: 0\ndata: first\n\nid: 1\ndata: second\n\n"
+        resp.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(resp.body, b"The server is restarting.\n");
+    assert_eq!(state.requests(), 0);
+    assert_eq!(state.conns.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        logs.lines("echo")[0].line,
+        "POST /mcp → 503 The server is restarting."
+    );
+}
+
+#[tokio::test]
+async fn no_target_is_502() {
+    let (relay, _) = relay_with(vec![(HOST, route("echo", None))], RelayConfig::default());
+    let resp = roundtrip(&relay, &post(HOST, "/mcp", "{}")).await;
+    assert_eq!(resp.status, 502);
+    assert_eq!(resp.json(), json!({"error": "local server unreachable"}));
+}
+
+#[tokio::test]
+async fn an_unreachable_target_is_the_sdks_exact_502() {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let (relay, logs) = relay_with(
+        vec![(
+            HOST,
+            route("echo", Some(format!("http://127.0.0.1:{port}/mcp"))),
+        )],
+        RelayConfig::default(),
+    );
+    let raw = raw_roundtrip(&relay, &post(HOST, "/mcp", "{}")).await;
+    let body = r#"{"error":"local server unreachable (ECONNREFUSED)"}"#;
+    assert_eq!(
+        String::from_utf8_lossy(&raw),
+        format!(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    );
+    let line = &logs.lines("echo")[0].line;
+    assert!(
+        line.starts_with("POST /mcp → 502 local server is unreachable ("),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn slow_headers_are_504() {
+    let (addr, _state) = upstream().await;
+    let (relay, logs) = relay_with(
+        vec![(HOST, route("echo", Some(format!("http://{addr}/stall"))))],
+        RelayConfig {
+            target_timeout: Duration::from_millis(200),
+            ..RelayConfig::default()
+        },
+    );
+    let resp = roundtrip(&relay, &post(HOST, "/mcp", "{}")).await;
+    assert_eq!(resp.status, 504);
+    assert_eq!(resp.json(), json!({"error": "local server timed out"}));
+    assert!(
+        logs.lines("echo")[0]
+            .line
+            .contains("→ 504 local server did not answer in time")
     );
 }
 
@@ -382,29 +442,32 @@ async fn read_until(peer: &mut PeerHandle, got: &mut Vec<u8>, needle: &str) {
     .unwrap_or_else(|_| panic!("{needle:?} never arrived"));
 }
 
-#[tokio::test]
-async fn request_body_keeps_flowing_while_the_response_streams() {
-    let (addr, _) = upstream().await;
-    let (relay, _) = relay_for(Some(addr), true, RelayConfig::default());
-    let (stream, mut peer) = Stream::new_in_memory(1);
-    peer.write(
-        format!(
-            "POST /duplex HTTP/1.1\r\nHost: {HOST}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n"
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    let r = relay.clone();
-    let task = tokio::spawn(async move { r.serve(stream).await });
-
-    // The response is already streaming while the body is incomplete...
+/// Starts an SSE request whose upstream goes idle after the first event
+/// until the returned gate is released, and waits for that first event.
+/// The peer has half-closed after the request, as the tunnel does. The
+/// relay is returned too: holding it keeps the target's connection pool
+/// alive, so a closed upstream connection means the request was dropped.
+async fn idle_sse() -> (PeerHandle, Arc<Upstream>, mpsc::Sender<()>, Vec<u8>, Relay) {
+    let (addr, state) = upstream().await;
+    let (gate_tx, gate_rx) = mpsc::channel(1);
+    *state.sse_gate.lock().unwrap() = Some(gate_rx);
+    let (relay, _) = relay_for(addr, "/sse");
+    let mut peer = start(
+        &relay,
+        format!("POST /mcp HTTP/1.1\r\nHost: {HOST}\r\nAccept: text/event-stream\r\nContent-Length: 2\r\n\r\n{{}}")
+            .as_bytes(),
+    );
     let mut got = Vec::new();
     read_until(&mut peer, &mut got, "data: first").await;
-    // ...and later body chunks still reach the upstream through the feeder.
-    peer.write(b"6\r\nsecond\r\n").unwrap();
-    read_until(&mut peer, &mut got, "data: second").await;
-    peer.write(b"0\r\n\r\n").unwrap();
-    peer.close();
+    (peer, state, gate_tx, got, relay)
+}
+
+#[tokio::test]
+async fn sse_arrives_incrementally_past_the_half_close() {
+    let (mut peer, _state, gate, mut got, _relay) = idle_sse().await;
+    // The first event reached the peer while the upstream holds the second.
+    assert!(!String::from_utf8_lossy(&got).contains("second"));
+    gate.send(()).await.unwrap();
     let rest = tokio::time::timeout(Duration::from_secs(10), peer.read_to_end())
         .await
         .unwrap()
@@ -412,283 +475,43 @@ async fn request_body_keeps_flowing_while_the_response_streams() {
     got.extend_from_slice(&rest);
     let resp = parse_response(&got);
     assert_eq!(resp.status, 200);
+    assert_eq!(resp.header("content-type"), Some("text/event-stream"));
     assert_eq!(
         String::from_utf8_lossy(&resp.body),
-        "data: first\n\ndata: second\n\ndata: end\n\n"
+        "id: 0\ndata: first\n\nid: 1\ndata: second\n\n"
     );
-    tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .expect("relay task finished")
-        .unwrap();
 }
 
 #[tokio::test]
-async fn no_body_statuses_are_not_chunked() {
-    let (addr, _) = upstream().await;
-    let (relay, _) = relay_for(Some(addr), true, RelayConfig::default());
-    let req = format!("DELETE /empty HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
-    let resp = roundtrip(&relay, req.as_bytes()).await;
-    assert_eq!(resp.status, 204);
-    assert_eq!(resp.header("transfer-encoding"), None);
-    assert_eq!(resp.header("x-private"), None);
-    assert!(resp.body.is_empty());
-}
-
-#[tokio::test]
-async fn unknown_host_is_404() {
-    let (relay, _) = relay_for(None, true, RelayConfig::default());
-    let resp = roundtrip(
-        &relay,
-        b"GET /mcp HTTP/1.1\r\nHost: other.tunnel.mcpwarp.io\r\n\r\n",
-    )
-    .await;
-    assert_eq!(resp.status, 404);
-}
-
-#[tokio::test]
-async fn disabled_is_503() {
-    let (addr, _) = upstream().await;
-    let (relay, logs) = relay_for(Some(addr), false, RelayConfig::default());
-    let req = format!("POST /mcp HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 2\r\n\r\n{{}}");
-    let resp = roundtrip(&relay, req.as_bytes()).await;
-    assert_eq!(resp.status, 503);
-    assert!(logs.lines("echo")[0].line.contains("503"));
-}
-
-/// A route marked down never connects to its target (whoever owns that
-/// port now): 503 with Retry-After and the public reason.
-#[tokio::test]
-async fn down_is_503_with_retry_after_and_never_reaches_the_target() {
-    let (addr, state) = upstream().await;
-    let (relay, logs) = relay_for(Some(addr), true, RelayConfig::default());
-    relay.routes().update_server("echo", |r| {
-        r.down = Some(RouteDown {
-            reason: "The server is restarting.".into(),
-            retry_after: 2,
-        })
-    });
-    let req = format!("POST /mcp HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 2\r\n\r\n{{}}");
-    let resp = roundtrip(&relay, req.as_bytes()).await;
-    assert_eq!(resp.status, 503);
-    assert_eq!(resp.header("retry-after"), Some("2"));
-    assert_eq!(resp.body, b"The server is restarting.\n");
-    assert!(logs.lines("echo")[0].line.contains("503"));
-    assert_eq!(state.closed_conns(), 0, "the target was never contacted");
-}
-
-#[tokio::test]
-async fn no_target_is_502() {
-    let (relay, _) = relay_for(None, true, RelayConfig::default());
-    let req = format!("GET /mcp HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
-    assert_eq!(roundtrip(&relay, req.as_bytes()).await.status, 502);
-}
-
-#[tokio::test]
-async fn unreachable_target_is_502() {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
-    let (relay, logs) = relay_for(Some(port), true, RelayConfig::default());
-    let req = format!("GET /mcp HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
-    assert_eq!(roundtrip(&relay, req.as_bytes()).await.status, 502);
-    assert!(logs.lines("echo")[0].line.contains("502"));
-}
-
-#[tokio::test]
-async fn slow_headers_are_504() {
-    let (addr, _) = upstream().await;
-    let cfg = RelayConfig {
-        header_timeout: Duration::from_millis(200),
-        ..RelayConfig::default()
-    };
-    let (relay, _) = relay_for(Some(addr), true, cfg);
-    let req = format!("GET /slow HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
-    assert_eq!(roundtrip(&relay, req.as_bytes()).await.status, 504);
-}
-
-#[tokio::test]
-async fn malformed_and_oversized_heads() {
-    let (relay, _) = relay_for(
-        None,
-        true,
-        RelayConfig {
-            head_limit: 1024,
-            ..RelayConfig::default()
-        },
-    );
-    assert_eq!(roundtrip(&relay, b"NOT HTTP\r\n\r\n").await.status, 400);
-    assert_eq!(
-        roundtrip(&relay, b"GET /mcp HTTP/1.1\r\nHo").await.status,
-        400
-    );
-    assert_eq!(
-        roundtrip(&relay, b"GET /mcp HTTP/1.1\r\n\r\n").await.status,
-        400
-    );
-    let big = format!(
-        "GET /mcp HTTP/1.1\r\nHost: {HOST}\r\nX-Big: {}\r\n\r\n",
-        "a".repeat(2000)
-    );
-    assert_eq!(roundtrip(&relay, big.as_bytes()).await.status, 431);
-    let both = format!(
-        "POST /mcp HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"
-    );
-    assert_eq!(roundtrip(&relay, both.as_bytes()).await.status, 400);
-}
-
-#[tokio::test]
-async fn head_deadline_is_408() {
-    let (relay, _) = relay_for(
-        None,
-        true,
-        RelayConfig {
-            head_timeout: Duration::from_millis(100),
-            ..RelayConfig::default()
-        },
-    );
-    let (stream, mut peer) = Stream::new_in_memory(1);
-    peer.write(b"GET /mcp HTTP/1.1\r\n").unwrap();
-    let r = relay.clone();
-    tokio::spawn(async move { r.serve(stream).await });
-    let mut got = Vec::new();
-    while let Some(PeerEvent::Data(d)) = peer.recv().await {
-        got.extend_from_slice(&d);
-    }
-    assert_eq!(parse_response(&got).status, 408);
-}
-
-#[test]
-fn uri_mapping() {
-    let map_uri = |inbound: &str, public: &str, t: &Url| map_uri(inbound, public, t).unwrap();
-    let t: Url = "http://127.0.0.1:3000/api/mcp".parse().unwrap();
-    assert_eq!(map_uri("/mcp", "/mcp", &t), "http://127.0.0.1:3000/api/mcp");
-    assert_eq!(
-        map_uri("/mcp?x=1", "/mcp", &t),
-        "http://127.0.0.1:3000/api/mcp?x=1"
-    );
-    assert_eq!(
-        map_uri("/mcp/sub", "/mcp", &t),
-        "http://127.0.0.1:3000/mcp/sub"
-    );
-    assert_eq!(map_uri("/", "/mcp", &t), "http://127.0.0.1:3000/");
-    assert_eq!(
-        map_uri("http://h.example/mcp", "/mcp", &t),
-        "http://127.0.0.1:3000/api/mcp"
-    );
-    // A target at the root gets the root.
-    let t2: Url = "http://localhost:8080/?token=a".parse().unwrap();
-    assert_eq!(
-        map_uri("/mcp", "/mcp", &t2),
-        "http://localhost:8080/?token=a"
-    );
-    let t3: Url = "http://localhost:8080".parse().unwrap();
-    assert_eq!(
-        map_uri("/mcp?x=1", "/mcp", &t3),
-        "http://localhost:8080/?x=1"
-    );
-    let root: Url = "http://127.0.0.1:3141/".parse().unwrap();
-    assert_eq!(map_uri("/mcp", "/mcp", &root), "http://127.0.0.1:3141/");
-    // Queries merge; the inbound value wins on a clash.
-    let t4: Url = "http://h:1/api?token=a&mode=b".parse().unwrap();
-    assert_eq!(
-        map_uri("/mcp?mode=c&x", "/mcp", &t4),
-        "http://h:1/api?token=a&mode=c&x"
-    );
-    assert_eq!(
-        map_uri("/mcp", "/mcp", &t4),
-        "http://h:1/api?token=a&mode=b"
-    );
-    // Passed-through paths do not get the target's query.
-    assert_eq!(map_uri("/other?q", "/mcp", &t4), "http://h:1/other?q");
-    for bad in ["*", "mcp", ""] {
-        assert_eq!(super::map_uri(bad, "/mcp", &t), None, "{bad:?}");
-    }
-}
-
-/// Starts an SSE request whose upstream goes idle after the first event
-/// until `gate` is released, and waits for that first event. The peer has
-/// half-closed after the request, as the tunnel does. Also returns a clone
-/// of the relay: holding it keeps the connection pool alive, so a closed
-/// upstream connection means the request was dropped, not the pool.
-async fn idle_sse() -> (
-    PeerHandle,
-    tokio::task::JoinHandle<()>,
-    Arc<Upstream>,
-    mpsc::Sender<()>,
-    Vec<u8>,
-    Relay,
-) {
-    let (addr, state) = upstream().await;
-    let (gate_tx, gate_rx) = mpsc::channel(1);
-    *state.sse_gate.lock().unwrap() = Some(gate_rx);
-    let (relay, _) = relay_for(Some(addr), true, RelayConfig::default());
-    let pool = relay.clone();
-    let (stream, mut peer) = Stream::new_in_memory(1);
-    peer.write(format!("GET /sse HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
-        .unwrap();
-    peer.close();
-    let task = tokio::spawn(async move { relay.serve(stream).await });
-    let mut got = Vec::new();
-    read_until(&mut peer, &mut got, "data: first").await;
-    (peer, task, state, gate_tx, got, pool)
-}
-
-#[tokio::test]
-async fn idle_sse_reset_stops_the_relay_and_the_upstream() {
-    let (peer, task, state, _gate, _, _pool) = idle_sse().await;
+async fn a_reset_mid_stream_closes_the_upstream_request() {
+    let (peer, state, _gate, _, _relay) = idle_sse().await;
     assert_eq!(state.closed_conns(), 0);
-
     // The public client went away: the tunnel resets the stream.
-    peer.reset(ws_mixer::ErrorCode::CANCEL, "client gone");
-    tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .expect("relay task ended after the reset")
-        .unwrap();
+    peer.reset(ErrorCode::CANCEL, "client gone");
     tokio::time::timeout(Duration::from_secs(5), state.conn_closed())
         .await
         .expect("local connection closed after the reset");
 }
 
 #[tokio::test]
-async fn idle_sse_connection_loss_stops_the_relay_and_the_upstream() {
-    let (peer, task, state, _gate, _, _pool) = idle_sse().await;
-    assert_eq!(state.closed_conns(), 0);
-
+async fn losing_the_connection_mid_stream_closes_the_upstream_request() {
+    let (peer, state, _gate, _, _relay) = idle_sse().await;
     drop(peer);
-    tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .expect("relay task ended after the connection loss")
-        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), state.conn_closed())
         .await
         .expect("local connection closed after the connection loss");
 }
 
 #[tokio::test]
-async fn reset_while_waiting_for_headers_stops_the_relay_and_the_upstream() {
+async fn a_reset_while_waiting_for_headers_closes_the_upstream_request() {
     let (addr, state) = upstream().await;
-    let (relay, logs) = relay_for(Some(addr), true, RelayConfig::default());
-    // Keeps the pool alive past the task (see `idle_sse`).
-    let _pool = relay.clone();
-    let (stream, peer) = Stream::new_in_memory(1);
-    peer.write(format!("GET /stall HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
-        .unwrap();
-    peer.close();
-    let task = tokio::spawn(async move { relay.serve(stream).await });
-
-    // The request reached the upstream, which now sits on its headers.
+    let (relay, logs) = relay_for(addr, "/stall");
+    let peer = start(&relay, &post(HOST, "/mcp", "{}"));
     tokio::time::timeout(Duration::from_secs(5), state.stall_entered.notified())
         .await
         .expect("request reached the upstream");
-    assert!(!task.is_finished());
     assert_eq!(state.closed_conns(), 0);
-
-    peer.reset(ws_mixer::ErrorCode::CANCEL, "client gone");
-    tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .expect("relay task ended after the reset")
-        .unwrap();
+    peer.reset(ErrorCode::CANCEL, "client gone");
     tokio::time::timeout(Duration::from_secs(5), state.conn_closed())
         .await
         .expect("local connection closed after the reset");
@@ -696,82 +519,90 @@ async fn reset_while_waiting_for_headers_stops_the_relay_and_the_upstream() {
 }
 
 #[tokio::test]
-async fn half_closed_peer_still_gets_the_whole_response() {
-    let (mut peer, task, state, gate, mut got, _pool) = idle_sse().await;
-
-    // The peer half-closed long ago; an idle response must survive that.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!task.is_finished(), "relay stopped on a half-close");
-    assert_eq!(state.closed_conns(), 0);
-
-    gate.send(()).await.unwrap();
-    let rest = tokio::time::timeout(Duration::from_secs(10), peer.read_to_end())
-        .await
-        .unwrap()
-        .unwrap();
-    got.extend_from_slice(&rest);
-    assert_eq!(
-        String::from_utf8_lossy(&parse_response(&got).body),
-        "id: 0\ndata: first\n\nid: 1\ndata: second\n\n"
-    );
-    tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .expect("relay task finished")
-        .unwrap();
-}
-
-#[tokio::test]
-async fn head_is_relayed_without_a_body() {
-    let (addr, _) = upstream().await;
-    let (relay, _) = relay_for(Some(addr), true, RelayConfig::default());
-    let req = format!("HEAD /mcp HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
-    let resp = roundtrip(&relay, req.as_bytes()).await;
-    assert_eq!(resp.status, 200);
-    assert_eq!(resp.header("transfer-encoding"), None);
-    assert!(resp.header("content-length").is_some());
-    assert!(resp.body.is_empty());
-}
-
-#[tokio::test]
-async fn invalid_request_targets_are_400() {
-    let (addr, _) = upstream().await;
-    let (relay, logs) = relay_for(Some(addr), true, RelayConfig::default());
-    // httparse accepts `<` in a path but `http::Uri` does not (raw UTF-8
-    // such as `/é` passes both), so `/a<b` passes `map_uri` and covers the
-    // `try_from` branch.
-    let targets = ["*", "mcp", "@evil/mcp", ":99999/x", "/a<b"];
-    let t: Url = format!("http://{addr}/mcp").parse().unwrap();
-    let mapped = super::map_uri("/a<b", "/mcp", &t).expect("passes map_uri");
-    assert!(http::Uri::try_from(mapped).is_err());
-    for target in targets {
-        let req = format!("OPTIONS {target} HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
-        let resp = roundtrip(&relay, req.as_bytes()).await;
-        assert_eq!(resp.status, 400, "{target}");
+async fn a_target_is_reused_for_one_url_and_replaced_for_a_new_one() {
+    let (a, state_a) = upstream().await;
+    let (b, state_b) = upstream().await;
+    let (relay, _) = relay_for(a, "/mcp");
+    for _ in 0..3 {
+        assert_eq!(
+            roundtrip(&relay, &post(HOST, "/mcp", "{}")).await.status,
+            200
+        );
     }
-    let lines = logs.lines("echo");
-    assert_eq!(lines.len(), targets.len(), "every target reached the route");
-    assert!(lines.iter().all(|l| l.line.contains("400")));
+    assert_eq!(state_a.requests(), 3);
+    assert_eq!(
+        state_a.conns.load(Ordering::SeqCst),
+        1,
+        "one pooled connection"
+    );
+
+    // The child restarted on another port: the route follows, so does the
+    // target.
+    relay.routes().update_server("echo", |r| {
+        r.target = Some(format!("http://{b}/mcp").parse().unwrap());
+    });
+    assert_eq!(
+        roundtrip(&relay, &post(HOST, "/mcp", "{}")).await.status,
+        200
+    );
+    assert_eq!((state_a.requests(), state_b.requests()), (3, 1));
+
+    relay.forget("echo");
+    assert!(relay.dispatch.0.lock_targets().is_empty());
 }
 
 #[tokio::test]
-async fn expect_header_is_not_forwarded() {
-    let (addr, _) = upstream().await;
-    let (relay, _) = relay_for(Some(addr), true, RelayConfig::default());
-    let req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: {HOST}\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{{}}"
+async fn a_slow_head_is_reset_at_the_deadline() {
+    let (addr, _state) = upstream().await;
+    let (relay, _) = relay_with(
+        vec![(HOST, route("echo", Some(format!("http://{addr}/mcp"))))],
+        RelayConfig {
+            head_deadline: Some(Duration::from_millis(100)),
+            ..RelayConfig::default()
+        },
     );
-    let resp = roundtrip(&relay, req.as_bytes()).await;
-    assert_eq!(resp.status, 200);
-    let echo = resp.json();
-    assert!(echo["headers"].get("expect").is_none(), "{echo}");
-    assert_eq!(echo["body"], "{}");
+    let (stream, mut peer) = Stream::new_in_memory(1);
+    peer.write(b"POST /mcp HTTP/1.1\r\nHost: ").unwrap();
+    tokio::spawn(relay.serve(stream));
+    let ev = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+        .await
+        .unwrap();
+    assert!(
+        matches!(ev, Some(PeerEvent::Reset { code, .. }) if code == ErrorCode::CANCEL),
+        "{ev:?}"
+    );
+}
+
+#[tokio::test]
+async fn after_a_take_over_every_stream_is_reset() {
+    let (addr, state) = upstream().await;
+    let (relay, _) = relay_for(addr, "/mcp");
+    relay.set_taken_over(true);
+    let mut peer = start(&relay, &post(HOST, "/mcp", "{}"));
+    let ev = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+        .await
+        .unwrap();
+    assert!(
+        matches!(ev, Some(PeerEvent::Reset { code, .. }) if code == ErrorCode::CANCEL),
+        "{ev:?}"
+    );
+    assert_eq!(state.requests(), 0);
+    relay.set_taken_over(false);
+    assert_eq!(
+        roundtrip(&relay, &post(HOST, "/mcp", "{}")).await.status,
+        200
+    );
 }
 
 #[test]
-fn route_keys() {
+fn route_hosts() {
     assert_eq!(
-        route_key("https://Echo-Alice.tunnel.mcpwarp.io/mcp"),
-        Some(("echo-alice.tunnel.mcpwarp.io".into(), "/mcp".into()))
+        route_host("https://Echo-Alice.tunnel.mcpwarp.io/mcp").as_deref(),
+        Some("echo-alice.tunnel.mcpwarp.io")
     );
-    assert_eq!(route_key("not a url"), None);
+    assert_eq!(
+        route_host("https://echo-alice.tunnel.mcpwarp.io.:8443/mcp").as_deref(),
+        Some("echo-alice.tunnel.mcpwarp.io")
+    );
+    assert_eq!(route_host("not a url"), None);
 }

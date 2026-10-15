@@ -63,7 +63,9 @@ re-signing on macOS).
 
 ## ws-mixer version
 
-`mcpwarp/ws-mixer-rust` is a path dependency (`../ws-mixer-rust`); both
+`mcpwarp/ws-mixer-rust` is a path dependency: `ws-mixer` from
+`../ws-mixer-rust` and `ws-mixer-mcpwarp` from
+`../ws-mixer-rust/ws-mixer-mcpwarp`, both from the same checkout; both
 workflows check it out next to this repo. Releases build against the commit
 in **`ws-mixer.ref`** (one 40-character SHA, committed here), never a
 branch; the release fails if the file is missing or holds anything else. To

@@ -162,6 +162,15 @@ export function serverStatus(s: ServerView, tunnel: TunnelState): Status {
           retry: true,
         };
       }
+      if (code === "TAKEN_OVER") {
+        return {
+          word: "Taken over by another copy of mcpwarp",
+          tone: "idle",
+          detail:
+            "Another copy of mcpwarp on your account put a server with this name online, so it runs there now. Try again to bring it back here.",
+          retry: true,
+        };
+      }
       return { word: `Rejected: ${reason}`, tone: "bad", detail: message || undefined, retry: true };
     }
     case "failed":

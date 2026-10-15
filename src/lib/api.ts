@@ -57,6 +57,8 @@ export type ServiceErrorCode =
   | "QUOTA_EXCEEDED"
   | "CONFLICT"
   | "INTERNAL"
+  /** Another connection took this name; it stays stopped until "Try again". */
+  | "TAKEN_OVER"
   | (string & {});
 
 export type ServerState =

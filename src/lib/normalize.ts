@@ -1,6 +1,6 @@
 // What a user types for "Running on my computer" → a local MCP URL, a
 // suggested name, and the name rule. Mirrors src-tauri/src/normalize.rs and
-// mcpwarp-proto's validate_name.
+// mcpwarp-core's config::validate_name.
 
 export const DEFAULT_MCP_PATH = "/mcp";
 export const MAX_NAME_LEN = 30;

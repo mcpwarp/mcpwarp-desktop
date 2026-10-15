@@ -84,7 +84,7 @@ mod tests {
         assert!(!secrets(&SecretError::Store("detail".into())).contains("detail"));
         assert!(
             engine(EngineError::InvalidConfig(ConfigError::InvalidName(
-                mcpwarp_core::proto::NameError::EdgeHyphen
+                mcpwarp_core::config::NameError::EdgeHyphen
             )))
             .starts_with("That name won't work")
         );

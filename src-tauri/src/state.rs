@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use mcpwarp_core::auth::{AuthConfig, AuthManager, AuthStatus, KeyringStore};
 use mcpwarp_core::config::{AppConfig, ConfigError, Target};
 use mcpwarp_core::engine::{
-    EngineHandle, EngineOptions, ServerState, ServerView, TunnelState, WsMixerConnector,
+    EngineHandle, EngineOptions, ServerState, ServerView, TAKEN_OVER, TunnelState, WsMixerConnector,
 };
 use mcpwarp_core::logs::LogBook;
 use mcpwarp_core::processes::{
@@ -51,7 +51,8 @@ const TOO_NEW: &str = "This settings file was made by a newer mcpwarp.";
 const KEEP_AWAKE_FAILED: &str = "Couldn't keep this computer awake on this system.";
 const TRAFFIC_STOP_UNSAVED: &str = "Traffic stopped, but the setting can't be saved because the settings file couldn't be read. It will start again next launch.";
 
-/// How long quitting or restarting waits for the tunnel to close.
+/// How long quitting or restarting waits for the tunnel to close; above
+/// the engine's own `SHUTDOWN_BUDGET` (unregister wait + graceful close).
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Rejected servers are retried at most this often when the window gains
 /// focus (the user may be back from fixing the cause on the dashboard).
@@ -355,18 +356,17 @@ impl AppState {
         }
     }
 
-    /// The window gained focus: retry rejected servers in one batch, at
-    /// most once per [`FOCUS_RETRY_INTERVAL`].
+    /// The window gained focus: retry rejected servers, at most once per
+    /// [`FOCUS_RETRY_INTERVAL`]. A server taken over by another connection
+    /// is never retried here (MCPWARP.md §3.3: no ping-pong).
     pub fn retry_on_focus(&self, app: &AppHandle) {
         if self.quitting.load(Ordering::SeqCst) {
             return;
         }
-        let any_rejected = self
-            .rt()
-            .engine
-            .list()
-            .iter()
-            .any(|s| s.enabled && matches!(s.state, ServerState::Rejected { .. }));
+        let any_rejected = self.rt().engine.list().iter().any(|s| {
+            s.enabled
+                && matches!(&s.state, ServerState::Rejected { code, .. } if code.as_str() != TAKEN_OVER)
+        });
         if !any_rejected {
             return;
         }
@@ -1023,6 +1023,11 @@ pub fn emit_flow(app: &AppHandle, status: AuthStatus, outcome: FlowOutcome) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_engine_shutdown_fits_the_quit_bound() {
+        assert!(mcpwarp_core::engine::SHUTDOWN_BUDGET < SHUTDOWN_TIMEOUT);
+    }
 
     fn asides(dir: &Path) -> Vec<PathBuf> {
         std::fs::read_dir(dir)

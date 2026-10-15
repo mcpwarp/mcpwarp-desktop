@@ -10,10 +10,10 @@ See `docs/ARCHITECTURE.md` for the design.
 
 - `src/` – Svelte 5 UI (SvelteKit in SPA mode, runes only)
 - `src-tauri/` – Tauri app (glue only)
-- `crates/mcpwarp-proto/` – mcpwarp app envelope types, no I/O
 - `crates/mcpwarp-core/` – auth, tunnel engine, relay, probe, config; no Tauri dependency
 
-The transport crate is a path dependency on `../ws-mixer-rust`, so check that
+The transport crates are path dependencies on `../ws-mixer-rust` (`ws-mixer`)
+and `../ws-mixer-rust/ws-mixer-mcpwarp` (the mcpwarp layer), so check that
 repo out next to this one.
 
 ## Prerequisites

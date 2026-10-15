@@ -1896,6 +1896,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -2583,12 +2584,10 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
- "httparse",
  "hyper",
  "hyper-util",
  "keyring",
  "libc",
- "mcpwarp-proto",
  "reqwest",
  "ring",
  "rustls",
@@ -2600,19 +2599,12 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tower-service",
  "tracing",
  "url",
  "wiremock",
  "ws-mixer",
-]
-
-[[package]]
-name = "mcpwarp-proto"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
+ "ws-mixer-mcpwarp",
 ]
 
 [[package]]
@@ -4010,6 +4002,7 @@ version = "1.0.152"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1741ab7a6cc54a03a89b5d563ed60075c277d9e3cfa73ad0c1f23f23974703c6"
 dependencies = [
+ "indexmap 2.14.2",
  "itoa",
  "memchr",
  "serde",
@@ -6149,7 +6142,7 @@ dependencies = [
 
 [[package]]
 name = "ws-mixer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "fastrand",
@@ -6166,6 +6159,26 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "ws-mixer-mcpwarp"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower-service",
+ "tracing",
+ "ws-mixer",
 ]
 
 [[package]]
