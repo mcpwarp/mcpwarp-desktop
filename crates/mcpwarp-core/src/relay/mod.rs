@@ -18,8 +18,8 @@ use tower_service::Service;
 use url::Url;
 use ws_mixer::Stream;
 use ws_mixer_mcpwarp::bridge::{
-    BoxError, DEFAULT_TARGET_TIMEOUT, RegistrationState, RequestBody, ServeContext, ServeState,
-    Target, TargetBody, serve_stream,
+    BoxError, DEFAULT_TARGET_TIMEOUT, RegistrationState, RequestBody, RequestInfo, ServeContext,
+    ServeState, Target, TargetBody, TargetReply, serve_stream, target_reply,
 };
 
 use crate::logs::LogBook;
@@ -37,6 +37,9 @@ pub struct Route {
     /// server child starting, restarting or stopped): 503 with
     /// `Retry-After`, and never a connection to its old port.
     pub down: Option<RouteDown>,
+    /// Another connection took this name (`conflict`, MCPWARP.md §3.3):
+    /// its streams are reset, not answered, until it registers here again.
+    pub taken_over: bool,
 }
 
 /// Who turned a route off.
@@ -115,6 +118,47 @@ fn normalize_host(host: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// The route key of a received `Host` header, which keeps case and port.
+fn request_host(host: &str) -> String {
+    normalize_host(host.rsplit_once(':').map_or(host, |(name, _port)| name))
+}
+
+fn off_reason(off: Off) -> &'static str {
+    match off {
+        Off::Paused => "server is paused",
+        Off::Dashboard => "disabled on the dashboard",
+    }
+}
+
+/// The SDK's state for one request, read after the head and before the
+/// body (MCPWARP.md §4.4): a taken-over host is reset (row 0) and a turned
+/// off one answered `503` (row 3) without reading its body. Anything else,
+/// an unknown host included, goes on to `Dispatch`.
+fn request_state(routes: &RouteTable, logs: &LogBook, req: &RequestInfo<'_>) -> ServeState {
+    let registered = ServeState::new(RegistrationState::Registered);
+    let Some(route) = routes.get(&request_host(req.host())) else {
+        return registered;
+    };
+    if route.taken_over {
+        tracing::debug!(
+            name = route.name,
+            "resetting a stream for a taken-over name"
+        );
+        return registered.conflict(true);
+    }
+    let Some(off) = route.off else {
+        return registered;
+    };
+    // Other paths are the SDK's 404 (row 2 comes first).
+    if req.target().split('?').next() == Some("/mcp") {
+        logs.push(
+            &route.name,
+            format!("{} /mcp → 503 {}", req.method(), off_reason(off)),
+        );
+    }
+    RegistrationState::Disabled.into()
+}
+
 #[derive(Clone, Debug)]
 pub struct RelayConfig {
     /// How long a local server has to send its response headers (504).
@@ -145,9 +189,11 @@ impl Relay {
     pub fn new(routes: RouteTable, logs: LogBook, cfg: RelayConfig) -> Self {
         let taken_over = Arc::new(AtomicBool::new(false));
         let flag = taken_over.clone();
+        let (state_routes, state_logs) = (routes.clone(), logs.clone());
         let mut ctx = ServeContext::new(move || {
             ServeState::new(RegistrationState::Registered).conflict(flag.load(Ordering::Relaxed))
         })
+        .state_for_request(move |req| request_state(&state_routes, &state_logs, req))
         .on_error(|e| tracing::warn!(error = %e, "serving a tunnel request failed"));
         if let Some(d) = cfg.head_deadline {
             ctx = ctx.head_deadline(d);
@@ -215,17 +261,16 @@ impl Inner {
 
     async fn handle(&self, req: Request<RequestBody>) -> Result<Response<TargetBody>, BoxError> {
         let host = normalize_host(req.uri().host().unwrap_or_default());
-        let Some(route) = self.routes.get(&host) else {
+        // `taken_over` and `off` are normally settled by `request_state`;
+        // here they cover a route that changed while the body was read.
+        let Some(route) = self.routes.get(&host).filter(|r| !r.taken_over) else {
             tracing::debug!(host, "no route");
             return json_error(StatusCode::NOT_FOUND, "not_found");
         };
         let line = format!("{} {}", req.method(), req.uri().path());
         if let Some(off) = route.off {
-            let why = match off {
-                Off::Paused => "server is paused",
-                Off::Dashboard => "disabled on the dashboard",
-            };
-            self.logs.push(&route.name, format!("{line} → 503 {why}"));
+            self.logs
+                .push(&route.name, format!("{line} → 503 {}", off_reason(off)));
             return json_error(StatusCode::SERVICE_UNAVAILABLE, "service disabled");
         }
         if let Some(down) = &route.down {
@@ -251,17 +296,9 @@ impl Inner {
         let started = Instant::now();
         let resp = target.clone().call(req).await?;
         let status = resp.status();
-        // The Target's own replies carry nothing but their content type;
-        // a local server's 502 has its own headers.
-        let from_target = resp.headers().len() == 1
-            && resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .map(|v| v.as_bytes())
-                == Some(b"application/json");
-        let note = match status {
-            StatusCode::BAD_GATEWAY if from_target => " local server is unreachable",
-            StatusCode::GATEWAY_TIMEOUT if from_target => " local server did not answer in time",
+        let note = match target_reply(&resp) {
+            Some(TargetReply::Unreachable { .. }) => " local server is unreachable",
+            Some(TargetReply::Timeout) => " local server did not answer in time",
             _ => "",
         };
         self.logs.push(

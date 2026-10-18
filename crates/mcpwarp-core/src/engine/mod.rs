@@ -1008,6 +1008,7 @@ impl Engine {
                                 target: entry.local_target(),
                                 off: None,
                                 down: entry.local_down(),
+                                taken_over: false,
                             },
                         );
                         self.logs.push(&name, format!("Online at {}", reg.url));
@@ -1077,9 +1078,11 @@ impl Engine {
             format!("Rejected: {message}")
         };
         self.end_registration(idx, code, message, line);
+        self.routes.remove_server(&self.servers[idx].cfg.name);
     }
 
-    /// Another connection took server `idx`'s name; the others stay up.
+    /// Another connection took server `idx`'s name; the others stay up. Its
+    /// route stays, marked, so its streams are reset rather than answered.
     fn taken_over(&mut self, idx: usize) {
         self.end_registration(
             idx,
@@ -1088,6 +1091,8 @@ impl Engine {
             format!("Taken over: {TAKEN_OVER_DETAIL}"),
         );
         self.servers[idx].taken_over = true;
+        self.routes
+            .update_server(&self.servers[idx].cfg.name, |r| r.taken_over = true);
     }
 
     fn end_registration(
@@ -1103,7 +1108,6 @@ impl Engine {
         }
         let name = entry.cfg.name.clone();
         entry.state = ServerState::Rejected { code, message };
-        self.routes.remove_server(&name);
         self.logs.push(&name, line);
     }
 
@@ -1206,16 +1210,8 @@ impl Engine {
     async fn on_disconnected(&mut self, r: DisconnectReason) {
         if let Some(conn) = r.conn_id {
             self.live.remove(&conn);
-            // An older connection ending while the current one is up only
-            // concerns sessions that saw it drained; one created since
-            // (welcomed on the current connection only) never knew it.
-            let older = self
-                .current
-                .is_some_and(|c| c != conn && self.live.contains(&c));
             self.each_session(|s| {
-                if !older || s.is_superseded(conn) {
-                    s.on_disconnected(conn);
-                }
+                s.on_disconnected(conn);
             })
             .await;
         }

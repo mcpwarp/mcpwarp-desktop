@@ -1087,7 +1087,19 @@ async fn a_conflict_takes_one_server_over_and_keeps_the_others() {
         unreachable!()
     };
     assert_eq!(code.as_str(), TAKEN_OVER);
-    assert!(t.h.routes().get("echo-alice.tunnel.mcpwarp.io").is_none());
+    // Its streams are reset from now on, not answered 404.
+    assert!(
+        t.h.routes()
+            .get("echo-alice.tunnel.mcpwarp.io")
+            .unwrap()
+            .taken_over
+    );
+    assert!(
+        !t.h.routes()
+            .get("files-alice.tunnel.mcpwarp.io")
+            .unwrap()
+            .taken_over
+    );
     assert!(active(&t.h.snapshot(), "files"));
     assert!(
         !t.fake.closed.load(Ordering::SeqCst),
@@ -1113,6 +1125,61 @@ async fn a_conflict_takes_one_server_over_and_keeps_the_others() {
     t.h.retry("echo").await.unwrap();
     assert_eq!(t.sent_names("register", 1).await, ["echo"]);
     assert_eq!(t.state("echo"), ServerState::Pending);
+    t.app(
+        2,
+        registered(
+            json!([{"name":"echo","id":"srv_1","url":URL_ECHO}]),
+            json!([]),
+        ),
+    );
+    t.wait(|s| active(s, "echo")).await;
+    assert!(
+        !t.h.routes()
+            .get("echo-alice.tunnel.mcpwarp.io")
+            .unwrap()
+            .taken_over
+    );
+}
+
+/// The edge sends `disable` to every connection of the owner, so one that
+/// arrives before `registered` may name another service: only the server
+/// whose `registered` carries that id is disabled.
+#[tokio::test]
+async fn a_disable_before_registered_disables_only_the_server_it_names() {
+    let mut t = Harness::new(vec![http("echo", 3000, true), http("files", 3001, true)]).await;
+    t.connect(1, false);
+    assert_eq!(t.sent_names("register", 2).await, ["echo", "files"]);
+    t.app(
+        1,
+        json!({"mcpwarp":{"v":1,"op":"disable","id":"srv_2","reason":"maintenance"}}),
+    );
+    t.app(
+        1,
+        registered(
+            json!([{"name":"echo","id":"srv_1","url":URL_ECHO},
+                   {"name":"files","id":"srv_2","url":URL_FILES}]),
+            json!([]),
+        ),
+    );
+    t.wait(|s| {
+        active(s, "echo") && matches!(s.servers[1].state, ServerState::DisabledRemote { .. })
+    })
+    .await;
+    assert_eq!(
+        t.state("files"),
+        ServerState::DisabledRemote {
+            reason: "maintenance".into()
+        }
+    );
+    let routes = t.h.routes();
+    assert_eq!(
+        routes.get("echo-alice.tunnel.mcpwarp.io").unwrap().off,
+        None
+    );
+    assert_eq!(
+        routes.get("files-alice.tunnel.mcpwarp.io").unwrap().off,
+        Some(crate::relay::Off::Dashboard)
+    );
 }
 
 /// The engine welcomes a session made on an already-live connection

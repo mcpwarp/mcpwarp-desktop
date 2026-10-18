@@ -138,6 +138,7 @@ fn route(name: &str, target: Option<String>) -> Route {
         target: target.map(|t| t.parse().unwrap()),
         off: None,
         down: None,
+        taken_over: false,
     }
 }
 
@@ -344,6 +345,68 @@ async fn a_route_turned_off_is_503_service_disabled() {
         assert_eq!(logs.lines("echo")[0].line, logged);
     }
     assert_eq!(state.requests(), 0);
+}
+
+/// §4.4: the `503` (row 3) beats the body cap's `413` (row 4).
+#[tokio::test]
+async fn a_route_turned_off_is_503_before_an_oversized_body() {
+    let (addr, state) = upstream().await;
+    let mut paused = route("echo", Some(format!("http://{addr}/mcp")));
+    paused.off = Some(Off::Paused);
+    let (relay, logs) = relay_with(
+        vec![
+            (HOST, paused),
+            (OTHER, route("files", Some(format!("http://{addr}/mcp")))),
+        ],
+        RelayConfig::default(),
+    );
+    let big = "x".repeat(4 * 1024 * 1024 + 1);
+    let resp = roundtrip(&relay, &post(HOST, "/mcp", &big)).await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.json(), json!({"error": "service disabled"}));
+    assert_eq!(
+        logs.lines("echo")[0].line,
+        "POST /mcp → 503 server is paused"
+    );
+    // A served host still gets the cap.
+    let resp = roundtrip(&relay, &post(OTHER, "/mcp", &big)).await;
+    assert_eq!(resp.status, 413);
+    assert_eq!(state.requests(), 0);
+}
+
+/// §3.3 / §4.4 row 0: a name another connection took is reset on any path,
+/// while the connection's other hosts are served.
+#[tokio::test]
+async fn a_taken_over_host_is_reset_and_the_others_are_served() {
+    let (addr, state) = upstream().await;
+    let mut taken = route("echo", Some(format!("http://{addr}/mcp")));
+    taken.taken_over = true;
+    let (relay, logs) = relay_with(
+        vec![
+            (HOST, taken),
+            (OTHER, route("files", Some(format!("http://{addr}/mcp")))),
+        ],
+        RelayConfig::default(),
+    );
+    for path in ["/mcp", "/elsewhere"] {
+        let mut peer = start(
+            &relay,
+            &post("Echo-Alice.tunnel.mcpwarp.io:443", path, "{}"),
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(ev, Some(PeerEvent::Reset { code, .. }) if code == ErrorCode::CANCEL),
+            "{path}: {ev:?}"
+        );
+    }
+    assert_eq!(state.requests(), 0);
+    assert!(logs.lines("echo").is_empty());
+    assert_eq!(
+        roundtrip(&relay, &post(OTHER, "/mcp", "{}")).await.status,
+        200
+    );
 }
 
 #[tokio::test]

@@ -153,23 +153,23 @@ head limits, only `/mcp` is served (any other path `404
 or lost connection (never a half-close) drops the handler and its local
 request at once. Streams carry no metadata: route by the `Host` header
 against the hostnames of registered `url`s; `Host` is the security
-boundary. Unknown host → `404 {"error":"not_found"}`, paused here or
-disabled on the dashboard → `503 {"error":"service disabled"}`, a server
-that runs here but isn't listening (a web server child down, PHASE3.md
-§10) → 503 with `Retry-After` and a fixed public reason, no target → 502.
+boundary. Per `Host`, after the head and before any body byte
+(`ServeContext::state_for_request`): a name another connection took over
+(`conflict`) → RESET `CANCEL` on any path, paused here or disabled on the
+dashboard → `503 {"error":"service disabled"}` on `/mcp` (so it beats the
+`413`). Then the handler, after the body: unknown host → `404
+{"error":"not_found"}`, a server that runs here but isn't listening (a web
+server child down, PHASE3.md §10) → 503 with `Retry-After` and a fixed
+public reason, no target → 502.
 Otherwise the request goes to the server's cached
 `ws_mixer_mcpwarp::bridge::Target` (one per server and local URL, rebuilt
 when the URL changes): `/mcp` maps onto the target's whole path, the
 inbound query is appended after the target's own, `Host` becomes the
 target's, `x-forwarded-host`/`x-forwarded-proto` carry the public ones,
 compression off, no response-body deadline. 30 s for response headers
-(`504`), unreachable `502`; both are the SDK's byte-exact replies.
-Known deviation from MCPWARP.md §4.4, caused by the crate: the SDK reads
-the body before the handler runs and its state callback can't tell hosts
-apart, so the unknown-host `404` and the disabled/down `503`s come after
-the body is read and capped (a paused host sent more than 4 MiB gets
-`413`, not `503`; a refused body is read, not discarded unread). See
-PHASE4-TRANSPORT.md §2.
+(`504`), unreachable `502`; both are the SDK's byte-exact replies
+(`bridge::target_reply` tells them from the local server's own). Full
+precedence in PHASE4-TRANSPORT.md §2.
 
 ## Local model
 

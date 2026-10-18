@@ -1,12 +1,13 @@
 # Phase 4: the official mcpwarp layer under the engine
 
 Design for moving the engine and the relay onto `ws-mixer-mcpwarp`
-(`../ws-mixer-rust/ws-mixer-mcpwarp`, lib `ws_mixer_mcpwarp`, tag
-`ws-mixer-mcpwarp-v0.1.0`) and `ws-mixer` 0.2.0 (tag `ws-mixer-v0.2.0`),
-both from the ws-mixer-rust checkout at `3a3c2f0`. Read
+(`../ws-mixer-rust/ws-mixer-mcpwarp`, lib `ws_mixer_mcpwarp`, 0.1.1, not
+tagged yet) and `ws-mixer` 0.2.0 (tag `ws-mixer-v0.2.0`), both from the
+ws-mixer-rust checkout at `0edca88`. Read
 [ARCHITECTURE.md](ARCHITECTURE.md) first. The integration guide is the
-"For mcpwarp-desktop" section of the ws-mixer-rust README; the spec is
-`MCPWARP.md` v0.6.1 with the 0.6.2/0.6.3 rulings the crate implements.
+"For mcpwarp-desktop" section of the ws-mixer-rust README and "Several
+services on one client" in the ws-mixer-mcpwarp README; the spec is
+`MCPWARP.md` v0.6.2 with the v0.6.3 `disable` rule the crate implements.
 
 Fixed and not reopened here: replace, don't wrap; one `Session` per server
 on our one shared client; `serve_stream` with a `Host`-dispatching handler;
@@ -45,7 +46,7 @@ config order, then each session's commands run to completion:
 | `Connected(conn)` | `live += conn`, `current = conn` (unchanged) | create a session for every server that wants one and has none; `on_welcome(conn)` on each |
 | `App(conn, body)` from a live conn | decodes once for engine-level ops: `error{UNSUPPORTED_VERSION}` closes the tunnel (hint unchanged; the sessions are dropped with the client), `error{CONNECTION_LIMIT}` sets the hint, a `registered` on `current` for a name with no live session and no closing one (whose own `unregister` releases it) is answered with `encode_unregister`, an `unregistered` for a server whose live session is registering or registered on `current` re-registers it with a fresh session (the edge may run them out of order) | `on_app(conn, body)` |
 | `Drain(conn, reason)` | `replaced` on a live conn: connection take-over (§5); on a conn already gone: ignored | `on_drain(conn, reason)` (not for `replaced`) |
-| `Disconnected(Some(conn))` | `live -= conn`; tunnel state as today (`classify_disconnect`, keyed by conn id) | `on_disconnected(conn)`; when `conn` is older than a live `current`, only sessions for which `is_superseded(conn)` (a session created after the drain never knew `conn` and would otherwise fall back to Connecting) |
+| `Disconnected(Some(conn))` | `live -= conn`; tunnel state as today (`classify_disconnect`, keyed by conn id) | `on_disconnected(conn)` on every session (a session created after the drain never knew `conn`; since 0.1.1 the session ignores it while another connection is live) |
 | `Disconnected(None)` | as today | nothing (a dial that made no connection) |
 | `Redial` | logged (`tracing::info`); it adds nothing the `Backoff` state lacks (`retry_in` is the same delay) | — |
 | timer due | — | `on_timer(id)` on its session |
@@ -62,14 +63,14 @@ Commands → engine effects:
 | `StartTimer` / `CancelTimer` | `timers` |
 | `Emit(Registered(reg))` | `Active{id, url}`, route set for `reg.url`'s host, "Online at …" |
 | `Emit(State(Connecting\|Registering))` | `Active` → `Pending` (`DisabledRemote` waits for the register reply) |
-| `Emit(Disabled{reason})` | `DisabledRemote{reason}` (`"disabled"`, the spec default, reads as no reason), route disabled |
+| `Emit(Disabled{reason})` | `DisabledRemote{reason}` (`"disabled"`, the spec default, reads as no reason), route disabled. A `disable` that arrives before `registered` is held by the session and emitted right after `Registered` only for the server whose id it names (0.1.1, v0.6.3 rule); the engine has no logic of its own for it |
 | `Emit(Enabled)` | `Pending`, "Enabled on the dashboard" |
 | `Emit(Retry{info})` | `Pending`, "Could not go online (…); retrying in N s" |
 | `Emit(Error{RegisterRefusal})` | refused after an earlier registration: `Rejected{code}`, session dropped, route removed |
 | `Emit(Error{..})` other | traced |
 | `Fatal(err)` with a register code | `Rejected{code, message}`, session dropped, route removed (per service; the connection stays) |
 | `Fatal(err)` with `UNSUPPORTED_VERSION` | already handled at engine level |
-| `CloseImmediate` from a `conflict` op | per service: `Rejected{code:"TAKEN_OVER"}`, sticky (`taken_over`), session dropped, route removed; the connection stays open for the others |
+| `CloseImmediate` from a `conflict` op | per service: `Rejected{code:"TAKEN_OVER"}`, sticky (`taken_over`), session dropped, route kept but marked `taken_over` (its streams are reset, §2) until it registers again or is removed; the connection stays open for the others |
 | `CloseGraceful` | the closing session is dropped |
 
 Per-server commands:
@@ -108,33 +109,48 @@ head limits, `/mcp` only (anything else `404 {"error":"not_found"}`), body
 buffered up to 4 MiB (`413` above), response framing (SSE chunk by chunk),
 peer reset aborts the handler.
 
-`ctx = ServeContext::new(|| ServeState::new(Registered).conflict(taken_over))`.
-The state closure has no request, so it can only carry connection-wide
-facts: `conflict` after a connection take-over (every later stream is reset
-`CANCEL`), otherwise `Registered`.
+`ctx = ServeContext::new(|| ServeState::new(Registered).conflict(taken_over))
+.state_for_request(request_state)`. The `new` closure is read when the
+stream arrives and carries the connection-wide fact: `conflict` after a
+connection take-over (every later stream is reset `CANCEL`).
+`request_state` runs once per request after the head, before the path
+check and before any body byte. It keys the route by `RequestInfo::host()`
+(port dropped, lowercase, trailing dot dropped, as `Dispatch` keys it):
+
+| Route | State | SDK answer |
+|---|---|---|
+| `taken_over` (this server's name went to another connection, §3.3) | `Registered`, `conflict(true)` | RESET `CANCEL` "service taken over by another connection", on any path, body unread |
+| `off: Some(Paused \| Dashboard)` | `Disabled` | `/mcp`: `503 {"error":"service disabled"}`, body discarded unread; logged here as `POST /mcp → 503 server is paused` / `disabled on the dashboard`. Other paths: `404` |
+| none, or anything else | `Registered` | on to `Dispatch` (`404` for other paths, `413` over the cap) |
+
+There is no `RegistrationState` for "no such service" (the README's
+sketch returns `Unavailable`, a `503`, for an unknown host); an unknown host
+stays `Registered` here so that it keeps its `404` from `Dispatch`.
 
 `Dispatch::call(req)`: `host = req.uri().host()` (lowercase, trailing dot
 dropped) → `RouteTable::get(host)`:
 
 | Route | Response |
 |---|---|
-| none | `404 {"error":"not_found"}` |
-| `off: Some(Paused \| Dashboard)` (paused here or disabled on the dashboard; the log line says which) | `503 {"error":"service disabled"}`, the SDK's §4.4 wording, as an app response |
+| none, or `taken_over` | `404 {"error":"not_found"}` |
+| `off: Some(..)` | `503 {"error":"service disabled"}` as an app response: only reached when the route was turned off while the body was read |
 | `down: Some{reason, retry_after}` | `503`, `Retry-After: N`, `text/plain` `"<reason>\n"`: the existing fixed public reasons ("The server is starting." …); never touches the port |
 | `target: None` | `502 {"error":"local server unreachable"}` |
 | otherwise | the cached `Target` for (server name, local URL): `target.clone().call(req)`; its untouched `502`/`504` are written byte-exact by the SDK |
 
-**Known deviation from §4.4 precedence, caused by the crate.** The SDK
-reads (and caps) the body before it calls the handler, and the state
-closure can't tell hosts apart, so the unknown host `404`, the
-paused/disabled `503` and the down `503` come after the body: a paused
-host sent a body over 4 MiB gets `413`, not `503`, and a refused request's
-body is read in full (up to the cap) instead of being discarded unread.
-The `/mcp` path rule (`404`) still comes first. Fixing it needs a
-host-aware state callback in `ServeContext`.
+Resulting precedence (§4.4): connection take-over RESET (row 0); bad head
+(row 1); taken-over host RESET; other path `404` (row 2); paused/disabled
+`503` (row 3); body over 4 MiB `413` (row 4); then `Dispatch`: unknown host
+`404`, down `503` + `Retry-After`, no target `502`, the local server. The
+last group is app responses, so their body is read (up to the cap) first:
+an unknown host or a down server sent more than 4 MiB gets `413`. The down
+`503` stays an app response because the SDK's own `503` has no
+`Retry-After`.
 
 Every answer is logged on the server's log book as before:
-`POST /mcp → 200 (12 ms)`, `→ 503 The server is starting.`
+`POST /mcp → 200 (12 ms)`, `→ 503 The server is starting.`; a `502`/`504`
+that `bridge::target_reply` marks as the `Target`'s own adds "local server
+is unreachable" / "local server did not answer in time".
 
 **Target cache**: `Mutex<HashMap<name, (Url, Target)>>`. A lookup with the
 same URL clones the cached `Target` (shared hyper pool); a different URL
@@ -209,15 +225,20 @@ Reconnecting in N s, Too many devices…).
   `redials_are_consumed_without_changing_the_state`,
   `try_again_on_a_taken_over_server_while_offline_waits_for_the_welcome`,
   `every_session_made_while_connected_registers_at_once`,
-  `a_session_made_during_a_drain_ignores_the_old_connections_end`,
+  `a_session_made_during_a_drain_ignores_the_old_connections_end` (since
+  0.1.1 on the session's own rule, with no engine-side filter),
+  `a_disable_before_registered_disables_only_the_server_it_names`,
   `identity_is_the_sdks_with_the_product_integration`; the conflict test
-  also checks that `retry_rejected` leaves a taken-over server alone.
+  also checks that `retry_rejected` leaves a taken-over server alone and
+  that its route stays marked `taken_over` until it registers again.
   Tauri: `the_engine_shutdown_fits_the_quit_bound`.
 - **Relay** (`relay/tests.rs`), on `Stream::new_in_memory` (ws-mixer
   `test-util`) against a hyper upstream: host dispatch to two servers,
   unknown host `404` (prefix, suffix and subdomain lookalikes too), other
   paths `404` without reaching the target,
-  disabled `503`, down `503` + `Retry-After` never connecting, SSE arriving
+  disabled `503`, and before an oversized body (not `413`), a taken-over
+  host reset on any path while the others are served, down `503` +
+  `Retry-After` never connecting, SSE arriving
   incrementally, a peer reset while waiting and while streaming closes the
   upstream connection, the `Target` cache reused for one URL and replaced
   for a new one, unreachable `502` byte-exact, slow headers `504`, the
@@ -248,9 +269,11 @@ Reconnecting in N s, Too many devices…).
    (`Closed`, not fatal, with a hint) instead of redialing.
 7. Request path: the SDK's bridge. Only `/mcp` is served (other paths
    `404`, no pass-through); request bodies are buffered, 4 MiB cap (`413`);
-   unknown host `404 {"error":"not_found"}`, disabled/paused `503
-   {"error":"service disabled"}`, down `503` + `Retry-After` (text
-   unchanged), no target `502`; the `Target` adds `x-forwarded-host` /
+   taken-over host RESET `CANCEL` and disabled/paused `503
+   {"error":"service disabled"}`, both decided per `Host` before the body
+   (`state_for_request`); unknown host `404 {"error":"not_found"}`, down
+   `503` + `Retry-After` (text unchanged), no target `502`, all three after
+   the body (§2 has the full order); the `Target` adds `x-forwarded-host` /
    `x-forwarded-proto` and appends the inbound query after the target's
    own (it used to merge, inbound winning). 30 s for response headers,
    no separate connect timeout; the head is the SDK's (64 KiB, 10 s,
