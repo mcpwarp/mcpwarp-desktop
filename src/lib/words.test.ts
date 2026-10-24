@@ -292,9 +292,8 @@ describe("app bar", () => {
     expect(LABELS.settings).toBe("Settings");
     expect(LABELS.dashboard).toBe("Dashboard");
     expect(LABELS.signOut).toBe("Sign out");
-    expect(LABELS.signOutConfirm).toBe(
-      "Sign out of mcpwarp? Your servers stop being public until you sign in again.",
-    );
+    expect(LABELS.signOutTitle).toBe("Sign out of mcpwarp?");
+    expect(LABELS.signOutMessage).toBe("Your servers stop being public until you sign in again.");
     expect(LABELS.cancel).toBe("Cancel");
     expect(LABELS.stopAll).toBe("Stop all traffic");
     expect(LABELS.allStopped).toBe("All traffic stopped");

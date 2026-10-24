@@ -117,25 +117,6 @@
 <Sheet title="Settings" {onclose} width={540}>
   <div class="sections" inert={confirmAwake}>
     <section>
-      <h3>Account</h3>
-      <div class="line">
-        {#if app.auth.state === "signed_in"}
-          <div class="who">
-            <span class="account selectable">
-              {app.auth.account ?? (app.auth.method === "access_token" ? "Access token" : "Signed in")}
-            </span>
-            <span class="hint">
-              {app.auth.method === "access_token" ? "Signed in with an access token" : "Signed in with your browser"}
-            </span>
-          </div>
-        {:else}
-          <span class="hint">Not signed in.</span>
-        {/if}
-      </div>
-      <button class="link small" type="button" onclick={() => app.openTarget("dashboard")}>Open dashboard</button>
-    </section>
-
-    <section>
       <h3>General</h3>
       <label class="line toggle">
         <span>
@@ -269,19 +250,6 @@
     padding: 12px 14px;
     border-radius: var(--r-md);
     background: color-mix(in srgb, var(--sunken) 55%, var(--surface));
-  }
-  .who {
-    display: grid;
-    min-width: 0;
-  }
-  .account {
-    font-weight: 600;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .small {
-    font-size: 12px;
-    justify-self: start;
   }
   .block {
     display: block;

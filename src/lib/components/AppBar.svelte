@@ -1,9 +1,15 @@
 <script lang="ts">
-  import { tick } from "svelte";
   import { app } from "$lib/state.svelte";
   import { LABELS, appStatus } from "$lib/words";
 
-  let { onsettings }: { onsettings: () => void } = $props();
+  let {
+    onsettings,
+    onsignout,
+  }: {
+    onsettings: () => void;
+    /** Asks to sign out; the page shows the confirmation. */
+    onsignout: () => void;
+  } = $props();
 
   const status = $derived(appStatus(app.auth, app.tunnel, app.servers, app.retryAt, app.now));
   // Stopped for good: nothing reconnects by itself.
@@ -12,17 +18,8 @@
   const spoken = $derived(
     app.tunnel.state === "backoff" && status.tone === "busy" ? "Reconnecting" : status.word,
   );
-  const uid = $props.id();
   let reconnecting = $state(false);
-  let signingOut = $state(false);
-  let confirming = $state(false);
   let height = $state(0);
-  let signOutBtn: HTMLButtonElement | undefined = $state();
-  let cancelBtn: HTMLButtonElement | undefined = $state();
-  let confirmEl: HTMLElement | undefined = $state();
-  let blurTimer: ReturnType<typeof setTimeout> | undefined;
-
-  $effect(() => () => clearTimeout(blurTimer));
 
   // Sheets and the logs drawer open just below the bar, whatever its height.
   $effect(() => {
@@ -34,41 +31,6 @@
     reconnecting = true;
     await app.reconnect();
     reconnecting = false;
-  }
-
-  // On success the bar loses Sign out with the signed-in state.
-  async function signOut() {
-    signingOut = true;
-    await app.signOut();
-    signingOut = false;
-    if (app.auth.state === "signed_in") cancel(true);
-    else confirming = false;
-  }
-
-  async function cancel(refocus: boolean) {
-    clearTimeout(blurTimer);
-    confirming = false;
-    if (!refocus) return;
-    await tick();
-    signOutBtn?.focus();
-  }
-
-  // Asking focuses "Cancel"; Esc or "Cancel" goes back to the button.
-  $effect(() => {
-    if (!confirming) return;
-    cancelBtn?.focus();
-    return app.layer(() => {
-      if (!signingOut) cancel(true);
-    });
-  });
-
-  // Focus leaving the confirmation backs out of it, after a moment.
-  function onconfirmfocusout(e: FocusEvent) {
-    if (confirmEl?.contains(e.relatedTarget as Node | null)) return;
-    clearTimeout(blurTimer);
-    blurTimer = setTimeout(() => {
-      if (!signingOut && !confirmEl?.contains(document.activeElement)) cancel(false);
-    }, 200);
   }
 </script>
 
@@ -85,14 +47,7 @@
       <button class="btn" type="button" disabled={reconnecting} onclick={reconnect}>{LABELS.reconnect}</button>
     {/if}
     {#if app.auth.state === "signed_in"}
-      <button
-        class="btn"
-        type="button"
-        aria-expanded={confirming}
-        aria-controls={confirming ? `${uid}-signout` : undefined}
-        bind:this={signOutBtn}
-        onclick={() => (confirming ? cancel(false) : (confirming = true))}>{LABELS.signOut}</button
-      >
+      <button class="btn" type="button" aria-haspopup="dialog" onclick={onsignout}>{LABELS.signOut}</button>
     {/if}
     {#if status.detail}
       <span class="detail" title={status.detail} aria-hidden="true">{status.detail}</span>
@@ -125,25 +80,6 @@
       </button>
     </span>
   </div>
-  {#if confirming && app.auth.state === "signed_in"}
-    <!-- Mouse presses keep focus inside, so only leaving it (Tab, a click elsewhere) backs out. -->
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <div
-      class="confirm"
-      role="group"
-      id="{uid}-signout"
-      aria-labelledby="{uid}-signout-text"
-      bind:this={confirmEl}
-      onfocusout={onconfirmfocusout}
-      onmousedown={(e) => e.preventDefault()}
-    >
-      <p id="{uid}-signout-text">{LABELS.signOutConfirm}</p>
-      <button class="btn sign-out" type="button" disabled={signingOut} onclick={signOut}>{LABELS.signOut}</button>
-      <button class="btn" type="button" disabled={signingOut} bind:this={cancelBtn} onclick={() => cancel(true)}
-        >{LABELS.cancel}</button
-      >
-    </div>
-  {/if}
 </header>
 
 <style>
@@ -220,21 +156,6 @@
     white-space: nowrap;
     margin-right: 4px;
   }
-  /* Asking to sign out opens a strip under the line, like a row's Remove. */
-  .confirm {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    padding: 3px 3px 3px 10px;
-    border-radius: var(--r-sm);
-    background: var(--bad-soft);
-  }
-  .confirm p {
-    flex: 1;
-    min-width: 0;
-    color: var(--ink);
-  }
   /* One header button style; the footer's buttons match it. */
   .bar .btn {
     flex: none;
@@ -253,12 +174,5 @@
   .bar .btn svg {
     flex: none;
     color: var(--ink-2);
-  }
-  .bar .btn.sign-out {
-    border-color: color-mix(in srgb, var(--bad) 45%, transparent);
-    color: var(--bad);
-  }
-  .bar .btn.sign-out:hover:not(:disabled) {
-    border-color: var(--bad);
   }
 </style>

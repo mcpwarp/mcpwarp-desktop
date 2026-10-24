@@ -15,11 +15,14 @@ one server. Only the account truncates at narrow widths; nothing wraps.
 After it, when they apply: "Reconnect", **Sign out** (while signed in), and
 the state's one-line explanation. Right: "Staying awake" (only while held),
 then **Dashboard ↗** and **Settings** (16 px outline gear + label). Sign out
-is an account action, not a setting, so it lives in the bar. It asks first,
-like a row's Remove: a strip opens under the line, "Sign out of mcpwarp?
-Your servers stop being public until you sign in again." with **Sign out**
-(danger text) and **Cancel**, and focus moves to Cancel. Esc, Cancel or
-focus leaving the strip backs out; Esc and Cancel put focus back on Sign out.
+is an account action, not a setting, so it lives in the bar, and the
+Settings sheet has no Account section (Dashboard is in the bar too). Sign
+out asks first in a small dialog centred in the window (a `centered` Sheet:
+scrim, page behind inert): "Sign out of mcpwarp?" / "Your servers stop
+being public until you sign in again." with **Cancel** and **Sign out**
+(filled danger). Focus starts on Cancel; Esc, the scrim or Cancel close it
+and focus goes back to the Sign out button. The app has no native dialog
+plugin, so this is in-app rather than a system alert.
 
 The footer is the kill switch, at the bottom of the window: same solid
 `--paper`, a `--line` hairline above it, padding 10 px 14 px (about 52 px).

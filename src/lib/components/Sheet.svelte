@@ -14,6 +14,8 @@
     width = 520,
     onback,
     backDisabled = false,
+    centered = false,
+    describedby,
   }: {
     title: string;
     onclose: () => void;
@@ -23,6 +25,10 @@
     /** Shows "← Back" in the header, for a sheet with steps. */
     onback?: () => void;
     backDisabled?: boolean;
+    /** A small confirmation in the middle of the window, not a sheet from the top. */
+    centered?: boolean;
+    /** Id of the text that explains the dialog. */
+    describedby?: string;
   } = $props();
 
   let panel: HTMLElement | undefined = $state();
@@ -41,9 +47,11 @@
 <div class="scrim" transition:fade={{ duration: 140 }} onclick={onclose} role="presentation"></div>
 <div
   class="sheet"
+  class:centered
   role="dialog"
   aria-modal="true"
   aria-label={title}
+  aria-describedby={describedby}
   tabindex="-1"
   bind:this={panel}
   style:width="{width}px"
@@ -58,9 +66,11 @@
       {/if}
       <h2>{title}</h2>
     </div>
-    <button class="btn quiet small close" data-close type="button" onclick={onclose} aria-label="Close">
-      Esc
-    </button>
+    {#if !centered}
+      <button class="btn quiet small close" data-close type="button" onclick={onclose} aria-label="Close">
+        Esc
+      </button>
+    {/if}
   </header>
   <div class="body">
     {@render children()}
@@ -92,6 +102,12 @@
     border-radius: 0 0 var(--r-lg) var(--r-lg);
     box-shadow: var(--shadow-pop);
     z-index: 41;
+  }
+  .sheet.centered {
+    top: 50%;
+    translate: -50% -50%;
+    border-top: 1px solid var(--line);
+    border-radius: var(--r-lg);
   }
   .sheet:focus {
     outline: none;

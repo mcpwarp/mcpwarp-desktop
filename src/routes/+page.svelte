@@ -11,6 +11,8 @@
   import SettingsSheet from "$lib/components/SettingsSheet.svelte";
   import LogsDrawer from "$lib/components/LogsDrawer.svelte";
   import ServerSettingsSheet from "$lib/components/ServerSettingsSheet.svelte";
+  import Sheet from "$lib/components/Sheet.svelte";
+  import { LABELS } from "$lib/words";
 
   /** The Add server sheet, and the step it opens on. */
   let adding = $state<"choose" | "form" | "command" | "package" | null>(null);
@@ -19,6 +21,8 @@
   let serverSettings = $state<string | null>(null);
   let logsFor = $state<string | null>(null);
   let logsReturn = $state<HTMLElement | undefined>();
+  let confirmSignOut = $state(false);
+  let signingOut = $state(false);
   let failed = $state<string | null>(null);
 
   onMount(() => {
@@ -36,15 +40,26 @@
       adding = null;
       logsFor = null;
       serverSettings = null;
+      confirmSignOut = false;
     }
   });
+
+  async function signOut() {
+    signingOut = true;
+    await app.signOut();
+    signingOut = false;
+    confirmSignOut = false;
+  }
 
   const settingsServer = $derived(app.servers.find((s) => s.name === serverSettings) ?? null);
 </script>
 
-<div class="app" inert={adding !== null || settingsOpen || logsFor !== null || serverSettings !== null}>
+<div
+  class="app"
+  inert={adding !== null || settingsOpen || logsFor !== null || serverSettings !== null || confirmSignOut}
+>
   {#if app.loaded && !failed}
-    <AppBar onsettings={() => (settingsOpen = true)} />
+    <AppBar onsettings={() => (settingsOpen = true)} onsignout={() => (confirmSignOut = true)} />
   {/if}
   <div class="content">
     {#each app.banners as b (b)}
@@ -113,8 +128,32 @@
 {#if settingsServer}
   <ServerSettingsSheet server={settingsServer} onclose={() => (serverSettings = null)} />
 {/if}
+{#if confirmSignOut}
+  <Sheet
+    title={LABELS.signOutTitle}
+    centered
+    describedby="signout-message"
+    width={400}
+    onclose={() => {
+      if (!signingOut) confirmSignOut = false;
+    }}
+  >
+    <p id="signout-message" class="confirm-body">{LABELS.signOutMessage}</p>
+    {#snippet footer()}
+      <button class="btn" type="button" disabled={signingOut} onclick={() => (confirmSignOut = false)}>
+        {LABELS.cancel}
+      </button>
+      <button class="btn danger" type="button" disabled={signingOut} onclick={signOut}>{LABELS.signOut}</button>
+    {/snippet}
+  </Sheet>
+{/if}
 
 <style>
+  .confirm-body {
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--ink-2);
+  }
   .app {
     height: 100vh;
     display: flex;
