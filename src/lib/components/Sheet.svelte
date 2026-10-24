@@ -83,7 +83,7 @@
     left: 50%;
     translate: -50% 0;
     max-width: calc(100vw - 48px);
-    max-height: calc(100vh - var(--appbar-h) - 24px);
+    max-height: calc(100vh - var(--appbar-h) - var(--footer-h) - 24px);
     display: flex;
     flex-direction: column;
     background: var(--surface);

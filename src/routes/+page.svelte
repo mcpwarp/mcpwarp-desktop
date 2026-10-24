@@ -6,6 +6,7 @@
   import EmptyState from "$lib/components/EmptyState.svelte";
   import ServerRow from "$lib/components/ServerRow.svelte";
   import AppBar from "$lib/components/AppBar.svelte";
+  import TrafficFooter from "$lib/components/TrafficFooter.svelte";
   import AddServerSheet from "$lib/components/AddServerSheet.svelte";
   import SettingsSheet from "$lib/components/SettingsSheet.svelte";
   import LogsDrawer from "$lib/components/LogsDrawer.svelte";
@@ -95,6 +96,9 @@
       </div>
     {/if}
   </div>
+  {#if app.loaded && !failed}
+    <TrafficFooter />
+  {/if}
 </div>
 
 {#if adding}

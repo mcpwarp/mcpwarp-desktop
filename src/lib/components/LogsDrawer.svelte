@@ -97,7 +97,7 @@
     position: fixed;
     top: var(--appbar-h);
     right: 0;
-    bottom: 0;
+    bottom: var(--footer-h);
     width: min(520px, 70vw);
     display: flex;
     flex-direction: column;

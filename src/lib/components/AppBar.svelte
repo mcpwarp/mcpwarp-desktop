@@ -8,17 +8,21 @@
   const status = $derived(appStatus(app.auth, app.tunnel, app.servers, app.retryAt, app.now));
   // Stopped for good: nothing reconnects by itself.
   const canReconnect = $derived(app.auth.state === "signed_in" && app.tunnel.state === "closed");
-  const stopped = $derived(app.trafficStopped && app.auth.state === "signed_in");
-  const canStop = $derived(!app.trafficStopped && !app.needsSignIn);
   // Read out without the per-second countdown.
   const spoken = $derived(
     app.tunnel.state === "backoff" && status.tone === "busy" ? "Reconnecting" : status.word,
   );
+  const uid = $props.id();
   let reconnecting = $state(false);
-  let switching = $state(false);
+  let signingOut = $state(false);
+  let confirming = $state(false);
   let height = $state(0);
-  let stopBtn: HTMLButtonElement | undefined = $state();
-  let resumeBtn: HTMLButtonElement | undefined = $state();
+  let signOutBtn: HTMLButtonElement | undefined = $state();
+  let cancelBtn: HTMLButtonElement | undefined = $state();
+  let confirmEl: HTMLElement | undefined = $state();
+  let blurTimer: ReturnType<typeof setTimeout> | undefined;
+
+  $effect(() => () => clearTimeout(blurTimer));
 
   // Sheets and the logs drawer open just below the bar, whatever its height.
   $effect(() => {
@@ -32,15 +36,39 @@
     reconnecting = false;
   }
 
-  // Stop and Resume replace each other; focus follows if it was on the one that went.
-  async function setStopped(stop: boolean) {
-    switching = true;
-    await app.setTrafficStopped(stop);
-    switching = false;
+  // On success the bar loses Sign out with the signed-in state.
+  async function signOut() {
+    signingOut = true;
+    await app.signOut();
+    signingOut = false;
+    if (app.auth.state === "signed_in") cancel(true);
+    else confirming = false;
+  }
+
+  async function cancel(refocus: boolean) {
+    clearTimeout(blurTimer);
+    confirming = false;
+    if (!refocus) return;
     await tick();
-    if (!document.activeElement || document.activeElement === document.body) {
-      (stop ? resumeBtn : stopBtn)?.focus();
-    }
+    signOutBtn?.focus();
+  }
+
+  // Asking focuses "Cancel"; Esc or "Cancel" goes back to the button.
+  $effect(() => {
+    if (!confirming) return;
+    cancelBtn?.focus();
+    return app.layer(() => {
+      if (!signingOut) cancel(true);
+    });
+  });
+
+  // Focus leaving the confirmation backs out of it, after a moment.
+  function onconfirmfocusout(e: FocusEvent) {
+    if (confirmEl?.contains(e.relatedTarget as Node | null)) return;
+    clearTimeout(blurTimer);
+    blurTimer = setTimeout(() => {
+      if (!signingOut && !confirmEl?.contains(document.activeElement)) cancel(false);
+    }, 200);
   }
 </script>
 
@@ -49,13 +77,22 @@
   <div class="line">
     <p class="status">
       <span class="dot {status.tone}" aria-hidden="true"></span>
-      <!-- Stopped: line 2 says so, next to Resume. -->
-      {#if !stopped}<span class="word">{status.word}</span>{/if}
+      <span class="word">{status.word}</span>
       {#if status.account}<span class="part account" title={status.account}>{status.account}</span>{/if}
-      {#if status.count}<span class="part">{status.count}</span>{/if}
+      {#if status.count}<span class="part count">{status.count}</span>{/if}
     </p>
     {#if canReconnect}
       <button class="btn" type="button" disabled={reconnecting} onclick={reconnect}>{LABELS.reconnect}</button>
+    {/if}
+    {#if app.auth.state === "signed_in"}
+      <button
+        class="btn"
+        type="button"
+        aria-expanded={confirming}
+        aria-controls={confirming ? `${uid}-signout` : undefined}
+        bind:this={signOutBtn}
+        onclick={() => (confirming ? cancel(false) : (confirming = true))}>{LABELS.signOut}</button
+      >
     {/if}
     {#if status.detail}
       <span class="detail" title={status.detail} aria-hidden="true">{status.detail}</span>
@@ -88,24 +125,23 @@
       </button>
     </span>
   </div>
-  {#if stopped}
-    <div class="line">
-      <p class="status">
-        <span class="dot stopped" aria-hidden="true"></span>
-        <span class="word">{LABELS.allStopped}</span>
-      </p>
-      <button class="btn primary" type="button" disabled={switching} bind:this={resumeBtn} onclick={() => setStopped(false)}>
-        {LABELS.resume}
-      </button>
-    </div>
-  {:else if canStop}
-    <div class="line">
-      <!-- Deliberate, not inviting: outlined in the danger colour, never filled. -->
-      <button class="btn stop" type="button" disabled={switching} bind:this={stopBtn} onclick={() => setStopped(true)}>
-        <svg viewBox="0 0 10 10" width="8" height="8" aria-hidden="true"><rect width="10" height="10" rx="1.5" fill="currentColor" /></svg>
-        {LABELS.stopAll}
-      </button>
-      <p class="hint" title={LABELS.stopAllHint}>{LABELS.stopAllHint}</p>
+  {#if confirming && app.auth.state === "signed_in"}
+    <!-- Mouse presses keep focus inside, so only leaving it (Tab, a click elsewhere) backs out. -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="confirm"
+      role="group"
+      id="{uid}-signout"
+      aria-labelledby="{uid}-signout-text"
+      bind:this={confirmEl}
+      onfocusout={onconfirmfocusout}
+      onmousedown={(e) => e.preventDefault()}
+    >
+      <p id="{uid}-signout-text">{LABELS.signOutConfirm}</p>
+      <button class="btn sign-out" type="button" disabled={signingOut} onclick={signOut}>{LABELS.signOut}</button>
+      <button class="btn" type="button" disabled={signingOut} bind:this={cancelBtn} onclick={() => cancel(true)}
+        >{LABELS.cancel}</button
+      >
     </div>
   {/if}
 </header>
@@ -157,14 +193,14 @@
     content: "·";
     margin-right: 8px;
   }
-  .dot + .part::before {
-    content: none;
-  }
   .account {
     max-width: 22ch;
   }
-  .detail,
-  .hint {
+  /* Only the account gives way when space runs out. */
+  .count {
+    flex: none;
+  }
+  .detail {
     color: var(--muted);
     white-space: nowrap;
     overflow: hidden;
@@ -184,7 +220,22 @@
     white-space: nowrap;
     margin-right: 4px;
   }
-  /* One header button style; Resume keeps its primary colours. */
+  /* Asking to sign out opens a strip under the line, like a row's Remove. */
+  .confirm {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 3px 3px 3px 10px;
+    border-radius: var(--r-sm);
+    background: var(--bad-soft);
+  }
+  .confirm p {
+    flex: 1;
+    min-width: 0;
+    color: var(--ink);
+  }
+  /* One header button style; the footer's buttons match it. */
   .bar .btn {
     flex: none;
     display: inline-flex;
@@ -193,27 +244,21 @@
     padding: 0 12px;
     gap: 6px;
     font-size: 13px;
-  }
-  .bar .btn:not(.primary) {
     background: var(--surface);
     border-color: var(--line-strong);
   }
-  .bar .btn:not(.primary):hover:not(:disabled) {
+  .bar .btn:hover:not(:disabled) {
     background: var(--sunken);
   }
   .bar .btn svg {
     flex: none;
     color: var(--ink-2);
   }
-  .bar .btn.stop {
+  .bar .btn.sign-out {
     border-color: color-mix(in srgb, var(--bad) 45%, transparent);
     color: var(--bad);
   }
-  .bar .btn.stop svg {
-    color: currentColor;
-  }
-  .bar .btn.stop:hover:not(:disabled) {
-    background: var(--bad-soft);
+  .bar .btn.sign-out:hover:not(:disabled) {
     border-color: var(--bad);
   }
 </style>

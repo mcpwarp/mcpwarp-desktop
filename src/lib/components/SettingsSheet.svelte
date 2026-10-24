@@ -128,9 +128,6 @@
               {app.auth.method === "access_token" ? "Signed in with an access token" : "Signed in with your browser"}
             </span>
           </div>
-          <button class="btn" type="button" onclick={async () => { await app.signOut(); onclose(); }}>
-            Sign out
-          </button>
         {:else}
           <span class="hint">Not signed in.</span>
         {/if}
