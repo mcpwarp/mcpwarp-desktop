@@ -299,15 +299,16 @@ at any time.
 - Empty state: "Add a server" with cards. This phase ships only
   "Running on my computer" (URL or port; probe shows green/red before saving).
 - Server row: name, status dot, public URL, Copy button, and inline buttons
-  (Connect / Pause or Resume / Logs / Settings for servers that run here /
+  (Use in… / Pause or Resume / Logs / Settings for servers that run here /
   Remove). Remove asks first with an
   inline confirmation in the same spot. Plain words, no protocol jargon.
 - Tray icon with connection state (a hollow red ring while traffic is
-  stopped), Open, Pause all servers, Stop all traffic / Start traffic and
+  stopped), Open, Pause all servers, Stop all traffic / Resume traffic and
   Quit. Closing the window hides to tray; the tunnel keeps running.
-- While traffic is stopped the status bar reads "Stopped by you" with
-  "Start traffic", server rows read "Stopped", and "Staying awake" shows
-  only while the keep-awake assertion is actually held.
+- While traffic is stopped the app bar reads "All traffic stopped" with
+  "Resume traffic", server rows read "Stopped", and "Staying awake" shows
+  only while the keep-awake assertion is actually held. App bar layout and
+  states: `docs/UX.md`.
 - macOS first; code must compile for Windows and Linux but needs no polish.
 
 ## Phase 3: "From a package" servers

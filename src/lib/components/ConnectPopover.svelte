@@ -3,10 +3,26 @@
   import { fly } from "svelte/transition";
   import { CONNECT_GUIDES, type ConnectClient } from "$lib/docs";
   import { app } from "$lib/state.svelte";
+  import { LABELS } from "$lib/words";
 
-  let { url, onclose }: { url: string; onclose: () => void } = $props();
+  let {
+    url,
+    id,
+    anchor,
+    focusFirst,
+    onclose,
+  }: {
+    url: string;
+    id: string;
+    /** Holds the button and this popover; clicks inside it don't close. */
+    anchor: HTMLElement | undefined;
+    /** Opened from the keyboard: move focus in. */
+    focusFirst: boolean;
+    onclose: () => void;
+  } = $props();
 
   const uid = $props.id();
+  let pop: HTMLElement | undefined = $state();
   const clients: { id: ConnectClient; label: string }[] = [
     { id: "claude", label: "Claude" },
     { id: "chatgpt", label: "ChatGPT" },
@@ -15,6 +31,14 @@
   let tablist: HTMLElement | undefined = $state();
 
   $effect(() => app.layer(() => onclose()));
+
+  $effect(() => {
+    if (focusFirst) pop?.querySelector<HTMLElement>('button:not([tabindex="-1"])')?.focus();
+  });
+
+  function onwindowclick(e: MouseEvent) {
+    if (!anchor?.contains(e.target as Node | null)) onclose();
+  }
 
   function ontabkeydown(e: KeyboardEvent) {
     const i = clients.findIndex((c) => c.id === app.connectClient);
@@ -42,18 +66,18 @@
   }
 </script>
 
-<svelte:window onclick={onclose} />
+<svelte:window onclick={onwindowclick} />
 
-<!-- svelte-ignore a11y_click_events_have_key_events -->
 <div
   class="pop"
   role="dialog"
-  aria-label="Connect a client"
+  {id}
+  aria-label={LABELS.useInTitle}
   tabindex="-1"
-  onclick={(e) => e.stopPropagation()}
+  bind:this={pop}
   transition:fly={{ y: -4, duration: 120 }}
 >
-  <p class="title">Connect a client</p>
+  <p class="title">{LABELS.useInTitle}</p>
   <div class="segments" role="tablist" aria-label="Client" tabindex="-1" bind:this={tablist} onkeydown={ontabkeydown}>
     {#each clients as c (c.id)}
       <button

@@ -3,7 +3,7 @@
   import { shortLocal } from "$lib/normalize";
   import { packageLabel } from "$lib/packages";
   import { app } from "$lib/state.svelte";
-  import { serverStatus } from "$lib/words";
+  import { LABELS, serverStatus } from "$lib/words";
   import CopyButton from "./CopyButton.svelte";
   import ConnectPopover from "./ConnectPopover.svelte";
   import { tick } from "svelte";
@@ -23,6 +23,7 @@
   let confirming = $state(false);
   let removing = $state(false);
   let connectOpen = $state(false);
+  let connectByKeyboard = $state(false);
   let busy = $state(false);
   let connectAnchor: HTMLElement | undefined = $state();
   let connectBtn: HTMLButtonElement | undefined = $state();
@@ -141,7 +142,7 @@
         onfocusout={onconfirmfocusout}
         onmousedown={(e) => e.preventDefault()}
       >
-        <p id="{uid}-confirm">Remove <strong>{server.name}</strong>? Anything connected to it will lose access.</p>
+        <p id="{uid}-confirm">Remove <strong>{server.name}</strong>? Any app using it will lose access.</p>
         <button class="btn small danger" type="button" disabled={busy} onclick={remove}>Remove</button>
         <button class="btn small" type="button" disabled={removing} bind:this={keepBtn} onclick={() => keep(true)}
           >Keep</button
@@ -153,17 +154,31 @@
           <button
             class="btn small"
             type="button"
+            aria-label="{LABELS.useIn} {server.name}"
             aria-expanded={connectOpen}
+            aria-haspopup="dialog"
+            aria-controls={connectOpen ? `${uid}-use` : undefined}
+            title={LABELS.useInTitle}
             bind:this={connectBtn}
             onclick={(e) => {
-              e.stopPropagation();
+              // A click from Enter or Space has no pointer detail.
+              connectByKeyboard = e.detail === 0;
               connectOpen = !connectOpen;
             }}
           >
-            Connect
+            {LABELS.useIn}
+            <svg viewBox="0 0 10 6" width="8" height="5" aria-hidden="true">
+              <path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
           </button>
           {#if connectOpen}
-            <ConnectPopover url={publicUrl} onclose={closeConnect} />
+            <ConnectPopover
+              url={publicUrl}
+              id="{uid}-use"
+              anchor={connectAnchor}
+              focusFirst={connectByKeyboard}
+              onclose={closeConnect}
+            />
           {/if}
         </div>
       {/if}
@@ -235,7 +250,7 @@
           class="btn small"
           type="button"
           disabled={busy || confirming || !tunnelUp}
-          title={tunnelUp ? undefined : "Reconnect first"}
+          title={tunnelUp ? undefined : "Available once mcpwarp is back online"}
           onclick={retry}>Try again</button
         >
       {/if}

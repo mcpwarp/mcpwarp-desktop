@@ -1,5 +1,5 @@
 //! Menu-bar / system-tray icon: connection state at a glance, Open, Pause
-//! all servers / Resume all servers, Stop all traffic / Start traffic, Quit.
+//! all servers / Resume all servers, Stop all traffic / Resume traffic, Quit.
 
 use std::sync::Mutex;
 
@@ -65,7 +65,7 @@ pub fn status_text(auth: &AuthStatus, tunnel: &TunnelState) -> &'static str {
         } => "Update mcpwarp to connect",
         TunnelState::Closed { .. } => "Not connected",
         TunnelState::SignedOut => "Signed out",
-        TunnelState::Stopped => "Stopped by you",
+        TunnelState::Stopped => "All traffic stopped",
     }
 }
 
@@ -179,7 +179,7 @@ impl Tray {
         });
         let _ = self.traffic.set_enabled(v.traffic_stopped.is_some());
         let _ = self.traffic.set_text(if v.traffic_stopped == Some(true) {
-            "Start traffic"
+            "Resume traffic"
         } else {
             "Stop all traffic"
         });
@@ -290,7 +290,10 @@ mod tests {
         );
         assert_eq!(status_text(&si, &TunnelState::SignedOut), "Signed out");
         assert_eq!(tray_state(&si, &TunnelState::Stopped), TrayState::Stopped);
-        assert_eq!(status_text(&si, &TunnelState::Stopped), "Stopped by you");
+        assert_eq!(
+            status_text(&si, &TunnelState::Stopped),
+            "All traffic stopped"
+        );
         assert_eq!(
             tray_state(&AuthStatus::SignedOut, &TunnelState::Stopped),
             TrayState::SignedOut

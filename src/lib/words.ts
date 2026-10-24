@@ -1,6 +1,23 @@
 // Plain words for states. No protocol jargon reaches the screen.
 
-import type { Exit, ProcessState, ServerView, Transport, TunnelState } from "./api";
+import type { AuthStatus, Exit, ProcessState, ServerView, Transport, TunnelState } from "./api";
+
+/**
+ * Labels for the app bar and the server row's actions. A server is
+ * "Online"; only the app's own link to mcpwarp is "Connected", so nothing
+ * in a row says "connect".
+ */
+export const LABELS = {
+  useIn: "Use in…",
+  useInTitle: "Add this server to an AI app",
+  settings: "Settings",
+  openDashboard: "Open dashboard",
+  stopAll: "Stop all traffic",
+  stopAllHint: "Your servers go offline for every app right away. You stay signed in, and nothing is deleted.",
+  resume: "Resume traffic",
+  reconnect: "Reconnect",
+  stayingAwake: "Staying awake",
+} as const;
 
 /** `stopped`: all traffic stopped by the user (a hollow red dot). */
 export type Tone = "ok" | "busy" | "idle" | "bad" | "stopped";
@@ -65,7 +82,7 @@ export function processStatus(p: ProcessState): Status | null {
       }
       if (p.gave_up) return { word: "Couldn't start", tone: "bad", detail: p.message, restart: true };
       {
-        const why = p.message || "Check your internet connection.";
+        const why = p.message || "Check that this computer is online.";
         return {
           word: "Couldn't install",
           tone: "bad",
@@ -115,13 +132,14 @@ export function serverStatus(s: ServerView, tunnel: TunnelState): Status {
   if (tunnel.state === "stopped" && s.state.state !== "disabled_local" && s.state.state !== "failed") {
     return { word: "Stopped", tone: "idle" };
   }
+  // Nothing brings the tunnel back by itself from closed or signed out.
+  const down = tunnel.state === "closed" || tunnel.state === "signed_out";
   switch (s.state.state) {
     case "active":
-      return tunnel.state === "connected"
-        ? { word: "Online", tone: "ok" }
-        : { word: "Connecting", tone: "busy" };
+      if (tunnel.state === "connected") return { word: "Online", tone: "ok" };
+      return down ? { word: "Offline", tone: "idle" } : { word: "Going online", tone: "busy" };
     case "pending":
-      return { word: "Connecting", tone: "busy" };
+      return down ? { word: "Offline", tone: "idle" } : { word: "Going online", tone: "busy" };
     case "disabled_local":
       return { word: "Paused", tone: "idle" };
     case "disabled_remote":
@@ -189,7 +207,7 @@ export function tunnelStatus(t: TunnelState, retryAt: number | null, now: number
     case "signed_out":
       return { word: "Signed out", tone: "idle" };
     case "stopped":
-      return { word: "Stopped by you", tone: "stopped" };
+      return { word: "All traffic stopped", tone: "stopped" };
     case "backoff": {
       if (t.hint?.kind === "connection_limit") {
         return {
@@ -221,6 +239,38 @@ export function tunnelStatus(t: TunnelState, retryAt: number | null, now: number
         detail: t.hint?.message,
       };
   }
+}
+
+export interface AppStatus extends Status {
+  /** Who is signed in, when the account has a name. */
+  account?: string;
+  /** "1 of 2 online", only while connected and there are servers. */
+  count?: string;
+}
+
+/** The app bar's status pill: "Connected · anna · 1 of 2 online". */
+export function appStatus(
+  auth: AuthStatus,
+  tunnel: TunnelState,
+  servers: ServerView[],
+  retryAt: number | null,
+  now: number,
+): AppStatus {
+  if (auth.state === "signed_out") return { word: "Signed out", tone: "idle" };
+  const s: AppStatus = { ...tunnelStatus(tunnel, retryAt, now) };
+  if (auth.account) s.account = auth.account;
+  if (tunnel.state === "connected" && servers.length > 0) {
+    const online = servers.filter((v) => v.state.state === "active").length;
+    s.count = `${online} of ${servers.length} online`;
+  }
+  return s;
+}
+
+/** The account line in the status popover. */
+export function accountLine(auth: AuthStatus): string {
+  if (auth.state === "signed_out") return "Not signed in";
+  if (auth.account) return `Signed in as ${auth.account}`;
+  return auth.method === "access_token" ? "Signed in with an access token" : "Signed in with your browser";
 }
 
 /** `ABCDEFGH` → `ABCD-EFGH`; codes that already have a separator stay. */

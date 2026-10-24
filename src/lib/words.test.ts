@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
-import type { ProcessState, ServerView, TunnelState } from "./api";
-import { clock, exitWords, formatCode, runsAs, serverStatus, tunnelStatus } from "./words";
+import type { AuthStatus, ProcessState, ServerView, TunnelState } from "./api";
+import {
+  LABELS,
+  accountLine,
+  appStatus,
+  clock,
+  exitWords,
+  formatCode,
+  runsAs,
+  serverStatus,
+  tunnelStatus,
+} from "./words";
 
 const connected: TunnelState = { state: "connected" };
 
@@ -24,7 +34,7 @@ const exit1 = { code: 1, signal: null, uptime_ms: 300 };
 describe("process words", () => {
   it("a running process uses the tunnel's words", () => {
     expect(serverStatus(command({ state: "running", pid: 7, since_ms: 0 }, active), connected).word).toBe("Online");
-    expect(serverStatus(command({ state: "running", pid: 7, since_ms: 0 }), connected).word).toBe("Connecting");
+    expect(serverStatus(command({ state: "running", pid: 7, since_ms: 0 }), connected).word).toBe("Going online");
   });
 
   it("covers every state that isn't running", () => {
@@ -129,7 +139,7 @@ describe("process words", () => {
 
 describe("serverStatus", () => {
   it("uses the brief's words", () => {
-    expect(serverStatus(server({ state: "pending" }), connected).word).toBe("Connecting");
+    expect(serverStatus(server({ state: "pending" }), connected).word).toBe("Going online");
     expect(serverStatus(server({ state: "active", id: "1", url: "u" }), connected).word).toBe("Online");
     expect(serverStatus(server({ state: "disabled_local" }, false), connected).word).toBe("Paused");
     expect(serverStatus(server({ state: "disabled_remote", reason: "" }), connected).word).toBe(
@@ -183,7 +193,116 @@ describe("serverStatus", () => {
 
   it("an active server is not online while the tunnel is down", () => {
     const s = server({ state: "active", id: "1", url: "u" });
-    expect(serverStatus(s, { state: "dialing" }).word).toBe("Connecting");
+    expect(serverStatus(s, { state: "dialing" }).word).toBe("Going online");
+  });
+
+  it("is Offline, not on its way, while nothing brings the tunnel back", () => {
+    const limit: TunnelState = { state: "closed", fatal: true, hint: { kind: "connection_limit", message: "" } };
+    for (const t of [{ state: "closed", fatal: false, hint: null }, limit, { state: "signed_out" }] as TunnelState[]) {
+      expect(serverStatus(server({ state: "active", id: "1", url: "u" }), t)).toEqual({ word: "Offline", tone: "idle" });
+      expect(serverStatus(server({ state: "pending" }), t)).toEqual({ word: "Offline", tone: "idle" });
+    }
+    const backoff: TunnelState = { state: "backoff", retry_in_ms: 1000, hint: null };
+    expect(serverStatus(server({ state: "pending" }), backoff).word).toBe("Going online");
+  });
+
+  it("never uses the tunnel's words", () => {
+    const tunnels: TunnelState[] = [
+      connected,
+      { state: "dialing" },
+      { state: "idle" },
+      { state: "stopped" },
+      { state: "backoff", retry_in_ms: 1000, hint: null },
+      { state: "closed", fatal: false, hint: null },
+      { state: "closed", fatal: true, hint: { kind: "connection_limit", message: "" } },
+      { state: "signed_out" },
+    ];
+    const states: ServerView["state"][] = [
+      { state: "pending" },
+      { state: "active", id: "1", url: "u" },
+      { state: "disabled_local" },
+      { state: "disabled_remote", reason: "" },
+      { state: "failed", message: "" },
+      { state: "rejected", code: "CONFLICT", message: "" },
+    ];
+    const rows: ServerView[] = [
+      ...states.map((st) => server(st)),
+      command({ state: "installing", phase: "downloading" }),
+      command({ state: "restarting", in_ms: 2000, attempt: 1, last_exit: exit1, message: null }),
+      command({ state: "crashed", last_exit: exit1, message: "", gave_up: true, retry_in_ms: null }),
+      command({ state: "crashed", last_exit: null, message: "", gave_up: true, retry_in_ms: null }),
+      command({ state: "crashed", last_exit: null, message: "", gave_up: false, retry_in_ms: 60_000 }),
+      command({ state: "stopped" }),
+    ];
+    for (const t of tunnels) {
+      for (const row of rows) {
+        const s = serverStatus(row, t);
+        expect(`${s.word} ${s.detail ?? ""} ${s.action?.label ?? ""}`).not.toMatch(/connect/i);
+      }
+    }
+  });
+});
+
+describe("app bar", () => {
+  const signedIn: AuthStatus = { state: "signed_in", method: "browser", account: "anna" };
+  const two = [server({ state: "active", id: "1", url: "u" }), server({ state: "pending" })];
+
+  it("names the tunnel, the account and the count", () => {
+    expect(appStatus(signedIn, connected, two, null, 0)).toEqual({
+      word: "Connected",
+      tone: "ok",
+      account: "anna",
+      count: "1 of 2 online",
+    });
+  });
+
+  it("drops the count unless connected with servers", () => {
+    expect(appStatus(signedIn, connected, [], null, 0).count).toBeUndefined();
+    const r = appStatus(signedIn, { state: "backoff", retry_in_ms: 3000, hint: null }, two, 3000, 0);
+    expect(r.word).toBe("Reconnecting in 3 s");
+    expect(r.count).toBeUndefined();
+  });
+
+  it("keeps the existing words for every other state", () => {
+    expect(appStatus({ state: "signed_out" }, connected, two, null, 0)).toEqual({ word: "Signed out", tone: "idle" });
+    expect(appStatus(signedIn, { state: "stopped" }, two, null, 0)).toMatchObject({
+      word: "All traffic stopped",
+      tone: "stopped",
+    });
+    expect(appStatus(signedIn, { state: "closed", fatal: false, hint: null }, two, null, 0).word).toBe("Not connected");
+    expect(appStatus(signedIn, { state: "idle" }, two, null, 0)).toMatchObject({ word: "Starting", tone: "busy" });
+    expect(appStatus(signedIn, { state: "dialing" }, two, null, 0)).toMatchObject({ word: "Connecting", tone: "busy" });
+    const limit = appStatus(
+      signedIn,
+      { state: "closed", fatal: true, hint: { kind: "connection_limit", message: "" } },
+      two,
+      null,
+      0,
+    );
+    expect(limit).toMatchObject({ word: "Too many devices connected on this account", tone: "bad" });
+    expect(limit.count).toBeUndefined();
+    const noName = appStatus({ state: "signed_in", method: "access_token", account: null }, connected, two, null, 0);
+    expect(noName.account).toBeUndefined();
+  });
+
+  it("says who is signed in", () => {
+    expect(accountLine(signedIn)).toBe("Signed in as anna");
+    expect(accountLine({ state: "signed_in", method: "access_token", account: null })).toBe(
+      "Signed in with an access token",
+    );
+    expect(accountLine({ state: "signed_out" })).toBe("Not signed in");
+  });
+
+  it("labels", () => {
+    expect(LABELS.useIn).toBe("Use in…");
+    expect(LABELS.useInTitle).not.toMatch(/connect/i);
+    expect(LABELS.settings).toBe("Settings");
+    expect(LABELS.openDashboard).toBe("Open dashboard");
+    expect(LABELS.stopAll).toBe("Stop all traffic");
+    expect(LABELS.resume).toBe("Resume traffic");
+    expect(LABELS.stopAllHint).toBe(
+      "Your servers go offline for every app right away. You stay signed in, and nothing is deleted.",
+    );
   });
 });
 
@@ -206,7 +325,7 @@ describe("tunnelStatus", () => {
   it("covers the rest", () => {
     expect(tunnelStatus(connected, null, 0).word).toBe("Connected");
     expect(tunnelStatus({ state: "signed_out" }, null, 0).word).toBe("Signed out");
-    expect(tunnelStatus({ state: "stopped" }, null, 0)).toEqual({ word: "Stopped by you", tone: "stopped" });
+    expect(tunnelStatus({ state: "stopped" }, null, 0)).toEqual({ word: "All traffic stopped", tone: "stopped" });
     expect(
       tunnelStatus({ state: "closed", fatal: true, hint: { kind: "unsupported_version", message: "" } }, null, 0)
         .tone,

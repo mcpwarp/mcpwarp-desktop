@@ -296,16 +296,16 @@ are untouched.
   engine sets the connection conflict flag (streams reset), closes with
   `close_immediate(TAKEN_OVER_MESSAGE)`, drops every session, and shows
   `Closed{fatal:false, hint:Error{"Another copy of mcpwarp on your account
-  took over. …"}}`, so the status bar offers Reconnect.
+  took over. …"}}`, so the app bar offers Reconnect.
 
 ## 6. Status text
 
-`describe_status` was evaluated for the status bar and not adopted. It
+`describe_status` was evaluated for the app bar and not adopted. It
 describes the single-service `TunnelStatus` (`off`/`connecting`/`online`/
 `disabled`/`conflict`/`error`), which this engine never produces, and its
 English strings leak terms we keep off the screen ("Plugin update
 required", "Access token was rejected", "Another instance took over this
-name"). `words.ts` keeps the status bar's existing words (Stopped by you,
+name"). `words.ts` keeps the app bar's own words (All traffic stopped,
 Reconnecting in N s, Too many devices…).
 
 ## 7. Tests

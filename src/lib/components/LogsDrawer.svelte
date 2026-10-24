@@ -95,9 +95,9 @@
   }
   .drawer {
     position: fixed;
-    top: 0;
+    top: var(--appbar-h);
     right: 0;
-    bottom: var(--statusbar-h);
+    bottom: 0;
     width: min(520px, 70vw);
     display: flex;
     flex-direction: column;

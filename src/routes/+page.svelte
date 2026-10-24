@@ -5,7 +5,7 @@
   import SignIn from "$lib/components/SignIn.svelte";
   import EmptyState from "$lib/components/EmptyState.svelte";
   import ServerRow from "$lib/components/ServerRow.svelte";
-  import StatusBar from "$lib/components/StatusBar.svelte";
+  import AppBar from "$lib/components/AppBar.svelte";
   import AddServerSheet from "$lib/components/AddServerSheet.svelte";
   import SettingsSheet from "$lib/components/SettingsSheet.svelte";
   import LogsDrawer from "$lib/components/LogsDrawer.svelte";
@@ -42,6 +42,9 @@
 </script>
 
 <div class="app" inert={adding !== null || settingsOpen || logsFor !== null || serverSettings !== null}>
+  {#if app.loaded && !failed}
+    <AppBar onsettings={() => (settingsOpen = true)} />
+  {/if}
   <div class="content">
     {#each app.banners as b (b)}
       <div class="banner" role="alert">
@@ -92,10 +95,6 @@
       </div>
     {/if}
   </div>
-
-  {#if app.loaded && !failed}
-    <StatusBar onsettings={() => (settingsOpen = true)} />
-  {/if}
 </div>
 
 {#if adding}
