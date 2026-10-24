@@ -1,11 +1,11 @@
 # Phase 4: the official mcpwarp layer under the engine
 
 Design for moving the engine and the relay onto `ws-mixer-mcpwarp`
-(`../ws-mixer-rust/ws-mixer-mcpwarp`, lib `ws_mixer_mcpwarp`, 0.1.1) and
-`ws-mixer` 0.2.1, both from the ws-mixer-rust checkout at `1f66fe5` (tags ws-mixer-mcpwarp-v0.1.1, ws-mixer-v0.2.1, spec v0.8.0)
-(`ws-mixer.ref`). Read [ARCHITECTURE.md](ARCHITECTURE.md) first. The
-integration guide is the "For mcpwarp-desktop" section of the ws-mixer-rust
-README and "Several services on one client" in the ws-mixer-mcpwarp README;
+(lib `ws_mixer_mcpwarp`, 0.1.1) and `ws-mixer` 0.2.1, both from crates.io
+(built from upstream commit `1f66fe5`; tags ws-mixer-mcpwarp-v0.1.1,
+ws-mixer-v0.2.1, spec v0.8.0). Read [ARCHITECTURE.md](ARCHITECTURE.md)
+first. The integration guide is the "For mcpwarp-desktop" section of the
+ws-mixer README and "Several services on one client" in the ws-mixer-mcpwarp README;
 the spec is `MCPWARP.md` v0.7.2.
 
 Fixed and not reopened here: replace, don't wrap; one `Session` per server
@@ -366,8 +366,8 @@ Reconnecting in N s, Too many devices…).
 
 ## 8. ARCHITECTURE.md contract changes
 
-1. Stack: `ws-mixer-mcpwarp` path dependency next to `ws-mixer`; both
-   from the one checkout pinned in `ws-mixer.ref`.
+1. Stack: `ws-mixer-mcpwarp` 0.1.1 next to `ws-mixer` 0.2.1, both from
+   crates.io.
 2. Layout: `crates/mcpwarp-proto` removed.
 3. `hello.meta` is the SDK's `{client:"sdk-rust", version, os,
    integration}`; product identity is `integration` (one constant UUID) and

@@ -30,9 +30,6 @@ env:
 defaults:
   run:
     shell: bash
-    # ws-mixer is a path dependency on ../ws-mixer-rust, so both repos are
-    # checked out side by side under the workspace.
-    working-directory: mcpwarp-desktop
 
 jobs:
   test:
@@ -55,27 +52,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: mcpwarp-desktop
-          persist-credentials: false
-
-      # The repo variable WS_MIXER_REF wins (to try a ws-mixer branch), else
-      # the SHA committed in ws-mixer.ref, else the default branch.
-      - name: ws-mixer ref
-        id: ws-mixer
-        env:
-          VAR_REF: ${{ vars.WS_MIXER_REF }}
-        run: |
-          ref=${VAR_REF:-$(tr -d '[:space:]' < ws-mixer.ref 2>/dev/null || true)}
-          echo "ws-mixer ref: ${ref:-default branch}"
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
-
-      # A private repo needs a read token in WS_MIXER_TOKEN (docs/RELEASING.md).
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: mcpwarp/ws-mixer-rust
-          ref: ${{ steps.ws-mixer.outputs.ref }}
-          token: ${{ secrets.WS_MIXER_TOKEN || github.token }}
-          path: ws-mixer-rust
           persist-credentials: false
 
       - name: Tauri system dependencies (Linux)
@@ -109,7 +85,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
-          key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mcpwarp-desktop/pnpm-lock.yaml') }}
+          key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: pnpm-${{ runner.os }}-${{ runner.arch }}-
 
       # `cachekey` is a hash of `rustc -V`: a new toolchain starts a new target cache.
@@ -119,14 +95,14 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            mcpwarp-desktop/target/
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('mcpwarp-desktop/Cargo.lock') }}
+            target/
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: mcpwarp-desktop/src-tauri/runtimes/cache/
-          key: runtimes-${{ matrix.stage }}-${{ hashFiles('mcpwarp-desktop/scripts/runtimes.lock.json') }}
+          path: src-tauri/runtimes/cache/
+          key: runtimes-${{ matrix.stage }}-${{ hashFiles('scripts/runtimes.lock.json') }}
 
       - run: pnpm install --frozen-lockfile
       # tauri::generate_context! reads `frontendDist` at compile time.

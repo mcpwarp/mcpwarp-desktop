@@ -27,10 +27,9 @@ retires 22.04 the floor goes up with whatever replaces it.
    must agree; the release fails otherwise.
 2. Merge to `main`, tag that commit `v<version>` and push the tag:
    `git tag v0.2.0 && git push origin v0.2.0`.
-3. The `prepare` job checks that the tag is exactly `v` + that version and
-   that `ws-mixer.ref` holds a commit SHA, then creates the draft release
-   `v<version>` (or reuses it on a re-run). The three builds upload into
-   that one draft.
+3. The `prepare` job checks that the tag is exactly `v` + that version,
+   then creates the draft release `v<version>` (or reuses it on a re-run).
+   The three builds upload into that one draft.
 4. Go through the checklist below, then publish the draft.
 
 A manual run (**Actions → release → Run workflow**) builds all three from
@@ -63,32 +62,38 @@ re-signing on macOS).
 
 ## ws-mixer version
 
-`mcpwarp/ws-mixer-rust` is a path dependency: `ws-mixer` from
-`../ws-mixer-rust` and `ws-mixer-mcpwarp` from
-`../ws-mixer-rust/ws-mixer-mcpwarp`, both from the same checkout; both
-workflows check it out next to this repo. Releases build against the commit
-in **`ws-mixer.ref`** (one 40-character SHA, committed here), never a
-branch; the release fails if the file is missing or holds anything else. To
-bump it, after the ws-mixer commit is pushed:
+`ws-mixer` 0.2.1 and `ws-mixer-mcpwarp` 0.1.1 come from crates.io, set in
+`[workspace.dependencies]` of the root `Cargo.toml`; `Cargo.lock` pins the
+exact versions and checksums. To bump them, after the new versions are
+published:
 
 ```sh
-git -C ../ws-mixer-rust rev-parse HEAD > ws-mixer.ref
-cargo test --workspace   # against that checkout
-git add ws-mixer.ref     # and commit with the change that needs it
+# edit the two versions in Cargo.toml, then
+cargo update -p ws-mixer -p ws-mixer-mcpwarp
+cargo test --workspace
+cargo tree --workspace -i aws-lc-rs --target all  # must match nothing
 ```
 
-CI uses the repository variable `WS_MIXER_REF` when it is set (to try a
-ws-mixer branch before pinning it), else `ws-mixer.ref`, else the default
-branch.
+To try an unreleased ws-mixer change, point both crates at a local
+checkout with a `[patch.crates-io]` override in `.cargo/config.toml` in
+this repo (ignored by git; relative paths resolve from the repo root), or
+temporarily in the root `Cargo.toml` (never committed):
 
-## Secrets and variables
+```toml
+[patch.crates-io]
+ws-mixer = { path = "../ws-mixer-rust" }
+ws-mixer-mcpwarp = { path = "../ws-mixer-rust/ws-mixer-mcpwarp" }
+```
+
+The patched version must still satisfy the requirement in `Cargo.toml`.
+CI and releases always build the crates.io versions.
+
+## Secrets
 
 Where they live:
 
 | Name | Kind | Where | Used by |
 |---|---|---|---|
-| `WS_MIXER_TOKEN` | secret | Settings → Secrets and variables → Actions → Repository secrets | `ci.yml`, `release.yml` |
-| `WS_MIXER_REF` | variable | Settings → Secrets and variables → Actions → Variables | `ci.yml` only |
 | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | secrets | Settings → Environments → **`release`** → Environment secrets | `release.yml`, tag runs only |
 
 Create the `release` environment with "Deployment branches and tags" set
@@ -98,15 +103,6 @@ build job uses that environment only on tag pushes; manual runs don't, and
 build unsigned.
 
 `GITHUB_TOKEN` is the workflow's own (`contents: write` for the release).
-
-**`WS_MIXER_TOKEN`**, while ws-mixer-rust is private: a fine-grained
-personal access token (Settings → Developer settings → Personal access
-tokens → Fine-grained tokens). Resource owner: `mcpwarp`; repository
-access: **Only select repositories → `ws-mixer-rust`**; repository
-permissions: **Contents: Read-only** (Metadata read-only comes with it);
-an expiry (90 days, say) and a calendar reminder to rotate it. The org may
-have to approve fine-grained tokens first. Delete the secret once the repo
-is public.
 
 **Apple** (Developer ID, outside the App Store; needs a paid Apple
 Developer Program membership):
@@ -186,12 +182,6 @@ the runtimes and runs them (`MCPWARP_RUNTIMES_TEST=1`; Windows under a
 profile path with a space). The npm/PyPI package test
 (`MCPWARP_PACKAGES_TEST=1`) runs nightly, or from **Run workflow** with
 "packages test" ticked.
-
-**Pull requests from forks fail at the ws-mixer checkout** while
-ws-mixer-rust is private: GitHub gives fork PRs no secrets, so
-`WS_MIXER_TOKEN` is empty and the fallback `GITHUB_TOKEN` can't read
-another private repo. That's expected until ws-mixer-rust is public; run
-such a PR's branch from this repo instead.
 
 Action versions are pinned by commit SHA (with the tag in a comment);
 Dependabot (`.github/dependabot.yml`) proposes bumps weekly.

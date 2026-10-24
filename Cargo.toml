@@ -11,8 +11,8 @@ license = "UNLICENSED"
 [workspace.dependencies]
 mcpwarp-core = { path = "crates/mcpwarp-core" }
 stdio-bridge = { path = "crates/stdio-bridge" }
-ws-mixer = { path = "../ws-mixer-rust" }
-ws-mixer-mcpwarp = { path = "../ws-mixer-rust/ws-mixer-mcpwarp" }
+ws-mixer = "0.2.1"
+ws-mixer-mcpwarp = "0.1.1"
 
 base64 = "0.22"
 getrandom = "0.3"

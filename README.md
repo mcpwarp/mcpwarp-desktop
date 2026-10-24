@@ -12,9 +12,10 @@ See `docs/ARCHITECTURE.md` for the design.
 - `src-tauri/` – Tauri app (glue only)
 - `crates/mcpwarp-core/` – auth, tunnel engine, relay, probe, config; no Tauri dependency
 
-The transport crates are path dependencies on `../ws-mixer-rust` (`ws-mixer`)
-and `../ws-mixer-rust/ws-mixer-mcpwarp` (the mcpwarp layer), so check that
-repo out next to this one.
+The transport crates, `ws-mixer` 0.2.1 and `ws-mixer-mcpwarp` 0.1.1 (the
+mcpwarp layer), come from crates.io. To build against an unreleased
+upstream change, use a local `[patch.crates-io]` override (see
+`docs/RELEASING.md`).
 
 ## Prerequisites
 

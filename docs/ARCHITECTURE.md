@@ -8,13 +8,13 @@ background. It is a clean-slate project. It shares no code with
 ## Stack (decided, do not reopen)
 
 - Tauri 2, Rust core in-process (no sidecar), Svelte 5 with runes, Vite, pnpm.
-- Transport: `ws-mixer = { path = "../ws-mixer-rust" }`, lib `ws_mixer`,
-  and the mcpwarp layer on top of it,
-  `ws-mixer-mcpwarp = { path = "../ws-mixer-rust/ws-mixer-mcpwarp" }`, lib
-  `ws_mixer_mcpwarp`: both from the one checkout pinned in `ws-mixer.ref`
-  ([PHASE4-TRANSPORT.md](PHASE4-TRANSPORT.md)). Use their defaults (rustls
-  + platform verifier + `ring`). Pin every other rustls user in the graph
-  to `ring`; never enable `aws-lc-rs`.
+- Transport: `ws-mixer = "0.2.1"`, lib `ws_mixer`, and the mcpwarp layer
+  on top of it, `ws-mixer-mcpwarp = "0.1.1"`, lib `ws_mixer_mcpwarp`: both
+  from crates.io ([PHASE4-TRANSPORT.md](PHASE4-TRANSPORT.md)). An
+  unreleased upstream change is tested through a local `[patch.crates-io]`
+  override, never committed ([RELEASING.md](RELEASING.md)). Use their
+  defaults (rustls + platform verifier + `ring`). Pin every other rustls
+  user in the graph to `ring`; never enable `aws-lc-rs`.
 - Edition 2024. Rust 1.92 and Node 24 are installed locally.
 - Bundle identifier `io.mcpwarp.desktop`, product name `mcpwarp`.
 - Bundled Node 24 LTS and uv runtimes (phase 3, not now).
@@ -334,6 +334,7 @@ by hand; the public path still goes only through the relay's exact
 - Never read or import from `../mcpwarp-tui-cli`.
 - Protocol questions: read `../mcpwarp-saas/docs/planning/` and
   `../ws-mixer-spec/docs/` (`MCPWARP.md` for the mcpwarp layer), and
-  `../ws-mixer-rust/src` and `../ws-mixer-rust/ws-mixer-mcpwarp/src` for
-  the crate APIs.
+  the published `ws-mixer` 0.2.1 and `ws-mixer-mcpwarp` 0.1.1 sources
+  (docs.rs, or `~/.cargo/registry/src` after `cargo fetch`) for the crate
+  APIs.
 - No background processes left running; bound anything you spawn.

@@ -24,7 +24,6 @@ env:
 defaults:
   run:
     shell: bash
-    working-directory: mcpwarp-desktop
 
 jobs:
   # One job checks the inputs and creates the draft, so the three builds
@@ -34,27 +33,12 @@ jobs:
     permissions:
       contents: write
     outputs:
-      ws_mixer_ref: ${{ steps.ws-mixer.outputs.ref }}
       version: ${{ steps.version.outputs.version }}
       release_id: ${{ steps.release.outputs.id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: mcpwarp-desktop
           persist-credentials: false
-
-      # Releases build against the ws-mixer commit committed here, never a branch.
-      - name: ws-mixer ref
-        id: ws-mixer
-        run: |
-          if [ ! -f ws-mixer.ref ]; then
-            echo "::error::ws-mixer.ref is missing"; exit 1
-          fi
-          ref=$(tr -d '[:space:]' < ws-mixer.ref)
-          if ! echo "$ref" | grep -Eq '^[0-9a-f]{40}$'; then
-            echo "::error::ws-mixer.ref must hold one 40-character commit SHA, got '$ref'"; exit 1
-          fi
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
       - name: Version
         id: version
@@ -141,15 +125,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: mcpwarp-desktop
-          persist-credentials: false
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: mcpwarp/ws-mixer-rust
-          ref: ${{ needs.prepare.outputs.ws_mixer_ref }}
-          token: ${{ secrets.WS_MIXER_TOKEN || github.token }}
-          path: ws-mixer-rust
           persist-credentials: false
 
       - name: Tauri system dependencies (Linux)
@@ -176,8 +151,8 @@ jobs:
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: mcpwarp-desktop/src-tauri/runtimes/cache/
-          key: runtimes-${{ matrix.stage }}-${{ hashFiles('mcpwarp-desktop/scripts/runtimes.lock.json') }}
+          path: src-tauri/runtimes/cache/
+          key: runtimes-${{ matrix.stage }}-${{ hashFiles('scripts/runtimes.lock.json') }}
 
       - run: pnpm install --frozen-lockfile
 
@@ -255,7 +230,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
-          projectPath: mcpwarp-desktop
           releaseId: ${{ needs.prepare.outputs.release_id }}
           uploadUpdaterJson: false
           uploadWorkflowArtifacts: ${{ github.event_name == 'workflow_dispatch' }}

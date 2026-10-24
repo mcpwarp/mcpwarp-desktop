@@ -6143,6 +6143,8 @@ dependencies = [
 [[package]]
 name = "ws-mixer"
 version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "684b7eef5590ebc15b35758f1dc15901633a9997fa38554403c44e5e18a64b5b"
 dependencies = [
  "bytes",
  "fastrand",
@@ -6164,6 +6166,8 @@ dependencies = [
 [[package]]
 name = "ws-mixer-mcpwarp"
 version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d95b77c0d9b1a00960c5d4058d3d51aaaa0e4cfed1a3c02254295555dc23992f"
 dependencies = [
  "bytes",
  "futures-util",
