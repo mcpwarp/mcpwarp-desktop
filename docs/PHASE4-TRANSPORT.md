@@ -2,7 +2,7 @@
 
 Design for moving the engine and the relay onto `ws-mixer-mcpwarp`
 (`../ws-mixer-rust/ws-mixer-mcpwarp`, lib `ws_mixer_mcpwarp`, 0.1.1) and
-`ws-mixer` 0.2.1, both from the ws-mixer-rust checkout at `636a3b0`
+`ws-mixer` 0.2.1, both from the ws-mixer-rust checkout at `1f66fe5` (tags ws-mixer-mcpwarp-v0.1.1, ws-mixer-v0.2.1, spec v0.8.0)
 (`ws-mixer.ref`). Read [ARCHITECTURE.md](ARCHITECTURE.md) first. The
 integration guide is the "For mcpwarp-desktop" section of the ws-mixer-rust
 README and "Several services on one client" in the ws-mixer-mcpwarp README;
