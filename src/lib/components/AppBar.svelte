@@ -97,8 +97,8 @@
     {#if app.keepAwake.held}
       <span class="awake" title="mcpwarp keeps this computer from going to sleep while idle">{LABELS.stayingAwake}</span>
     {/if}
-    <button class="btn" type="button" onclick={onsettings}>
-      <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+    <button class="btn settings" type="button" onclick={onsettings}>
+      <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
         <path
           fill="currentColor"
           d="M11.3 1.9l.4 2.1c.5.2 1 .5 1.4.8l2-.7 1.3 2.3-1.6 1.4c.1.5.1 1.1 0 1.6l1.6 1.4-1.3 2.3-2-.7c-.4.3-.9.6-1.4.8l-.4 2.1H8.7l-.4-2.1c-.5-.2-1-.5-1.4-.8l-2 .7-1.3-2.3 1.6-1.4a5 5 0 010-1.6L3.6 6.4l1.3-2.3 2 .7c.4-.3.9-.6 1.4-.8l.4-2.1h2.6zM10 7a3 3 0 100 6 3 3 0 000-6z"
@@ -134,8 +134,8 @@
     align-items: center;
     gap: 8px;
     max-width: 100%;
-    height: 30px;
-    padding: 0 10px 0 12px;
+    height: 36px;
+    padding: 0 12px 0 14px;
     border: 1px solid var(--line-strong);
     border-radius: 999px;
     background: var(--paper);
@@ -202,6 +202,24 @@
     color: var(--muted);
     font-size: 12px;
     white-space: nowrap;
+  }
+  /* Bar buttons are a size up from .btn so they read as buttons, not text. */
+  .bar .btn {
+    height: 36px;
+    padding: 0 13px;
+    gap: 7px;
+    font-size: 14px;
+  }
+  .bar .settings {
+    background: var(--paper);
+    border-color: var(--line-strong);
+  }
+  .bar .settings:hover:not(:disabled) {
+    background: var(--sunken);
+    border-color: var(--ink-2);
+  }
+  .bar .settings:focus-visible {
+    border-color: var(--ink-2);
   }
   .end .btn svg {
     color: var(--ink-2);

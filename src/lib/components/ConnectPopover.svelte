@@ -32,6 +32,11 @@
 
   $effect(() => app.layer(() => onclose()));
 
+  // The last row's popover would open below the fold.
+  $effect(() => {
+    pop?.scrollIntoView({ block: "nearest" });
+  });
+
   $effect(() => {
     if (focusFirst) pop?.querySelector<HTMLElement>('button:not([tabindex="-1"])')?.focus();
   });
@@ -72,12 +77,12 @@
   class="pop"
   role="dialog"
   {id}
-  aria-label={LABELS.useInTitle}
+  aria-label={LABELS.addToAppTitle}
   tabindex="-1"
   bind:this={pop}
   transition:fly={{ y: -4, duration: 120 }}
 >
-  <p class="title">{LABELS.useInTitle}</p>
+  <p class="title">{LABELS.addToAppTitle}</p>
   <div class="segments" role="tablist" aria-label="Client" tabindex="-1" bind:this={tablist} onkeydown={ontabkeydown}>
     {#each clients as c (c.id)}
       <button

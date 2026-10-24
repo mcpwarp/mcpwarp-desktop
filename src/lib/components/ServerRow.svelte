@@ -149,39 +149,6 @@
         >
       </div>
     {:else}
-      {#if publicUrl}
-        <div class="anchor" bind:this={connectAnchor}>
-          <button
-            class="btn small"
-            type="button"
-            aria-label="{LABELS.useIn} {server.name}"
-            aria-expanded={connectOpen}
-            aria-haspopup="dialog"
-            aria-controls={connectOpen ? `${uid}-use` : undefined}
-            title={LABELS.useInTitle}
-            bind:this={connectBtn}
-            onclick={(e) => {
-              // A click from Enter or Space has no pointer detail.
-              connectByKeyboard = e.detail === 0;
-              connectOpen = !connectOpen;
-            }}
-          >
-            {LABELS.useIn}
-            <svg viewBox="0 0 10 6" width="8" height="5" aria-hidden="true">
-              <path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </button>
-          {#if connectOpen}
-            <ConnectPopover
-              url={publicUrl}
-              id="{uid}-use"
-              anchor={connectAnchor}
-              focusFirst={connectByKeyboard}
-              onclose={closeConnect}
-            />
-          {/if}
-        </div>
-      {/if}
       <button
         class="btn small quiet"
         type="button"
@@ -221,10 +188,48 @@
     <span class="local mono" title={localTitle}>{local}</span>
     <span class="warp" class:on={online} aria-hidden="true"><i></i></span>
     {#if publicUrl}
-      <span class="pill">
+      <div class="pill">
         <span class="url mono selectable" title={publicUrl}>{publicUrl}</span>
         <CopyButton text={publicUrl} />
-      </span>
+        <div class="anchor" bind:this={connectAnchor}>
+          <button
+            class="btn quiet help"
+            type="button"
+            aria-label="{LABELS.addToAppHelp}: {server.name}"
+            aria-expanded={connectOpen}
+            aria-haspopup="dialog"
+            aria-controls={connectOpen ? `${uid}-use` : undefined}
+            title={LABELS.addToAppHelp}
+            bind:this={connectBtn}
+            onclick={(e) => {
+              // A click from Enter or Space has no pointer detail.
+              connectByKeyboard = e.detail === 0;
+              connectOpen = !connectOpen;
+            }}
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path
+                d="M5.8 6a2.2 2.2 0 1 1 3.1 2c-.5.2-.9.7-.9 1.3v.6"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+              <circle cx="8" cy="12.4" r="0.95" fill="currentColor" />
+            </svg>
+          </button>
+          {#if connectOpen}
+            <ConnectPopover
+              url={publicUrl}
+              id="{uid}-use"
+              anchor={connectAnchor}
+              focusFirst={connectByKeyboard}
+              onclose={closeConnect}
+            />
+          {/if}
+        </div>
+      </div>
     {:else}
       <span class="pill empty mono">{server.enabled ? "public address appears once online" : "paused, no public address"}</span>
     {/if}
@@ -387,7 +392,7 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 3px 3px 3px 10px;
+    padding: 1px 2px 1px 10px;
     border-radius: 999px;
     background: var(--warp-soft);
     border: 1px solid color-mix(in srgb, var(--warp) 22%, transparent);
@@ -400,9 +405,13 @@
     text-overflow: ellipsis;
     min-width: 0;
   }
-  .pill :global(.btn) {
+  /* Direct child only: the popover's own Copy keeps its shape. */
+  .pill > :global(.btn) {
     border-radius: 999px;
     flex: none;
+  }
+  .pill > :global(.btn:focus-visible) {
+    border-radius: 999px;
   }
   .pill.empty {
     background: transparent;
@@ -433,6 +442,26 @@
   }
   .anchor {
     position: relative;
+    flex: none;
+    display: flex;
+    margin-left: -4px;
+  }
+  .help {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border-radius: 50%;
+    border: 1px solid color-mix(in srgb, var(--warp) 30%, transparent);
+  }
+  .pill .help:hover:not(:disabled),
+  .pill .help[aria-expanded="true"] {
+    background: var(--surface);
+    border-color: var(--line-strong);
+    color: var(--ink);
+  }
+  .help:focus-visible {
+    border-color: var(--line-strong);
+    border-radius: 50%;
   }
 
   .confirm {

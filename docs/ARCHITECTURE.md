@@ -298,9 +298,9 @@ at any time.
   browser, auto-advance when polling succeeds.
 - Empty state: "Add a server" with cards. This phase ships only
   "Running on my computer" (URL or port; probe shows green/red before saving).
-- Server row: name, status dot, public URL, Copy button, and inline buttons
-  (Use in… / Pause or Resume / Logs / Settings for servers that run here /
-  Remove). Remove asks first with an
+- Server row: name, status dot, public URL, Copy button, a "?" that opens
+  client setup help, and inline buttons (Pause or Resume / Logs / Settings
+  for servers that run here / Remove). Remove asks first with an
   inline confirmation in the same spot. Plain words, no protocol jargon.
 - Tray icon with connection state (a hollow red ring while traffic is
   stopped), Open, Pause all servers, Stop all traffic / Resume traffic and

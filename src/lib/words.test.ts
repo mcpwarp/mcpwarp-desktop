@@ -294,8 +294,10 @@ describe("app bar", () => {
   });
 
   it("labels", () => {
-    expect(LABELS.useIn).toBe("Use in…");
-    expect(LABELS.useInTitle).not.toMatch(/connect/i);
+    expect(LABELS.addToAppHelp).toBe("How to add this server to Claude, ChatGPT or another app");
+    expect(LABELS.addToAppTitle).toBe("Add this server to an AI app");
+    expect(LABELS.addToAppTitle).not.toMatch(/connect/i);
+    expect(LABELS.addToAppHelp).not.toMatch(/connect/i);
     expect(LABELS.settings).toBe("Settings");
     expect(LABELS.openDashboard).toBe("Open dashboard");
     expect(LABELS.stopAll).toBe("Stop all traffic");

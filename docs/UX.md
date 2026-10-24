@@ -3,15 +3,16 @@
 ## App bar and row actions
 
 The app bar sits at the top of the window, above the page: solid `--surface`
-background in light and dark, a `--line` hairline below it, 46 px tall
+background in light and dark, a `--line` hairline below it, 52 px tall
 (`--appbar-h`), so it reads as the app's own bar rather than window chrome.
 
 Left: the **status pill**, a button: `● <tunnel word> · <account> · N of M online ⌄`.
 The account part shows only when the account has a name; the count only while
 connected with at least one server. Next to it, inline when they apply:
 "Resume traffic", "Reconnect", and the state's one-line explanation.
-Right: "Staying awake" (only while held), then **Settings** (gear + label, a
-regular `.btn`), so it is findable by its name.
+Right: "Staying awake" (only while held), then **Settings** (16 px gear +
+label, a `.btn` on a `--paper` fill), so it is findable by its name. Bar
+buttons (Settings, Resume traffic, Reconnect) are 36 px tall with 14 px text.
 
 | State | Pill | Inline in the bar |
 |---|---|---|
@@ -39,8 +40,11 @@ was inside. Only one popover (pill or any row's) is open at a time.
 Words: the tunnel is "Connected"; a server is "Online", "Going online" while
 the tunnel is on its way, or "Offline" when it is closed or signed out.
 Nothing in a server row says "connect", so no row button reads as a tunnel
-switch. The row's main action is **"Use in… ⌄"**: it opens "Add this server
-to an AI app" (Claude, ChatGPT, Other). Strings live in `LABELS` and the
-status functions in `src/lib/words.ts`.
+switch. The row's buttons are Pause or Resume, Logs, Settings (servers that
+run here) and Remove. Client setup is help, not an action: a round 28 px
+**?** right after Copy in the public-address pill ("How to add this server to
+Claude, ChatGPT or another app") opens "Add this server to an AI app"
+(Claude, ChatGPT, Other) with the same popover rules as the status pill.
+Strings live in `LABELS` and the status functions in `src/lib/words.ts`.
 
 The window uses standard OS decorations, so the bar has no drag region.

@@ -8,8 +8,8 @@ import type { AuthStatus, Exit, ProcessState, ServerView, Transport, TunnelState
  * in a row says "connect".
  */
 export const LABELS = {
-  useIn: "Use in…",
-  useInTitle: "Add this server to an AI app",
+  addToAppTitle: "Add this server to an AI app",
+  addToAppHelp: "How to add this server to Claude, ChatGPT or another app",
   settings: "Settings",
   openDashboard: "Open dashboard",
   stopAll: "Stop all traffic",
