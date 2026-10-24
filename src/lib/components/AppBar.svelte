@@ -97,7 +97,7 @@
     {#if app.keepAwake.held}
       <span class="awake" title="mcpwarp keeps this computer from going to sleep while idle">{LABELS.stayingAwake}</span>
     {/if}
-    <button class="btn settings" type="button" onclick={onsettings}>
+    <button class="btn" type="button" onclick={onsettings}>
       <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
         <path
           fill="currentColor"
@@ -121,7 +121,7 @@
     gap: 10px;
     padding: 0 12px 0 14px;
     border-bottom: 1px solid var(--line);
-    background: var(--surface);
+    background: var(--paper);
     font-size: 13px;
     color: var(--ink-2);
   }
@@ -138,7 +138,7 @@
     padding: 0 12px 0 14px;
     border: 1px solid var(--line-strong);
     border-radius: 999px;
-    background: var(--paper);
+    background: var(--surface);
     color: var(--ink);
     font-weight: 500;
     font-variant-numeric: tabular-nums;
@@ -210,15 +210,16 @@
     gap: 7px;
     font-size: 14px;
   }
-  .bar .settings {
-    background: var(--paper);
+  /* Settings and Reconnect: white on the grey bar. */
+  .bar .btn:not(.primary) {
+    background: var(--surface);
     border-color: var(--line-strong);
   }
-  .bar .settings:hover:not(:disabled) {
+  .bar .btn:not(.primary):hover:not(:disabled) {
     background: var(--sunken);
     border-color: var(--ink-2);
   }
-  .bar .settings:focus-visible {
+  .bar .btn:not(.primary):focus-visible {
     border-color: var(--ink-2);
   }
   .end .btn svg {
