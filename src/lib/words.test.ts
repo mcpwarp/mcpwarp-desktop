@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import type { AuthStatus, ProcessState, ServerView, TunnelState } from "./api";
 import {
   LABELS,
-  accountLine,
   appStatus,
   clock,
   exitWords,
@@ -285,22 +284,15 @@ describe("app bar", () => {
     expect(noName.account).toBeUndefined();
   });
 
-  it("says who is signed in", () => {
-    expect(accountLine(signedIn)).toBe("Signed in as anna");
-    expect(accountLine({ state: "signed_in", method: "access_token", account: null })).toBe(
-      "Signed in with an access token",
-    );
-    expect(accountLine({ state: "signed_out" })).toBe("Not signed in");
-  });
-
   it("labels", () => {
     expect(LABELS.addToAppHelp).toBe("How to add this server to Claude, ChatGPT or another app");
     expect(LABELS.addToAppTitle).toBe("Add this server to an AI app");
     expect(LABELS.addToAppTitle).not.toMatch(/connect/i);
     expect(LABELS.addToAppHelp).not.toMatch(/connect/i);
     expect(LABELS.settings).toBe("Settings");
-    expect(LABELS.openDashboard).toBe("Open dashboard");
+    expect(LABELS.dashboard).toBe("Dashboard");
     expect(LABELS.stopAll).toBe("Stop all traffic");
+    expect(LABELS.allStopped).toBe("All traffic stopped");
     expect(LABELS.resume).toBe("Resume traffic");
     expect(LABELS.stopAllHint).toBe(
       "Your servers go offline for every app right away. You stay signed in, and nothing is deleted.",

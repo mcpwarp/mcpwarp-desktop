@@ -11,8 +11,9 @@ export const LABELS = {
   addToAppTitle: "Add this server to an AI app",
   addToAppHelp: "How to add this server to Claude, ChatGPT or another app",
   settings: "Settings",
-  openDashboard: "Open dashboard",
+  dashboard: "Dashboard",
   stopAll: "Stop all traffic",
+  allStopped: "All traffic stopped",
   stopAllHint: "Your servers go offline for every app right away. You stay signed in, and nothing is deleted.",
   resume: "Resume traffic",
   reconnect: "Reconnect",
@@ -207,7 +208,7 @@ export function tunnelStatus(t: TunnelState, retryAt: number | null, now: number
     case "signed_out":
       return { word: "Signed out", tone: "idle" };
     case "stopped":
-      return { word: "All traffic stopped", tone: "stopped" };
+      return { word: LABELS.allStopped, tone: "stopped" };
     case "backoff": {
       if (t.hint?.kind === "connection_limit") {
         return {
@@ -264,13 +265,6 @@ export function appStatus(
     s.count = `${online} of ${servers.length} online`;
   }
   return s;
-}
-
-/** The account line in the status popover. */
-export function accountLine(auth: AuthStatus): string {
-  if (auth.state === "signed_out") return "Not signed in";
-  if (auth.account) return `Signed in as ${auth.account}`;
-  return auth.method === "access_token" ? "Signed in with an access token" : "Signed in with your browser";
 }
 
 /** `ABCDEFGH` → `ABCD-EFGH`; codes that already have a separator stay. */

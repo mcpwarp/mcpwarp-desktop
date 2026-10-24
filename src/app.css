@@ -29,7 +29,8 @@
   --r-sm: 6px;
   --r-md: 10px;
   --r-lg: 14px;
-  --appbar-h: 52px;
+  /* Fallback; AppBar writes its measured height here. */
+  --appbar-h: 90px;
 
   color-scheme: light dark;
 }
