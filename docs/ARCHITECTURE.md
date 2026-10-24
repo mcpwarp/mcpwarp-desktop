@@ -90,10 +90,23 @@ tested.
   previous connection's `Disconnected`. Key all per-connection state on
   `conn_id`, never on event order.
 - One `ws_mixer_mcpwarp::session::Session` per enabled server, all on the
-  one client. On EVERY `Connected`, `on_welcome` on every session (that is
-  the `register`); every `app`, `drain` and `disconnected` goes to every
-  session; the engine runs the commands they queue and never encodes a
-  `register` itself. `send_app` is never queued across reconnects.
+  one client. On EVERY `Connected`, every session's `on_welcome` (that is
+  the `register`) is queued through the connection's frame slot and runs in
+  config order, one at a time; every `drain` and `disconnected` goes to
+  every session;
+  the engine runs the commands they queue and never encodes a `register`
+  itself. A session assumes it owns its connection (MCPWARP.md §3.2 One
+  controller per connection), so the engine keeps one
+  `register`/`unregister` in flight per connection (`engine/frames.rs`):
+  the inputs that make a session send (welcome, register retry, `enable`,
+  `close`) wait in a FIFO until the previous frame is answered, and a
+  `registered`, `unregistered` or whole-frame `error` goes only to the
+  session whose frame is on the wire; `disable`, `enable` and `conflict`
+  go to every session. A reply for a session that ended meanwhile is
+  swallowed and frees the slot; `OVERLOADED` keeps it for that session's
+  re-send. The line belongs to one connection: a replacement's welcome or
+  the connection's end drops it. PHASE4-TRANSPORT.md §1.1 has the rules.
+  `send_app` is never queued across reconnects.
 - First token rejection is handled silently by the crate; a `Disconnected`
   with `fatal` and auth codes (401/403/4011) means "signed out, show login".
 - 4014 with `close_reason` starting `CONNECTION_LIMIT:` = too many agents on
@@ -117,7 +130,7 @@ Every message is `{"mcpwarp":{"v":1,"op":"<op>", ...}}`.
 | `disable` | in | `{id, reason}` — dashboard disabled it; stop serving, keep config |
 | `enable` | in | `{id, name}` — resume and re-register |
 | `conflict` | in | `{id, name, reason}` — another connection took this name; that server stops and is never re-registered by itself |
-| `error` | in | `{code, message}`; `UNSUPPORTED_VERSION` is fatal; `OVERLOADED` → each session re-sends its outstanding message after 1 s |
+| `error` | in | `{code, message}`; `UNSUPPORTED_VERSION` is fatal; `OVERLOADED` → the session whose frame was in flight re-sends it after `1 s … 30 s`, nothing else goes out meanwhile |
 
 The crate encodes and decodes all of this (`ws_mixer_mcpwarp::session`,
 `decode_envelope`, `encode_unregister`); the engine never builds a

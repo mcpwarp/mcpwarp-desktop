@@ -247,8 +247,36 @@ impl Harness {
         out
     }
 
+    /// Answers the next `n` registers on `conn` one at a time, each with
+    /// `reply(name)`: one frame in flight, so the next goes out only then.
+    async fn answer_registers(
+        &mut self,
+        conn: u64,
+        n: usize,
+        reply: impl Fn(&str) -> Value,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let svc = name(&self.next_sent().await, "register");
+            self.app(conn, reply(&svc));
+            out.push(svc);
+        }
+        out
+    }
+
+    /// [`answer_registers`](Self::answer_registers), each one live.
+    async fn register_live(&mut self, conn: u64, n: usize) -> Vec<String> {
+        self.answer_registers(conn, n, live).await
+    }
+
     fn assert_nothing_sent(&mut self) {
         assert!(self.sent.try_recv().is_err(), "unexpected message sent");
+    }
+
+    /// Lets the engine run whatever it would send next.
+    async fn settle_then_nothing_sent(&mut self) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.assert_nothing_sent();
     }
 
     async fn wait(&self, pred: impl Fn(&EngineSnapshot) -> bool) -> EngineSnapshot {
@@ -310,6 +338,35 @@ fn overloaded() -> Value {
     json!({"mcpwarp":{"v":1,"op":"error","code":"OVERLOADED","message":"try again"}})
 }
 
+fn whole_frame_error(code: &str) -> Value {
+    json!({"mcpwarp":{"v":1,"op":"error","code":code,"message":"no"}})
+}
+
+/// The public URL the fake edge gives `name`.
+fn url_of(name: &str) -> String {
+    format!("https://{name}-alice.tunnel.mcpwarp.io/mcp")
+}
+
+/// `name` is live, with server id `srv_<name>`.
+fn live(name: &str) -> Value {
+    registered(
+        json!([{"name":name,"id":format!("srv_{name}"),"url":url_of(name)}]),
+        json!([]),
+    )
+}
+
+/// `name` refused or failed with `code`.
+fn refused(name: &str, code: &str, message: &str) -> Value {
+    registered(
+        json!([]),
+        json!([{"name":name,"code":code,"message":message}]),
+    )
+}
+
+fn released(name: &str) -> Value {
+    unregistered(json!([{"name":name,"id":format!("srv_{name}")}]))
+}
+
 fn active(s: &EngineSnapshot, name: &str) -> bool {
     s.servers
         .iter()
@@ -332,16 +389,21 @@ async fn registers_on_every_connected_keyed_on_conn_id() {
         reg.to_string(),
         r#"{"mcpwarp":{"v":1,"op":"register","services":[{"name":"echo","kind":"http"}]}}"#
     );
-    assert_eq!(t.sent_names("register", 1).await, ["files"]);
     t.wait(|s| s.tunnel == TunnelState::Connected).await;
+    t.settle_then_nothing_sent().await;
 
     t.app(
         1,
         registered(
-            json!([
-                {"name":"echo","id":"srv_1","url":URL_ECHO,"created":true},
-                {"name":"files","id":"srv_2","url":URL_FILES,"created":false},
-            ]),
+            json!([{"name":"echo","id":"srv_1","url":URL_ECHO,"created":true}]),
+            json!([]),
+        ),
+    );
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    t.app(
+        1,
+        registered(
+            json!([{"name":"files","id":"srv_2","url":URL_FILES,"created":false}]),
             json!([]),
         ),
     );
@@ -359,7 +421,7 @@ async fn registers_on_every_connected_keyed_on_conn_id() {
     // A drain replacement is welcomed before the old connection ends.
     t.drain(1, DrainReason::Rollout);
     t.connect(2, true);
-    assert_eq!(t.sent_names("register", 2).await, ["echo", "files"]);
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
     t.disconnect(1);
     t.app(
         2,
@@ -368,6 +430,7 @@ async fn registers_on_every_connected_keyed_on_conn_id() {
             json!([]),
         ),
     );
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
     t.wait(|s| active(s, "echo")).await;
     assert_eq!(t.h.tunnel_state(), TunnelState::Connected);
     assert!(t.h.logs("echo").iter().any(|l| l.line.contains(URL_ECHO)));
@@ -397,19 +460,20 @@ async fn registers_on_every_connected_keyed_on_conn_id() {
     assert!(t.h.routes().get("echo-alice.tunnel.mcpwarp.io").is_some());
 
     t.connect(3, true);
-    assert_eq!(t.sent_names("register", 2).await, ["echo", "files"]);
-    t.assert_nothing_sent();
+    assert_eq!(t.register_live(3, 2).await, ["echo", "files"]);
+    t.settle_then_nothing_sent().await;
 }
 
 #[tokio::test]
 async fn rejections_disable_and_enable() {
     let mut t = Harness::new(vec![http("echo", 3000, true), http("nouser", 3001, true)]).await;
     t.connect(1, false);
-    t.sent_names("register", 2).await;
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
     t.app(1, registered(json!([]), json!([
         {"name":"echo","code":"SERVER_DISABLED","message":"server is disabled","id":"srv_1"},
-        {"name":"nouser","code":"USERNAME_REQUIRED","message":"pick a username"},
     ])));
+    assert_eq!(t.sent_names("register", 1).await, ["nouser"]);
+    t.app(1, refused("nouser", "USERNAME_REQUIRED", "pick a username"));
     t.wait(|s| s.servers.iter().all(|v| v.state != ServerState::Pending))
         .await;
     // The spec ignores SERVER_DISABLED's message; the UI says it plainly.
@@ -502,13 +566,7 @@ async fn local_add_remove_pause_resume() {
     t.h.add(http("later", 3002, false)).await.unwrap();
     t.assert_nothing_sent();
 
-    t.app(
-        1,
-        registered(
-            json!([{"name":"echo","id":"srv_1","url":URL_ECHO}]),
-            json!([]),
-        ),
-    );
+    t.app(1, live("echo"));
     t.wait(|s| active(s, "echo")).await;
 
     t.h.set_enabled("echo", false).await.unwrap();
@@ -524,11 +582,18 @@ async fn local_add_remove_pause_resume() {
     t.h.set_enabled("echo", false).await.unwrap();
     t.assert_nothing_sent();
 
+    // The resume's register waits for the pause's unregister to be answered.
     t.h.set_enabled("echo", true).await.unwrap();
-    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
     assert_eq!(t.state("echo"), ServerState::Pending);
+    t.settle_then_nothing_sent().await;
+    t.app(1, released("echo"));
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
 
+    // Removed while its register is out: the unregister follows the reply.
     t.h.remove("echo").await.unwrap();
+    assert!(t.h.routes().get("echo-alice.tunnel.mcpwarp.io").is_none());
+    t.settle_then_nothing_sent().await;
+    t.app(1, live("echo"));
     assert_eq!(t.sent_names("unregister", 1).await, ["echo"]);
     assert!(t.h.routes().get("echo-alice.tunnel.mcpwarp.io").is_none());
     assert!(matches!(
@@ -536,62 +601,50 @@ async fn local_add_remove_pause_resume() {
         Err(EngineError::NotFound(_))
     ));
     assert_eq!(t.h.list().len(), 1);
+    t.app(1, released("echo"));
+    t.settle_then_nothing_sent().await;
 
-    // A late `registered` while its unregister is still out: that
-    // unregister releases it, nothing more is sent.
-    let late = || {
-        registered(
-            json!([{"name":"echo","id":"srv_1","url":URL_ECHO}]),
-            json!([]),
-        )
-    };
-    t.app(1, late());
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    t.assert_nothing_sent();
-    // Once that is confirmed, a late `registered` for a server that is
-    // gone gets its own unregister.
-    t.app(1, unregistered(json!([{"name":"echo","id":"srv_1"}])));
-    t.app(1, late());
+    // A `registered` for a server that is gone gets its own unregister.
+    t.app(1, live("echo"));
     assert_eq!(t.sent_names("unregister", 1).await, ["echo"]);
     assert!(t.h.routes().get("echo-alice.tunnel.mcpwarp.io").is_none());
 }
 
+/// `OVERLOADED` answers the frame on the wire: its session re-sends it after
+/// its own pause, and the slot stays reserved for that re-send, so nothing
+/// else goes out meanwhile (MCPWARP.md §2.6 `OVERLOADED` re-send).
 #[tokio::test(start_paused = true)]
 async fn overloaded_resends_only_the_outstanding_message() {
     let mut t = Harness::new(vec![http("echo", 3000, true)]).await;
     t.connect(1, false);
     assert_eq!(t.sent_names("register", 1).await, ["echo"]);
     t.app(1, overloaded());
-    // Nothing to observe in the snapshot, so give the engine a moment.
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    // No global pause: a new server registers at once.
     let started = Instant::now();
     t.h.add(http("files", 3001, true)).await.unwrap();
-    assert_eq!(t.sent_names("register", 1).await, ["files"]);
-    assert!(started.elapsed() < Duration::from_millis(100));
-    // The register that was in flight goes again, once, after the pause.
+    assert_eq!(t.state("files"), ServerState::Pending);
+    // The register that was in flight goes again, once, after the pause;
+    // the new server waits behind it.
     assert_eq!(t.sent_names("register", 1).await, ["echo"]);
     assert!(started.elapsed() >= Duration::from_millis(900));
     tokio::time::sleep(Duration::from_secs(5)).await;
     t.assert_nothing_sent();
+    t.app(1, live("echo"));
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    t.app(1, live("files"));
+    t.wait(|s| active(s, "echo") && active(s, "files")).await;
 
     // An unregister in flight is re-sent the same way.
-    t.app(
-        1,
-        registered(
-            json!([{"name":"echo","id":"srv_1","url":URL_ECHO},
-                   {"name":"files","id":"srv_2","url":URL_FILES}]),
-            json!([]),
-        ),
-    );
-    t.wait(|s| active(s, "echo") && active(s, "files")).await;
     t.h.remove("echo").await.unwrap();
     t.h.set_enabled("files", false).await.unwrap();
-    assert_eq!(t.sent_names("unregister", 2).await, ["echo", "files"]);
+    assert_eq!(t.sent_names("unregister", 1).await, ["echo"]);
     t.app(1, overloaded());
     let started = Instant::now();
-    assert_eq!(t.sent_names("unregister", 2).await, ["echo", "files"]);
+    assert_eq!(t.sent_names("unregister", 1).await, ["echo"]);
     assert!(started.elapsed() >= Duration::from_millis(900));
+    t.settle_then_nothing_sent().await;
+    t.app(1, released("echo"));
+    assert_eq!(t.sent_names("unregister", 1).await, ["files"]);
+    t.app(1, released("files"));
     tokio::time::sleep(Duration::from_secs(5)).await;
     t.assert_nothing_sent();
 }
@@ -719,17 +772,18 @@ async fn shutdown_waits_for_unregistered_then_closes() {
     ])
     .await;
     t.connect(1, false);
-    t.sent_names("register", 2).await;
+    t.register_live(1, 2).await;
     let h = t.h.clone();
     let done = tokio::spawn(async move { h.shutdown().await });
-    assert_eq!(t.sent_names("unregister", 2).await, ["echo", "files"]);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(t.sent_names("unregister", 1).await, ["echo"]);
+    t.settle_then_nothing_sent().await;
     assert!(
         !t.fake.closed.load(Ordering::SeqCst),
         "waits for the tunnel to confirm"
     );
-    t.app(1, unregistered(json!([{"name":"echo","id":"srv_1"}])));
-    t.app(1, unregistered(json!([{"name":"files","id":"srv_2"}])));
+    t.app(1, released("echo"));
+    assert_eq!(t.sent_names("unregister", 1).await, ["files"]);
+    t.app(1, released("files"));
     tokio::time::timeout(Duration::from_secs(5), done)
         .await
         .unwrap()
@@ -744,7 +798,8 @@ async fn shutdown_waits_for_unregistered_then_closes() {
 async fn shutdown_gives_up_waiting_after_the_unregister_budget() {
     let mut t = Harness::new(vec![http("echo", 3000, true)]).await;
     t.connect(1, false);
-    t.next_sent().await;
+    t.register_live(1, 1).await;
+    t.wait(|s| active(s, "echo")).await;
     let started = Instant::now();
     let h = t.h.clone();
     let done = tokio::spawn(async move { h.shutdown().await });
@@ -808,17 +863,12 @@ async fn retry_re_registers_rejected_servers() {
     ));
 
     t.connect(1, false);
-    t.sent_names("register", 3).await;
-    t.app(
-        1,
-        registered(
-            json!([{"name":"echo","id":"srv_3","url":URL_ECHO}]),
-            json!([
-                {"name":"nouser","code":"USERNAME_REQUIRED","message":"pick a username"},
-                {"name":"quota","code":"QUOTA_EXCEEDED","message":"limit"},
-            ]),
-        ),
-    );
+    let first = |name: &str| match name {
+        "nouser" => refused(name, "USERNAME_REQUIRED", "pick a username"),
+        "quota" => refused(name, "QUOTA_EXCEEDED", "limit"),
+        _ => live(name),
+    };
+    t.answer_registers(1, 3, first).await;
     t.wait(|s| s.servers.iter().all(|v| v.state != ServerState::Pending))
         .await;
 
@@ -834,23 +884,12 @@ async fn retry_re_registers_rejected_servers() {
     t.assert_nothing_sent();
     assert!(active(&t.h.snapshot(), "echo"));
 
-    // Every rejected server goes again, one message each.
-    t.app(
-        1,
-        registered(
-            json!([]),
-            json!([{"name":"nouser","code":"USERNAME_REQUIRED","message":"pick a username"}]),
-        ),
-    );
+    // Every rejected server goes again, one message each, one at a time.
+    t.app(1, refused("nouser", "USERNAME_REQUIRED", "pick a username"));
     t.wait(|s| s.servers[0].state != ServerState::Pending).await;
     t.h.retry_rejected().await.unwrap();
-    assert_eq!(t.sent_names("register", 2).await, ["nouser", "quota"]);
-    t.assert_nothing_sent();
-    t.app(1, registered(
-        json!([{"name":"nouser","id":"srv_1","url":"https://nouser-alice.tunnel.mcpwarp.io/mcp"},
-               {"name":"quota","id":"srv_2","url":URL_FILES}]),
-        json!([]),
-    ));
+    assert_eq!(t.register_live(1, 2).await, ["nouser", "quota"]);
+    t.settle_then_nothing_sent().await;
     t.wait(|s| active(s, "nouser") && active(s, "quota")).await;
 
     // Paused servers are never retried.
@@ -876,8 +915,10 @@ async fn start_after_shutdown_is_ignored() {
 async fn failed_sends_are_dropped_until_the_next_connected() {
     let mut t = Harness::new(vec![http("echo", 3000, true)]).await;
     t.connect(1, false);
-    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    assert_eq!(t.register_live(1, 1).await, ["echo"]);
+    t.wait(|s| active(s, "echo")).await;
 
+    // A frame that never went out holds no slot.
     t.send_mode(SEND_NOT_CONNECTED);
     t.h.add(http("files", 3001, true)).await.unwrap();
     t.send_mode(SEND_CLOSED);
@@ -889,47 +930,412 @@ async fn failed_sends_are_dropped_until_the_next_connected() {
 
     // Nothing that failed is replayed on the same connection...
     t.h.add(http("db", 3002, true)).await.unwrap();
-    assert_eq!(t.sent_names("register", 1).await, ["db"]);
-    t.assert_nothing_sent();
+    assert_eq!(t.register_live(1, 1).await, ["db"]);
+    t.settle_then_nothing_sent().await;
     // ...the next Connected registers every enabled server.
     t.connect(2, true);
-    assert_eq!(t.sent_names("register", 2).await, ["files", "db"]);
-    t.assert_nothing_sent();
+    assert_eq!(t.register_live(2, 2).await, ["files", "db"]);
+    t.settle_then_nothing_sent().await;
 }
 
+/// A resume right after a pause cannot overtake the pause's unregister:
+/// its register goes out only once the unregister is answered.
 #[tokio::test]
-async fn unregister_overtaking_register_re_registers() {
+async fn a_resume_waits_for_the_pause_to_be_confirmed() {
     let mut t = Harness::new(vec![http("echo", 3000, true)]).await;
     t.connect(1, false);
-    t.next_sent().await;
-    let echo = || {
-        registered(
-            json!([{"name":"echo","id":"srv_1","url":URL_ECHO}]),
-            json!([]),
-        )
-    };
-    t.app(1, echo());
+    t.register_live(1, 1).await;
     t.wait(|s| active(s, "echo")).await;
 
     t.h.set_enabled("echo", false).await.unwrap();
     assert_eq!(t.sent_names("unregister", 1).await, ["echo"]);
     t.h.set_enabled("echo", true).await.unwrap();
+    t.settle_then_nothing_sent().await;
+    t.app(1, released("echo"));
     assert_eq!(t.sent_names("register", 1).await, ["echo"]);
-    // The tunnel ran the register first and the unregister second.
-    t.app(1, echo());
-    t.app(1, unregistered(json!([{"name":"echo","id":"srv_1"}])));
-    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
-    t.wait(|s| s.servers[0].state == ServerState::Pending).await;
-    t.app(1, echo());
+    t.app(1, live("echo"));
     t.wait(|s| active(s, "echo")).await;
+    t.settle_then_nothing_sent().await;
 
     // For a paused server it is just the confirmation.
     t.h.set_enabled("echo", false).await.unwrap();
     assert_eq!(t.sent_names("unregister", 1).await, ["echo"]);
-    t.app(1, unregistered(json!([{"name":"echo","id":"srv_1"}])));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    t.assert_nothing_sent();
+    t.app(1, released("echo"));
+    t.settle_then_nothing_sent().await;
     assert_eq!(t.state("echo"), ServerState::DisabledLocal);
+}
+
+fn three() -> Vec<ServerConfig> {
+    vec![
+        http("echo", 3000, true),
+        http("files", 3001, true),
+        http("notes", 3002, true),
+    ]
+}
+
+/// MCPWARP.md §2.6 One in flight, §3.2 One controller per connection: the
+/// sessions share the connection's one slot, and a reply goes to the
+/// session whose frame is on the wire, whatever other names it lists.
+#[tokio::test]
+async fn sessions_on_one_connection_take_turns() {
+    let mut t = Harness::new(three()).await;
+    t.connect(1, false);
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    t.settle_then_nothing_sent().await;
+    // Lists files first: still the answer to echo's frame only.
+    t.app(
+        1,
+        registered(
+            json!([{"name":"files","id":"srv_files","url":URL_FILES},
+                   {"name":"echo","id":"srv_echo","url":URL_ECHO}]),
+            json!([]),
+        ),
+    );
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    t.wait(|s| active(s, "echo")).await;
+    assert_eq!(t.state("files"), ServerState::Pending);
+    t.settle_then_nothing_sent().await;
+    t.app(1, live("files"));
+    assert_eq!(t.sent_names("register", 1).await, ["notes"]);
+    t.app(1, live("notes"));
+    t.wait(|s| active(s, "files") && active(s, "notes")).await;
+    t.settle_then_nothing_sent().await;
+}
+
+/// A server added while connected registers only once the frame ahead of
+/// it is answered.
+#[tokio::test]
+async fn a_server_added_while_live_waits_for_the_slot() {
+    let mut t = Harness::new(vec![http("echo", 3000, true)]).await;
+    t.connect(1, false);
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    t.h.add(http("files", 3001, true)).await.unwrap();
+    assert_eq!(t.state("files"), ServerState::Pending);
+    t.settle_then_nothing_sent().await;
+    t.app(1, live("echo"));
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+}
+
+/// A session that ends while its frame is out (taken over here) leaves the
+/// slot held until the edge answers; that reply is swallowed, frees the
+/// slot, and the next sender goes. A name it lists that nothing serves is
+/// released in its turn.
+#[tokio::test]
+async fn a_reply_for_an_ended_session_frees_the_slot() {
+    let mut t = Harness::new(three()).await;
+    t.connect(1, false);
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    t.app(
+        1,
+        json!({"mcpwarp":{"v":1,"op":"conflict","id":"srv_echo","name":"echo"}}),
+    );
+    t.wait(|s| matches!(s.servers[0].state, ServerState::Rejected { .. }))
+        .await;
+    t.settle_then_nothing_sent().await;
+    t.app(1, live("echo"));
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    assert!(
+        matches!(t.state("echo"), ServerState::Rejected { code, .. } if code.as_str() == TAKEN_OVER)
+    );
+    t.app(1, live("files"));
+    assert_eq!(t.sent_names("register", 1).await, ["notes"]);
+    t.app(1, live("notes"));
+    assert_eq!(t.sent_names("unregister", 1).await, ["echo"]);
+    t.app(1, released("echo"));
+    t.wait(|s| active(s, "files") && active(s, "notes")).await;
+
+    // Paused before its turn came: it never registered here, so it sends
+    // nothing at all.
+    t.h.add(http("db", 3003, true)).await.unwrap();
+    assert_eq!(t.sent_names("register", 1).await, ["db"]);
+    t.h.add(http("late", 3004, true)).await.unwrap();
+    t.h.set_enabled("late", false).await.unwrap();
+    t.app(1, live("db"));
+    t.settle_then_nothing_sent().await;
+    assert_eq!(t.state("late"), ServerState::DisabledLocal);
+}
+
+/// A disconnect answers the frame in flight: the line is dropped, a close
+/// that waited ends without a frame, and the next welcome registers every
+/// server again in config order.
+#[tokio::test]
+async fn a_disconnect_clears_the_line() {
+    let mut t = Harness::new(three()).await;
+    t.connect(1, false);
+    assert_eq!(t.register_live(1, 1).await, ["echo"]);
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    t.wait(|s| active(s, "echo")).await;
+    // Waits behind files' register.
+    t.h.set_enabled("echo", false).await.unwrap();
+    t.settle_then_nothing_sent().await;
+    t.disconnect(1);
+    t.wait(|s| matches!(s.tunnel, TunnelState::Backoff { .. }))
+        .await;
+    t.settle_then_nothing_sent().await;
+    t.connect(2, true);
+    assert_eq!(t.register_live(2, 2).await, ["files", "notes"]);
+    t.settle_then_nothing_sent().await;
+    t.h.set_enabled("echo", true).await.unwrap();
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+}
+
+/// A drain replacement's welcome drops the old connection's line: a late
+/// reply there frees nothing on the new one, and a close that waited there
+/// sends nothing (the old connection's end releases its names).
+#[tokio::test]
+async fn a_replacement_welcome_drops_the_old_line() {
+    let mut t = Harness::new(three()).await;
+    t.connect(1, false);
+    assert_eq!(t.register_live(1, 1).await, ["echo"]);
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    t.wait(|s| active(s, "echo")).await;
+    t.h.set_enabled("echo", false).await.unwrap();
+    t.drain(1, DrainReason::Rollout);
+    t.connect(2, true);
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    t.app(1, live("files"));
+    t.settle_then_nothing_sent().await;
+    assert_eq!(t.state("files"), ServerState::Pending);
+    t.app(2, live("files"));
+    assert_eq!(t.register_live(2, 1).await, ["notes"]);
+    t.disconnect(1);
+    t.settle_then_nothing_sent().await;
+    assert_eq!(t.state("echo"), ServerState::DisabledLocal);
+}
+
+/// `OVERLOADED` answers the frame on the wire only: that session re-sends
+/// after its own pause; the others neither retry nor log anything.
+#[tokio::test(start_paused = true)]
+async fn overloaded_answers_only_the_frame_on_the_wire() {
+    let mut t = Harness::new(three()).await;
+    t.connect(1, false);
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    t.app(1, overloaded());
+    let started = Instant::now();
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    assert!(
+        t.h.logs("echo")
+            .iter()
+            .any(|l| l.line.contains("OVERLOADED"))
+    );
+    for other in ["files", "notes"] {
+        assert_eq!(t.state(other), ServerState::Pending);
+        assert!(
+            t.h.logs(other)
+                .iter()
+                .all(|l| !l.line.contains("OVERLOADED"))
+        );
+    }
+    t.app(1, live("echo"));
+    assert_eq!(t.register_live(1, 2).await, ["files", "notes"]);
+}
+
+/// A whole-frame `error` answers the frame on the wire: that session is
+/// settled (and re-sends nothing), the next one goes. `CONNECTION_LIMIT`
+/// answers no frame.
+#[tokio::test(start_paused = true)]
+async fn a_whole_frame_error_settles_only_the_frame_on_the_wire() {
+    let mut t = Harness::new(three()).await;
+    t.connect(1, false);
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    t.app(1, whole_frame_error("TOO_MANY_SERVICES"));
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    t.app(1, whole_frame_error("UNKNOWN_OP"));
+    assert_eq!(t.sent_names("register", 1).await, ["notes"]);
+    t.app(
+        1,
+        json!({"mcpwarp":{"v":1,"op":"error","code":"CONNECTION_LIMIT","message":"3 max"}}),
+    );
+    t.wait(|s| matches!(s.tunnel, TunnelState::Backoff { .. }))
+        .await;
+    t.settle_then_nothing_sent().await;
+    t.app(1, live("notes"));
+    t.wait(|s| active(s, "notes")).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    t.assert_nothing_sent();
+    assert_eq!(t.state("echo"), ServerState::Pending);
+    assert_eq!(t.state("files"), ServerState::Pending);
+}
+
+/// `UNSUPPORTED_VERSION` answers one frame but ends the whole tunnel: no
+/// session waiting in line sends anything.
+#[tokio::test]
+async fn unsupported_version_ends_every_session() {
+    let mut t = Harness::new(three()).await;
+    t.connect(1, false);
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    t.app(1, whole_frame_error("UNSUPPORTED_VERSION"));
+    let snap = t
+        .wait(|s| matches!(s.tunnel, TunnelState::Closed { fatal: true, .. }))
+        .await;
+    assert!(snap.servers.iter().all(|s| s.state == ServerState::Pending));
+    t.settle_then_nothing_sent().await;
+}
+
+/// Shutdown sends its unregisters one at a time. When the edge is quick
+/// every one is sent and confirmed; when it is slow the budget ends while
+/// one is in flight (sent, never confirmed), the rest are never sent, and
+/// the client close releases them all. Either way it ends within the budget.
+#[tokio::test(start_paused = true)]
+async fn shutdown_unregisters_one_at_a_time_within_its_budget() {
+    let servers = || {
+        (0..5)
+            .map(|i| http(&format!("s{i}"), 3000 + i, true))
+            .collect()
+    };
+    for (rtt, sent_count, confirmed) in [
+        (Duration::from_millis(300), 5, 5),
+        (Duration::from_millis(600), 4, 3),
+    ] {
+        let mut t = Harness::new(servers()).await;
+        t.connect(1, false);
+        t.register_live(1, 5).await;
+        t.wait(|s| (0..5).all(|i| active(s, &format!("s{i}"))))
+            .await;
+        let h = t.h.clone();
+        let done = tokio::spawn(async move {
+            let started = Instant::now();
+            h.shutdown().await.unwrap();
+            started.elapsed()
+        });
+        let mut sent = Vec::new();
+        let mut answered = 0;
+        while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(3), t.sent.recv()).await
+        {
+            sent.push(name(&msg, "unregister"));
+            assert!(
+                tokio::time::timeout(rtt, t.sent.recv()).await.is_err(),
+                "one unregister in flight"
+            );
+            // Past the budget the client is closing: nobody reads the reply.
+            if !t.fake.closed.load(Ordering::SeqCst) {
+                t.app(1, released(sent.last().unwrap()));
+                answered += 1;
+            }
+        }
+        let took = done.await.unwrap();
+        assert_eq!(sent.len(), sent_count, "{rtt:?}");
+        assert_eq!(answered, confirmed, "{rtt:?}");
+        assert_eq!(sent, ["s0", "s1", "s2", "s3", "s4"][..sent_count]);
+        assert!(took < SHUTDOWN_BUDGET, "{took:?}");
+        assert!(t.fake.closed.load(Ordering::SeqCst));
+    }
+}
+
+/// A session paused by `OVERLOADED` on a connection that is then replaced
+/// does not re-send there: the replacement's line has its own frame on the
+/// wire, and the session's queued welcome registers it in its turn.
+#[tokio::test(start_paused = true)]
+async fn an_overloaded_re_send_does_not_cross_a_replacement() {
+    let mut t = Harness::new(vec![http("echo", 3000, true), http("files", 3001, true)]).await;
+    t.connect(1, false);
+    assert_eq!(t.register_live(1, 1).await, ["echo"]);
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    t.app(1, overloaded());
+    t.drain(1, DrainReason::Rollout);
+    t.connect(2, true);
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    t.assert_nothing_sent();
+    t.app(2, live("echo"));
+    assert_eq!(t.register_live(2, 1).await, ["files"]);
+    t.wait(|s| active(s, "files")).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    t.assert_nothing_sent();
+}
+
+/// The engine's own `unregister` of a stale name is re-sent after an
+/// `OVERLOADED` pause like any dropped frame, ahead of the line.
+#[tokio::test(start_paused = true)]
+async fn an_overloaded_stale_release_is_re_sent() {
+    let mut t = Harness::new(vec![http("echo", 3000, true)]).await;
+    t.connect(1, false);
+    t.register_live(1, 1).await;
+    t.app(1, live("ghost"));
+    assert_eq!(t.sent_names("unregister", 1).await, ["ghost"]);
+    t.app(1, overloaded());
+    let started = Instant::now();
+    t.h.add(http("files", 3001, true)).await.unwrap();
+    assert_eq!(t.sent_names("unregister", 1).await, ["ghost"]);
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    t.settle_then_nothing_sent().await;
+    t.app(1, released("ghost"));
+    assert_eq!(t.register_live(1, 1).await, ["files"]);
+
+    // With a second stale name in line, it waits behind the first one's
+    // re-send instead of taking the reserved slot.
+    t.app(
+        1,
+        registered(
+            json!([{"name":"g1","id":"srv_g1","url":url_of("g1")},
+                   {"name":"g2","id":"srv_g2","url":url_of("g2")}]),
+            json!([]),
+        ),
+    );
+    assert_eq!(t.sent_names("unregister", 1).await, ["g1"]);
+    t.app(1, overloaded());
+    let started = Instant::now();
+    assert_eq!(t.sent_names("unregister", 1).await, ["g1"]);
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    t.settle_then_nothing_sent().await;
+    t.app(1, released("g1"));
+    assert_eq!(t.sent_names("unregister", 1).await, ["g2"]);
+    t.app(1, released("g2"));
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    t.assert_nothing_sent();
+}
+
+/// A `registered` naming the session during its `OVERLOADED` pause settles
+/// it (§2.6): the re-send is cancelled and the reserved slot freed.
+#[tokio::test(start_paused = true)]
+async fn a_reply_during_an_overloaded_pause_settles_it() {
+    let mut t = Harness::new(vec![http("echo", 3000, true), http("files", 3001, true)]).await;
+    t.connect(1, false);
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    t.app(1, overloaded());
+    let started = Instant::now();
+    t.app(1, live("echo"));
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    assert!(started.elapsed() < Duration::from_millis(100));
+    t.wait(|s| active(s, "echo")).await;
+    t.app(1, live("files"));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    t.assert_nothing_sent();
+}
+
+/// A close of the session holding the slot for its `OVERLOADED` re-send
+/// runs at once, ahead of the line: with nothing answered it ends without
+/// a frame and frees the slot; after a `registered` its `unregister` takes
+/// the re-send's place.
+#[tokio::test(start_paused = true)]
+async fn a_close_folds_into_a_reserved_slot() {
+    let mut t = Harness::new(vec![http("echo", 3000, true), http("files", 3001, true)]).await;
+    t.connect(1, false);
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    t.app(1, overloaded());
+    let started = Instant::now();
+    t.h.set_enabled("echo", false).await.unwrap();
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    assert!(started.elapsed() < Duration::from_millis(100));
+    t.app(1, live("files"));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    t.assert_nothing_sent();
+
+    t.app(
+        1,
+        json!({"mcpwarp":{"v":1,"op":"enable","id":"srv_files","name":"files"}}),
+    );
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    t.app(1, overloaded());
+    t.h.add(http("db", 3002, true)).await.unwrap();
+    let started = Instant::now();
+    t.h.set_enabled("files", false).await.unwrap();
+    assert_eq!(t.sent_names("unregister", 1).await, ["files"]);
+    assert!(started.elapsed() < Duration::from_millis(100));
+    t.settle_then_nothing_sent().await;
+    t.app(1, released("files"));
+    assert_eq!(t.sent_names("register", 1).await, ["db"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -941,40 +1347,29 @@ async fn transient_rejections_back_off_and_never_stick() {
     ])
     .await;
     t.connect(1, false);
-    t.sent_names("register", 3).await;
-    let errors = || {
-        registered(
-            json!([]),
-            json!([
-                {"name":"echo","code":"INTERNAL","message":"could not record server presence; retry"},
-                {"name":"files","code":"NO_RESPONDERS","message":"no responders"},
-            ]),
-        )
+    // Each register is answered on its own (one frame in flight).
+    let errors = |name: &str| match name {
+        "echo" => refused(name, "INTERNAL", "could not record server presence; retry"),
+        "files" => refused(name, "NO_RESPONDERS", "no responders"),
+        _ => refused(name, "USERNAME_REQUIRED", "pick a username"),
     };
-    t.app(
-        1,
-        registered(
-            json!([]),
-            json!([
-                {"name":"echo","code":"INTERNAL","message":"could not record server presence; retry"},
-                {"name":"files","code":"NO_RESPONDERS","message":"no responders"},
-                {"name":"nouser","code":"USERNAME_REQUIRED","message":"pick a username"},
-            ]),
-        ),
+    assert_eq!(
+        t.answer_registers(1, 3, errors).await,
+        ["echo", "files", "nouser"]
     );
     // MCPWARP.md §3.2: 1 s, 2 s, 4 s … capped at 30 s, for as long as it takes.
     let minute = Duration::from_secs(60);
     for wait_ms in [1000, 2000, 4000, 8000, 16000, 30000, 30000] {
         let started = Instant::now();
-        assert_eq!(
-            t.sent_names_within("register", 2, minute).await,
-            ["echo", "files"]
-        );
+        assert_eq!(t.sent_names_within("register", 1, minute).await, ["echo"]);
         assert!(started.elapsed() >= Duration::from_millis(wait_ms - 100));
         assert!(started.elapsed() < Duration::from_millis(wait_ms + 100));
         assert_eq!(t.state("echo"), ServerState::Pending);
         assert_eq!(t.state("files"), ServerState::Pending);
-        t.app(1, errors());
+        t.app(1, errors("echo"));
+        // Due at the same moment, files' retry waits for echo's reply.
+        assert_eq!(t.sent_names("register", 1).await, ["files"]);
+        t.app(1, errors("files"));
     }
     assert!(
         t.h.logs("files").iter().any(
@@ -983,19 +1378,17 @@ async fn transient_rejections_back_off_and_never_stick() {
     );
     assert!(matches!(t.state("nouser"), ServerState::Rejected { .. }));
 
-    // A reconnect registers everything at once; the backoff carries over.
+    // A reconnect registers everything again; the backoff carries over.
     t.connect(2, true);
     assert_eq!(
-        t.sent_names("register", 3).await,
+        t.answer_registers(2, 3, errors).await,
         ["echo", "files", "nouser"]
     );
-    t.app(2, errors());
     let started = Instant::now();
-    assert_eq!(
-        t.sent_names_within("register", 2, minute).await,
-        ["echo", "files"]
-    );
+    assert_eq!(t.sent_names_within("register", 1, minute).await, ["echo"]);
     assert!(started.elapsed() >= Duration::from_millis(29_900));
+    t.app(2, errors("echo"));
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1032,20 +1425,12 @@ async fn unknown_codes_are_refusals() {
 async fn a_refusal_after_registering_ends_that_server_only() {
     let mut t = Harness::new(vec![http("echo", 3000, true), http("files", 3001, true)]).await;
     t.connect(1, false);
-    t.sent_names("register", 2).await;
-    t.app(
-        1,
-        registered(
-            json!([{"name":"echo","id":"srv_1","url":URL_ECHO},
-                   {"name":"files","id":"srv_2","url":URL_FILES}]),
-            json!([]),
-        ),
-    );
+    t.register_live(1, 2).await;
     t.wait(|s| active(s, "echo") && active(s, "files")).await;
     // The dashboard enables it while the quota is gone: refused now.
     t.app(
         1,
-        json!({"mcpwarp":{"v":1,"op":"enable","id":"srv_1","name":"echo"}}),
+        json!({"mcpwarp":{"v":1,"op":"enable","id":"srv_echo","name":"echo"}}),
     );
     assert_eq!(t.sent_names("register", 1).await, ["echo"]);
     t.app(
@@ -1066,20 +1451,12 @@ async fn a_refusal_after_registering_ends_that_server_only() {
 async fn a_conflict_takes_one_server_over_and_keeps_the_others() {
     let mut t = Harness::new(vec![http("echo", 3000, true), http("files", 3001, true)]).await;
     t.connect(1, false);
-    t.sent_names("register", 2).await;
-    t.app(
-        1,
-        registered(
-            json!([{"name":"echo","id":"srv_1","url":URL_ECHO},
-                   {"name":"files","id":"srv_2","url":URL_FILES}]),
-            json!([]),
-        ),
-    );
+    t.register_live(1, 2).await;
     t.wait(|s| active(s, "echo") && active(s, "files")).await;
 
     t.app(
         1,
-        json!({"mcpwarp":{"v":1,"op":"conflict","id":"srv_1","name":"echo","reason":"taken_over"}}),
+        json!({"mcpwarp":{"v":1,"op":"conflict","id":"srv_echo","name":"echo","reason":"taken_over"}}),
     );
     t.wait(|s| matches!(s.servers[0].state, ServerState::Rejected { .. }))
         .await;
@@ -1119,19 +1496,13 @@ async fn a_conflict_takes_one_server_over_and_keeps_the_others() {
     );
     t.disconnect(1);
     t.connect(2, true);
-    assert_eq!(t.sent_names("register", 1).await, ["files"]);
-    t.assert_nothing_sent();
+    assert_eq!(t.register_live(2, 1).await, ["files"]);
+    t.settle_then_nothing_sent().await;
     // ...until the user asks for it back.
     t.h.retry("echo").await.unwrap();
     assert_eq!(t.sent_names("register", 1).await, ["echo"]);
     assert_eq!(t.state("echo"), ServerState::Pending);
-    t.app(
-        2,
-        registered(
-            json!([{"name":"echo","id":"srv_1","url":URL_ECHO}]),
-            json!([]),
-        ),
-    );
+    t.app(2, live("echo"));
     t.wait(|s| active(s, "echo")).await;
     assert!(
         !t.h.routes()
@@ -1148,19 +1519,18 @@ async fn a_conflict_takes_one_server_over_and_keeps_the_others() {
 async fn a_disable_before_registered_disables_only_the_server_it_names() {
     let mut t = Harness::new(vec![http("echo", 3000, true), http("files", 3001, true)]).await;
     t.connect(1, false);
-    assert_eq!(t.sent_names("register", 2).await, ["echo", "files"]);
-    t.app(
-        1,
-        json!({"mcpwarp":{"v":1,"op":"disable","id":"srv_2","reason":"maintenance"}}),
-    );
-    t.app(
-        1,
-        registered(
-            json!([{"name":"echo","id":"srv_1","url":URL_ECHO},
-                   {"name":"files","id":"srv_2","url":URL_FILES}]),
-            json!([]),
-        ),
-    );
+    let disable_files =
+        || json!({"mcpwarp":{"v":1,"op":"disable","id":"srv_files","reason":"maintenance"}});
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    // Echo holds it while its register is out, then its `registered`
+    // brings another id: dropped. Files is not welcomed yet, so its own
+    // welcome drops the copy it held.
+    t.app(1, disable_files());
+    t.app(1, live("echo"));
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    // The edge fans it out again; now files holds it until its reply.
+    t.app(1, disable_files());
+    t.app(1, live("files"));
     t.wait(|s| {
         active(s, "echo") && matches!(s.servers[1].state, ServerState::DisabledRemote { .. })
     })
@@ -1183,7 +1553,8 @@ async fn a_disable_before_registered_disables_only_the_server_it_names() {
 }
 
 /// The engine welcomes a session made on an already-live connection
-/// itself: add, resume, re-add and Try again all register at once.
+/// itself: add, resume, re-add and Try again all register at once when
+/// nothing else is in flight.
 #[tokio::test]
 async fn every_session_made_while_connected_registers_at_once() {
     let mut t = Harness::new(vec![]).await;
@@ -1191,27 +1562,29 @@ async fn every_session_made_while_connected_registers_at_once() {
     t.wait(|s| s.tunnel == TunnelState::Connected).await;
 
     t.h.add(http("echo", 3000, true)).await.unwrap();
-    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    assert_eq!(t.register_live(1, 1).await, ["echo"]);
 
     t.h.set_enabled("echo", false).await.unwrap();
     assert_eq!(t.sent_names("unregister", 1).await, ["echo"]);
+    t.app(1, released("echo"));
     t.h.set_enabled("echo", true).await.unwrap();
-    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    assert_eq!(t.register_live(1, 1).await, ["echo"]);
 
     t.h.remove("echo").await.unwrap();
     assert_eq!(t.sent_names("unregister", 1).await, ["echo"]);
+    t.app(1, released("echo"));
     t.h.add(http("echo", 3000, true)).await.unwrap();
-    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
+    assert_eq!(t.register_live(1, 1).await, ["echo"]);
 
     t.app(
         1,
-        json!({"mcpwarp":{"v":1,"op":"conflict","id":"srv_1","name":"echo"}}),
+        json!({"mcpwarp":{"v":1,"op":"conflict","id":"srv_echo","name":"echo"}}),
     );
     t.wait(|s| matches!(s.servers[0].state, ServerState::Rejected { .. }))
         .await;
     t.h.retry("echo").await.unwrap();
     assert_eq!(t.sent_names("register", 1).await, ["echo"]);
-    t.assert_nothing_sent();
+    t.settle_then_nothing_sent().await;
 }
 
 #[tokio::test]
@@ -1320,28 +1693,19 @@ async fn a_replaced_drain_takes_the_connection_over() {
 async fn late_app_from_a_closed_connection_is_ignored() {
     let mut t = Harness::new(vec![http("echo", 3000, true), http("files", 3001, true)]).await;
     t.connect(1, false);
-    t.sent_names("register", 2).await;
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
     t.drain(1, DrainReason::Rollout);
     t.connect(2, true);
-    t.sent_names("register", 2).await;
+    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
     t.disconnect(1);
-    t.app(
-        1,
-        registered(
-            json!([{"name":"echo","id":"srv_1","url":URL_ECHO}]),
-            json!([]),
-        ),
-    );
-    t.app(
-        2,
-        registered(
-            json!([{"name":"files","id":"srv_2","url":URL_FILES}]),
-            json!([]),
-        ),
-    );
-    t.wait(|s| active(s, "files")).await;
-    assert_eq!(t.state("echo"), ServerState::Pending);
-    assert!(t.h.routes().get("echo-alice.tunnel.mcpwarp.io").is_none());
+    // Neither answers connection 2's frame nor registers anything.
+    t.app(1, live("files"));
+    t.settle_then_nothing_sent().await;
+    t.app(2, live("echo"));
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
+    t.wait(|s| active(s, "echo")).await;
+    assert_eq!(t.state("files"), ServerState::Pending);
+    assert!(t.h.routes().get("files-alice.tunnel.mcpwarp.io").is_none());
 }
 
 #[tokio::test]
@@ -1390,14 +1754,8 @@ async fn stopped_traffic_blocks_redial_and_start_re_registers() {
     ])
     .await;
     t.connect(1, false);
-    assert_eq!(t.sent_names("register", 2).await, ["echo", "files"]);
-    t.app(
-        1,
-        registered(
-            json!([{"name":"echo","id":"srv_1","url":URL_ECHO}]),
-            json!([]),
-        ),
-    );
+    assert_eq!(t.register_live(1, 1).await, ["echo"]);
+    assert_eq!(t.sent_names("register", 1).await, ["files"]);
     t.wait(|s| active(s, "echo")).await;
 
     t.h.set_traffic_stopped(true).await.unwrap();
@@ -1430,7 +1788,7 @@ async fn stopped_traffic_blocks_redial_and_start_re_registers() {
     assert_eq!(t.connects(), 2);
     assert_eq!(t.h.tunnel_state(), TunnelState::Dialing);
     t.connect(2, false);
-    assert_eq!(t.sent_names("register", 3).await, ["echo", "files", "db"]);
+    assert_eq!(t.register_live(2, 3).await, ["echo", "files", "db"]);
 }
 
 #[tokio::test]
@@ -1646,14 +2004,8 @@ async fn a_process_server_is_served_through_its_bridge_and_survives_an_engine_re
     let reg = t.next_sent().await;
     assert_eq!(name(&reg, "register"), "files");
     assert_eq!(reg["mcpwarp"]["services"][0]["kind"], "stdio");
-    assert_eq!(t.sent_names("register", 1).await, ["echo"]);
-    t.app(
-        1,
-        registered(
-            json!([{"name":"files","id":"srv_1","url":URL_FILES}]),
-            json!([]),
-        ),
-    );
+    t.app(1, live("files"));
+    assert_eq!(t.register_live(1, 1).await, ["echo"]);
     t.wait(|s| active(s, "files")).await;
     let bridge_url =
         t.h.routes()
@@ -1699,14 +2051,7 @@ async fn a_process_server_is_served_through_its_bridge_and_survives_an_engine_re
     assert_eq!(running(&snap, "files"), Some(pid), "same child");
     assert_eq!(l.launches(), 1);
     t2.connect(1, false);
-    t2.sent_names("register", 2).await;
-    t2.app(
-        1,
-        registered(
-            json!([{"name":"files","id":"srv_1","url":URL_FILES}]),
-            json!([]),
-        ),
-    );
+    assert_eq!(t2.register_live(1, 1).await, ["files"]);
     t2.wait(|s| active(s, "files")).await;
     assert_eq!(
         t2.h.routes()

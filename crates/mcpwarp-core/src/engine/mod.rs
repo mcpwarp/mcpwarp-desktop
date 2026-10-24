@@ -2,6 +2,7 @@
 //! event receiver, runs one mcpwarp registration session per server on it,
 //! hands server-opened streams to the relay, and publishes snapshots.
 
+mod frames;
 mod state;
 mod transport;
 
@@ -9,20 +10,22 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use url::Url;
 use ws_mixer::{AppMessage, ConnId, Connected, DisconnectReason, DrainNotice, DrainReason, Event};
 use ws_mixer_mcpwarp::session::{
-    Command, ErrorOrigin, ExposeState, Session, SessionEvent, TAKEN_OVER_MESSAGE, TimerId,
-    UNREGISTER_BUDGET,
+    Command, ErrorOrigin, ExposeState, OVERLOAD_PAUSE, REGISTER_RETRY_CAP, Session, SessionEvent,
+    TAKEN_OVER_MESSAGE, TimerId, TimerKind, UNREGISTER_BUDGET,
 };
 use ws_mixer_mcpwarp::{
     AppErrorCode, InboundEnvelope, McpwarpErrorCode, RegisterErrorCode, decode_envelope,
     encode_unregister,
 };
 
+use frames::{FrameQueue, Reply, Sender};
 pub use state::{
     EngineSnapshot, ServerState, ServerView, TAKEN_OVER, TunnelHint, TunnelState,
     classify_disconnect,
@@ -141,6 +144,10 @@ impl EngineHandle {
             servers,
             closing: Vec::new(),
             timers: Vec::new(),
+            frames: FrameQueue::new(),
+            release_out: None,
+            release_retry: None,
+            release_overloads: 0,
             next_svc: 0,
             relay,
             relays: JoinSet::new(),
@@ -314,6 +321,29 @@ struct Svc {
     session: Session,
 }
 
+/// An input held back until its sender may put a frame on the wire.
+enum Trigger {
+    /// `on_welcome` on the queue's connection: the `register`.
+    Welcome,
+    /// A transient register retry firing.
+    Retry(TimerId),
+    /// An `enable` naming the session, from this connection.
+    Enable(ConnId, Map<String, Value>),
+    /// `close`: the `unregister`, if the edge may hold the name.
+    Close,
+    /// The engine's `unregister` for a name nothing here serves.
+    Release(String),
+}
+
+/// A session in this state cannot send: not connected (`Connecting`, see
+/// `Session::on_welcome`/`on_disconnected`) or ending.
+fn idle(state: ExposeState) -> bool {
+    matches!(
+        state,
+        ExposeState::Connecting | ExposeState::Closing | ExposeState::Closed
+    )
+}
+
 struct Entry {
     cfg: ServerConfig,
     state: ServerState,
@@ -403,6 +433,14 @@ struct Engine {
     closing: Vec<Svc>,
     /// Session timers: (session id, timer, when).
     timers: Vec<(u64, TimerId, Instant)>,
+    /// The current connection's one frame in flight and who sends next.
+    frames: FrameQueue<Trigger>,
+    /// The name of the engine's own `unregister` on the wire.
+    release_out: Option<String>,
+    /// That `unregister`, dropped by `OVERLOADED`: re-sent at this time.
+    release_retry: Option<(String, Instant)>,
+    /// Consecutive `OVERLOADED` answers to it.
+    release_overloads: u32,
     next_svc: u64,
     relay: Relay,
     /// One task per server-opened stream, so stopping traffic can abort
@@ -859,16 +897,15 @@ impl Engine {
     // --- sessions ------------------------------------------------------------
 
     /// Gives server `idx` a fresh session and, while connected, registers it
-    /// on the current connection. A no-op unless it wants one.
+    /// on the current connection once the frame ahead of it is answered. A
+    /// no-op unless it wants one.
     async fn start_session(&mut self, idx: usize) {
         let Some(id) = self.new_session(idx) else {
             return;
         };
-        if let Some(conn) = self.current {
-            if let Some(s) = self.session_mut(id) {
-                s.on_welcome(conn);
-            }
-            self.drive(id).await;
+        if self.current.is_some() {
+            self.frames.push(Sender::Session(id), Trigger::Welcome);
+            self.pump().await;
         }
     }
 
@@ -883,25 +920,46 @@ impl Engine {
         }
         let id = self.next_svc;
         self.next_svc += 1;
-        if let Some(old) = entry.session.replace(Svc {
+        let old = entry.session.replace(Svc {
             id,
             session: Session::new(entry.cfg.name.clone(), kind),
-        }) {
-            self.timers.retain(|(s, ..)| *s != old.id);
-        }
+        });
         if !matches!(entry.state, ServerState::DisabledRemote { .. }) {
             entry.state = ServerState::Pending;
+        }
+        if let Some(old) = old {
+            self.discard(old.id);
         }
         Some(id)
     }
 
     /// Starts `svc`'s close (`unregister` if it registered on the live
-    /// connection) and keeps it until it is done.
-    async fn close_session(&mut self, mut svc: Svc) {
-        svc.session.close();
+    /// connection, in its turn) and keeps it until it is done.
+    async fn close_session(&mut self, svc: Svc) {
         let id = svc.id;
+        let state = svc.session.state();
         self.closing.push(svc);
-        self.drive(id).await;
+        // Its register triggers would only hold the name again. One still
+        // waiting for its welcome never registered on this connection, so
+        // it has nothing to unregister here.
+        let unwelcomed = self
+            .frames
+            .remove(id)
+            .iter()
+            .any(|t| matches!(t, Trigger::Welcome));
+        if unwelcomed || idle(state) {
+            if let Some(s) = self.session_mut(id) {
+                if unwelcomed {
+                    s.abort();
+                } else {
+                    s.close();
+                }
+            }
+            self.drive(id).await;
+        } else {
+            self.frames.push(Sender::Session(id), Trigger::Close);
+        }
+        self.pump().await;
     }
 
     /// Ids of every session, live ones in config order, then closing ones.
@@ -949,10 +1007,17 @@ impl Engine {
                         Some(c) => c.send_app(body).await,
                         None => Err(ws_mixer::SendAppError::Closed),
                     };
-                    if let Err(e) = sent {
-                        tracing::debug!(error = %e, ?op, "could not send app message");
-                        if let Some(s) = self.session_mut(id) {
-                            s.on_send_failed(op);
+                    match sent {
+                        Ok(()) => {
+                            if !self.frames.sent(Sender::Session(id)) {
+                                tracing::warn!(?op, "sent a frame while another was outstanding");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, ?op, "could not send app message");
+                            if let Some(s) = self.session_mut(id) {
+                                s.on_send_failed(op);
+                            }
                         }
                     }
                 }
@@ -978,6 +1043,16 @@ impl Engine {
                 Command::CloseGraceful => self.drop_session(id),
                 other => tracing::debug!(?other, "ignoring unknown session command"),
             }
+        }
+        // The slot is kept for an OVERLOADED re-send only while that re-send
+        // is still scheduled: settled, cancelled or ended, it frees it.
+        if self.frames.reserved() == Some(Sender::Session(id))
+            && !self
+                .timers
+                .iter()
+                .any(|(s, t, _)| *s == id && t.kind() == TimerKind::Overload)
+        {
+            self.frames.unreserve();
         }
     }
 
@@ -1103,12 +1178,13 @@ impl Engine {
         line: String,
     ) {
         let entry = &mut self.servers[idx];
-        if let Some(svc) = entry.session.take() {
-            self.timers.retain(|(s, ..)| *s != svc.id);
-        }
+        let gone = entry.session.take();
         let name = entry.cfg.name.clone();
         entry.state = ServerState::Rejected { code, message };
         self.logs.push(&name, line);
+        if let Some(svc) = gone {
+            self.discard(svc.id);
+        }
     }
 
     fn drop_session(&mut self, id: u64) {
@@ -1116,11 +1192,105 @@ impl Engine {
         if let Some(idx) = self.owner(id) {
             self.servers[idx].session = None;
         }
+        self.discard(id);
+    }
+
+    /// Forgets a dropped session's timers and its place in line.
+    fn discard(&mut self, id: u64) {
         self.timers.retain(|(s, ..)| *s != id);
+        self.frames.forget(id);
+    }
+
+    /// Runs held triggers while the slot is free, in line order.
+    async fn pump(&mut self) {
+        while let Some((sender, trigger)) = self.frames.next() {
+            let Sender::Session(id) = sender else {
+                if let Trigger::Release(name) = trigger {
+                    self.release(&name).await;
+                }
+                continue;
+            };
+            let conn = self.frames.conn();
+            let Some(s) = self.session_mut(id) else {
+                continue;
+            };
+            match (trigger, conn) {
+                (Trigger::Welcome, Some(conn)) => s.on_welcome(conn),
+                (Trigger::Retry(timer), Some(_)) => s.on_timer(timer),
+                (Trigger::Enable(on, body), Some(_)) => s.on_app(on, &body),
+                // With no connection it ends without a frame, but it ends.
+                (Trigger::Close, _) => s.close(),
+                _ => {}
+            }
+            self.drive(id).await;
+        }
+    }
+
+    /// Unregisters a name nothing here serves; its reply is the engine's.
+    async fn release(&mut self, name: &str) {
+        let Some(client) = &self.client else {
+            return;
+        };
+        tracing::debug!(name, "releasing a stale registration");
+        match client.send_app(encode_unregister(name)).await {
+            Ok(()) => {
+                if !self.frames.sent(Sender::Engine) {
+                    tracing::warn!(name, "sent a frame while another was outstanding");
+                }
+                self.release_out = Some(name.to_owned());
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, name, "could not release a stale registration");
+                // A re-send that failed leaves nothing to keep the slot for.
+                if self.frames.reserved() == Some(Sender::Engine) {
+                    self.frames.unreserve();
+                }
+            }
+        }
+    }
+
+    /// The engine's `unregister` was answered. `OVERLOADED` dropped it: it
+    /// is re-sent after `min(1000 × 2^(n−1), 30000)` ms, ahead of the line,
+    /// the slot reserved meanwhile (MCPWARP.md §2.6 `OVERLOADED` re-send).
+    fn release_answered(&mut self, overloaded: bool) {
+        let Some(name) = self.release_out.take() else {
+            return;
+        };
+        if !overloaded {
+            self.release_overloads = 0;
+            tracing::debug!(name, "stale registration released");
+            return;
+        }
+        self.release_overloads = self.release_overloads.saturating_add(1);
+        let delay = OVERLOAD_PAUSE
+            .saturating_mul(
+                1u32.checked_shl(self.release_overloads - 1)
+                    .unwrap_or(u32::MAX),
+            )
+            .min(REGISTER_RETRY_CAP);
+        tracing::debug!(
+            name,
+            ?delay,
+            "stale registration release overloaded; re-sending"
+        );
+        self.release_retry = Some((name, Instant::now() + delay));
+    }
+
+    /// Moves the line to `conn` (§2.6 counts per connection, so the engine's
+    /// own `OVERLOADED` state goes with it); returns what was waiting.
+    fn reset_frames(&mut self, conn: Option<ConnId>) -> Vec<(Sender, Trigger)> {
+        self.release_out = None;
+        self.release_retry = None;
+        self.release_overloads = 0;
+        self.frames.reset(conn)
     }
 
     fn next_timer(&self) -> Option<Instant> {
-        self.timers.iter().map(|(.., at)| *at).min()
+        self.timers
+            .iter()
+            .map(|(.., at)| *at)
+            .chain(self.release_retry.as_ref().map(|(_, at)| *at))
+            .min()
     }
 
     async fn fire_timers(&mut self) {
@@ -1133,16 +1303,52 @@ impl Engine {
             .collect();
         due.sort_by_key(|(.., at)| *at);
         self.timers.retain(|(.., at)| *at > now);
+        if self
+            .release_retry
+            .as_ref()
+            .is_some_and(|(_, at)| *at <= now)
+            && let Some((name, _)) = self.release_retry.take()
+        {
+            if self.frames.reserved() == Some(Sender::Engine) {
+                self.release(&name).await;
+            } else {
+                tracing::debug!(name, "dropping a release re-send for a dropped line");
+            }
+        }
         for (id, timer, _) in due {
+            let Some(state) = self.session_mut(id).map(|s| s.state()) else {
+                continue;
+            };
+            // A register retry sends: it waits for its turn.
+            if timer.kind() == TimerKind::RegisterRetry && !idle(state) {
+                self.frames.push(Sender::Session(id), Trigger::Retry(timer));
+                continue;
+            }
+            // An OVERLOADED re-send goes only into the slot kept for it. Once
+            // the line was dropped (a replacement's welcome, the connection's
+            // end) the session is re-registered by its welcome instead.
+            if timer.kind() == TimerKind::Overload
+                && self.frames.reserved() != Some(Sender::Session(id))
+            {
+                tracing::debug!(
+                    svc = id,
+                    "dropping an OVERLOADED re-send for a dropped line"
+                );
+                continue;
+            }
             if let Some(s) = self.session_mut(id) {
                 s.on_timer(timer);
             }
             self.drive(id).await;
         }
+        self.pump().await;
     }
 
     /// For shutdown: closes every live session, then reads events until
     /// the tunnel has confirmed every `unregister` or the budget is spent.
+    /// The `unregister`s go out one at a time, each after the previous one
+    /// is answered; those still waiting when the budget ends are not sent
+    /// (closing the client releases every name anyway).
     async fn unregister_all(&mut self) {
         for idx in 0..self.servers.len() {
             if let Some(svc) = self.servers[idx].session.take() {
@@ -1154,14 +1360,10 @@ impl Engine {
             let next_timer = self.next_timer();
             tokio::select! {
                 ev = next_event(&mut self.events) => match ev {
-                    Some(Event::App(m)) if self.live.contains(&m.conn_id) => {
-                        self.each_session(|s| s.on_app(m.conn_id, &m.body)).await;
-                    }
+                    Some(Event::App(m)) => self.on_app(m).await,
                     Some(Event::Stream(s)) => s.refuse(),
                     Some(Event::Disconnected(r)) => {
-                        if let Some(conn) = r.conn_id {
-                            self.live.remove(&conn);
-                        }
+                        self.on_disconnected(r).await;
                         if self.live.is_empty() {
                             break;
                         }
@@ -1204,17 +1406,69 @@ impl Engine {
             }
         }
         let conn = c.conn_id;
-        self.each_session(|s| s.on_welcome(conn)).await;
+        // Frames go out on the new connection from now on; whatever the
+        // previous one had in flight is its own. A close still waiting
+        // there has nothing to unregister here, and the old connection's
+        // end releases its names.
+        for (sender, trigger) in self.reset_frames(Some(conn)) {
+            if let (Sender::Session(id), Trigger::Close) = (sender, trigger) {
+                if let Some(s) = self.session_mut(id) {
+                    s.abort();
+                }
+                self.drive(id).await;
+            }
+        }
+        for id in self.session_ids() {
+            let ending = self
+                .session_mut(id)
+                .is_some_and(|s| matches!(s.state(), ExposeState::Closing | ExposeState::Closed));
+            if ending {
+                // Sends nothing; it only learns which connection is live.
+                if let Some(s) = self.session_mut(id) {
+                    s.on_welcome(conn);
+                }
+                self.drive(id).await;
+            } else {
+                self.frames.push(Sender::Session(id), Trigger::Welcome);
+            }
+        }
+        self.pump().await;
     }
 
     async fn on_disconnected(&mut self, r: DisconnectReason) {
-        if let Some(conn) = r.conn_id {
-            self.live.remove(&conn);
-            self.each_session(|s| {
-                s.on_disconnected(conn);
-            })
-            .await;
+        let Some(conn) = r.conn_id else {
+            self.follow_disconnect(&r);
+            return;
+        };
+        self.live.remove(&conn);
+        // Its end answers whatever it had in flight.
+        let dropped = if self.frames.conn() == Some(conn) {
+            self.reset_frames(None)
+        } else {
+            Vec::new()
+        };
+        self.each_session(|s| {
+            s.on_disconnected(conn);
+        })
+        .await;
+        self.follow_disconnect(&r);
+        if self.frames.conn().is_none() {
+            self.reset_frames(self.current);
         }
+        // Closes that waited for their turn end now, with nothing to send.
+        for (sender, trigger) in dropped {
+            if let (Sender::Session(id), Trigger::Close) = (sender, trigger) {
+                if let Some(s) = self.session_mut(id) {
+                    s.close();
+                }
+                self.drive(id).await;
+            }
+        }
+        self.pump().await;
+    }
+
+    /// The tunnel state after a connection ended or a dial failed.
+    fn follow_disconnect(&mut self, r: &DisconnectReason) {
         // A replacement may have been welcomed before this one ended.
         let superseded =
             !r.fatal && !self.live.is_empty() && (r.conn_id.is_none() || r.conn_id != self.current);
@@ -1243,7 +1497,7 @@ impl Engine {
                 }
             }
         }
-        self.tunnel = classify_disconnect(&r);
+        self.tunnel = classify_disconnect(r);
     }
 
     async fn on_drain(&mut self, d: DrainNotice) {
@@ -1316,6 +1570,7 @@ impl Engine {
         self.current = None;
         self.closing.clear();
         self.timers.clear();
+        self.reset_frames(None);
         for s in &mut self.servers {
             s.session = None;
             if matches!(s.state, ServerState::Active { .. }) {
@@ -1355,63 +1610,103 @@ impl Engine {
             }
             InboundEnvelope::Error {
                 code: AppErrorCode::ConnectionLimit,
-                message,
+                ref message,
             } => {
                 tracing::warn!(message, "too many connections on this account");
                 self.tunnel = TunnelState::Backoff {
                     retry_in_ms: None,
-                    hint: Some(TunnelHint::ConnectionLimit { message }),
+                    hint: Some(TunnelHint::ConnectionLimit {
+                        message: message.clone(),
+                    }),
                 };
             }
-            InboundEnvelope::Error { code, message } => {
+            InboundEnvelope::Error {
+                ref code,
+                ref message,
+            } => {
                 tracing::warn!(%code, message, "tunnel reported an error");
             }
             InboundEnvelope::Registered { ref services, .. }
                 if Some(msg.conn_id) == self.current =>
             {
-                // A name this app no longer serves (removed or paused while
-                // its register was in flight) is released again, unless a
-                // closing session is already unregistering it.
+                // A name this app no longer serves (its session ended while
+                // its register was in flight) is released again, in its
+                // turn, unless a closing session is already unregistering it.
                 for s in services {
                     let ours = self
                         .find(&s.name)
                         .is_some_and(|i| self.servers[i].session.is_some());
                     let closing = self.closing.iter().any(|c| c.session.name() == s.name);
                     if !ours && !closing {
-                        tracing::debug!(name = s.name, "releasing a stale registration");
-                        if let Some(client) = &self.client {
-                            let _ = client.send_app(encode_unregister(&s.name)).await;
-                        }
-                    }
-                }
-            }
-            InboundEnvelope::Unregistered { ref services } if Some(msg.conn_id) == self.current => {
-                // The tunnel handles app messages concurrently, so an
-                // unregister can overtake the register sent after it.
-                for s in services {
-                    let Some(idx) = self.find(&s.name) else {
-                        continue;
-                    };
-                    let entry = &self.servers[idx];
-                    let live = entry.session.as_ref().is_some_and(|svc| {
-                        matches!(
-                            svc.session.state(),
-                            ExposeState::Registering | ExposeState::Registered
-                        )
-                    });
-                    if live && !matches!(entry.state, ServerState::DisabledRemote { .. }) {
-                        tracing::info!(
-                            name = s.name,
-                            "re-registering a server released out of order"
-                        );
-                        self.start_session(idx).await;
+                        self.frames
+                            .push(Sender::Engine, Trigger::Release(s.name.clone()));
                     }
                 }
             }
             _ => {}
         }
         let conn = msg.conn_id;
-        self.each_session(|s| s.on_app(conn, &msg.body)).await;
+        match env {
+            // Replies answer the one frame on the wire: only its sender
+            // hears them (MCPWARP.md §3.2 One controller per connection).
+            // `CONNECTION_LIMIT` answers no frame and goes to everyone.
+            InboundEnvelope::Registered { .. } | InboundEnvelope::Unregistered { .. } => {
+                self.on_reply(conn, &msg.body, false).await;
+            }
+            InboundEnvelope::Error { code, .. } if code != AppErrorCode::ConnectionLimit => {
+                let overloaded = code == AppErrorCode::Overloaded;
+                self.on_reply(conn, &msg.body, overloaded).await;
+            }
+            // An `enable` makes the session it names register: in its turn.
+            InboundEnvelope::Enable { id, name } if self.frames.conn() == Some(conn) => {
+                for sid in self.session_ids() {
+                    let Some(s) = self.session_mut(sid) else {
+                        continue;
+                    };
+                    let ours = s.name() == name || s.server_id() == Some(id.as_str());
+                    if ours && !idle(s.state()) {
+                        self.frames.push(
+                            Sender::Session(sid),
+                            Trigger::Enable(conn, msg.body.clone()),
+                        );
+                    } else {
+                        s.on_app(conn, &msg.body);
+                        self.drive(sid).await;
+                    }
+                }
+            }
+            _ => self.each_session(|s| s.on_app(conn, &msg.body)).await,
+        }
+        self.pump().await;
+    }
+
+    /// Hands a reply to the sender of the frame it answers. One arriving on
+    /// a connection whose frames were dropped, or answering a frame whose
+    /// session has ended (taken over, refused, replaced), is swallowed: the
+    /// slot it frees is all it does.
+    async fn on_reply(&mut self, conn: ConnId, body: &Map<String, Value>, overloaded: bool) {
+        if self.frames.conn() != Some(conn) {
+            tracing::debug!(%conn, "ignoring a reply on a connection no longer sent on");
+            return;
+        }
+        let id = match self.frames.answer(overloaded) {
+            Reply::Answers(Sender::Session(id)) | Reply::Reserved(Sender::Session(id)) => id,
+            Reply::Answers(Sender::Engine) => {
+                self.release_answered(overloaded);
+                return;
+            }
+            Reply::Reserved(Sender::Engine) | Reply::Nothing => {
+                tracing::debug!("ignoring a reply with no frame outstanding");
+                return;
+            }
+        };
+        let Some(s) = self.session_mut(id) else {
+            tracing::debug!("ignoring a reply for a session that has ended");
+            self.frames.forget(id);
+            return;
+        };
+        s.on_app(conn, body);
+        self.drive(id).await;
     }
 
     fn publish(&self) {

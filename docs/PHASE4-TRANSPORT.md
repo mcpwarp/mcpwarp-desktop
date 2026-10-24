@@ -1,13 +1,12 @@
 # Phase 4: the official mcpwarp layer under the engine
 
 Design for moving the engine and the relay onto `ws-mixer-mcpwarp`
-(`../ws-mixer-rust/ws-mixer-mcpwarp`, lib `ws_mixer_mcpwarp`, 0.1.1, not
-tagged yet) and `ws-mixer` 0.2.0 (tag `ws-mixer-v0.2.0`), both from the
-ws-mixer-rust checkout at `0edca88`. Read
-[ARCHITECTURE.md](ARCHITECTURE.md) first. The integration guide is the
-"For mcpwarp-desktop" section of the ws-mixer-rust README and "Several
-services on one client" in the ws-mixer-mcpwarp README; the spec is
-`MCPWARP.md` v0.6.2 with the v0.6.3 `disable` rule the crate implements.
+(`../ws-mixer-rust/ws-mixer-mcpwarp`, lib `ws_mixer_mcpwarp`, 0.1.1) and
+`ws-mixer` 0.2.1, both from the ws-mixer-rust checkout at `636a3b0`
+(`ws-mixer.ref`). Read [ARCHITECTURE.md](ARCHITECTURE.md) first. The
+integration guide is the "For mcpwarp-desktop" section of the ws-mixer-rust
+README and "Several services on one client" in the ws-mixer-mcpwarp README;
+the spec is `MCPWARP.md` v0.7.2.
 
 Fixed and not reopened here: replace, don't wrap; one `Session` per server
 on our one shared client; `serve_stream` with a `Host`-dispatching handler;
@@ -19,7 +18,7 @@ forces a change.
 | Before | After |
 |---|---|
 | `crates/mcpwarp-proto`: envelope types, `register_batches` (≤ 100 per message), `decode`, name rule | **Removed.** `ws_mixer_mcpwarp::{encode_unregister, decode_envelope, InboundEnvelope, RegisterErrorCode, AppErrorCode, ServiceKind, is_valid_service_name}`. The name rule's user-facing reasons (`NameError`) move to `config.rs`, which asks `is_valid_service_name` first and only explains a refusal. |
-| `engine/mod.rs`: hand-rolled register/unregister, batching, overload pause + outbox, transient retry (3 tries, then `Rejected`), stale-name unregister | `engine/mod.rs` drives one `session::Session` per server (`Svc`, `drive`, the timer list). Overload, transient backoff and the unregister wait are the session's. Stale-name unregister and the unregister-overtakes-register re-register stay in the engine. |
+| `engine/mod.rs`: hand-rolled register/unregister, batching, overload pause + outbox, transient retry (3 tries, then `Rejected`), stale-name unregister | `engine/mod.rs` drives one `session::Session` per server (`Svc`, `drive`, the timer list); `engine/frames.rs` keeps their frames to one in flight per connection (§1.1). Overload, transient backoff and the unregister wait are the session's. Stale-name unregister stays in the engine. |
 | `engine/transport.rs`: `hello.meta {client:"mcpwarp-desktop", version, os}` | `Identity::apply` on the `ClientBuilder`: `hello.meta {client:"sdk-rust", version:<crate>, os, integration}`, `hello.agent.runtime = "mcpwarp-desktop/<app version>"`, `X-Mcpwarp-Integration`, `User-Agent`, and the `drain{replaced}` redial veto. `INTEGRATION` is one constant UUID for the product. `AppSender` gains `close_immediate`. |
 | `relay/{mod,body,chunked}.rs`: `httparse` head parser, framing, chunked decoder, hyper client, hop-by-hop rules, `/mcp` → target path mapping, other paths passed through | `relay/mod.rs`: `RouteTable` (unchanged idea), `Dispatch` (a tower `Service`, so a `bridge::Handler`) that picks the route by `Host`, a `Target` cache, and `Relay::serve(stream)` = `serve_stream(stream, &ctx, &dispatch)`. `body.rs`, `chunked.rs` and the `httparse` dependency are removed. |
 
@@ -35,31 +34,122 @@ carries across reconnects of the same client, as §3.2 asks.
 Entry ── session: Option<Svc>        live registration (Svc = {id, Session})
 Engine ─ closing: Vec<Svc>           sessions closing after pause/remove (unregister → wait → CloseGraceful)
        ─ timers: Vec<(svc id, TimerId, Instant)>   one wake-up in the select loop
+       ─ frames: FrameQueue<Trigger>  the current connection's one frame in flight and who sends next
 ```
 
 A server **wants a session** when it is enabled, not `Failed`, and not taken
-over. Inputs, every one fanned out to all live and closing sessions in
-config order, then each session's commands run to completion:
+over.
+
+### 1.1 One frame in flight per connection
+
+§2.6 Frames in flight and §3.2 One controller per connection: at most one
+`register`/`unregister` is outstanding per connection, replies correlate by
+frame order, and a host that multiplexes several controllers on one
+connection serializes their frames and routes each reply to the controller
+whose frame it answers. A `Session` assumes it is the
+only controller on its connection: any `registered`, `unregistered` or
+whole-frame `error` it is given answers its outstanding frame. So the engine
+does both jobs, in `engine/frames.rs`:
+
+```
+FrameQueue ── conn: Option<ConnId>     the connection frames go out on (= current)
+           ─ slot: Free | OnWire(sender) | Reserved(sender)
+           ─ waiting: VecDeque<(sender, Trigger)>     FIFO
+sender  = Session(svc id) | Engine
+Trigger = Welcome | Retry(TimerId) | Enable(conn, body) | Close | Release(name)
+```
+
+**Hold the trigger, not the frame.** A session marks its frame outstanding,
+sets its sent-register flag and starts its 2 s close budget when it *emits*
+`SendApp`, so the engine never delays an emitted frame. It delays the input
+that makes a session send: `on_welcome`, a `RegisterRetry` timer firing, an
+`enable` that names it, and `close()`. Those are queued per connection and
+run (`pump`) only while the slot is free, head of the line first; a trigger
+that sends nothing (a taken-over session's welcome, a close with nothing to
+unregister) leaves the slot free and the next one runs. A trigger for a
+session that cannot send (state `Connecting`, `Closing`, `Closed`: not
+connected or ending) runs at once; a waiting `Close` also runs when the
+line has no connection, so a closing session always gets its budget. Every
+frame a session emits marks the slot `OnWire(it)`. The only frames emitted
+outside a granted trigger are the answered session's own follow-up (its
+queued register right after the reply, into the slot that reply freed) and
+the `OVERLOADED` re-send, whose timer is run only while that session still
+holds the reservation (a firing for a dropped line is discarded; the
+session's queued welcome re-registers it).
+
+**Routing.**
+
+| Inbound op | Goes to |
+|---|---|
+| `registered`, `unregistered`, whole-frame `error` (any code but `CONNECTION_LIMIT` and `UNSUPPORTED_VERSION`) | only the slot's sender. `OnWire(Session)`: that session, and the slot is freed (`OVERLOADED`: kept `Reserved` for its re-send). `OnWire(Engine)`: taken by the engine, slot freed (`OVERLOADED`: kept `Reserved(Engine)`, see Stale names). `Reserved(Session)`: that session (nothing is on the wire, it decides), slot unchanged. `Reserved(Engine)`, `Free`: swallowed. |
+| any reply on a connection other than the queue's (an old, drained one) | swallowed; the sessions ignore superseded connections anyway |
+| `disable`, `conflict`, unknown ops, `error{CONNECTION_LIMIT}` | every session (they carry id/name; `CONNECTION_LIMIT` answers no frame, the edge's `4014` close follows) |
+| `enable` | every session, except that the one it names (by name or server id) gets it as a queued trigger, since it re-registers |
+| `error{UNSUPPORTED_VERSION}` | the engine: the tunnel closes fatally, every session and the queue are dropped with the client (the session would fail only the one whose frame it answered) |
+
+**Orphan replies.** The slot is freed only by a reply to its frame, by that
+connection's `Disconnected`, or by a replacement connection's welcome.
+Never because the sender's local state changed: a take-over, a refusal, a
+Try again that replaces the session or a close without `unregister` clear
+the session's `outstanding`, but the edge still answers the frame on the
+wire. That reply is swallowed (logged at debug) and frees the slot.
+
+**Reservation.** After `OVERLOADED` the slot stays `Reserved(session)` while
+that session's `Overload` timer is pending (§2.6: the slot stays reserved for the
+re-send; nothing else goes out meanwhile). Only that session's own waiting
+triggers may run during the pause (its `close` or `enable` folds into the
+re-send). Once its re-send goes out the slot is `OnWire(it)` again; if the
+re-send will not happen (settled, cancelled, closed, dropped) the
+reservation ends after that session's commands run and the next trigger
+goes.
+
+**Connections.** The queue is keyed by connection: `send_app` goes to the
+draining connection until the replacement is welcomed (that is where the
+client sends). On every `Connected` the old line is dropped (its slot with
+it) and every session gets a `Welcome` trigger in config order; a session
+already ending gets `on_welcome` at once instead (it sends nothing, it only
+learns the live connection). A `Close` still waiting there becomes
+`abort()`: the new connection holds nothing for that name and the old
+connection's end releases it. On `Disconnected` of the queue's connection
+the slot and the line are dropped, every session sees `on_disconnected`,
+then each `Close` that was waiting runs `close()`, which ends without a
+frame (the session is no longer connected). A close requested while the
+session still waits for its `Welcome` on this connection is an `abort()`
+too (it never registered here).
+
+**Stale names.** A `registered` on `current` that lists a name with no live
+and no closing session is answered with an `unregister` from the engine
+itself: a `Release(name)` trigger, sent in its turn (`OnWire(Engine)`).
+`OVERLOADED` drops it like any frame: the slot stays `Reserved(Engine)`,
+nothing in line runs meanwhile (another `Release` included), and the
+engine re-sends that name itself after `min(1000 × 2^(n−1), 30000)` ms,
+`n` counting consecutive `OVERLOADED` answers on this connection (reset
+with the line). A dropped line drops the re-send too (the old connection's
+end releases the name); a re-send that fails to go out frees the slot.
+
+### 1.2 Inputs
+
+Each input runs, then every held trigger the slot allows (`pump`):
 
 | Event | Engine | Sessions |
 |---|---|---|
-| `Connected(conn)` | `live += conn`, `current = conn` (unchanged) | create a session for every server that wants one and has none; `on_welcome(conn)` on each |
-| `App(conn, body)` from a live conn | decodes once for engine-level ops: `error{UNSUPPORTED_VERSION}` closes the tunnel (hint unchanged; the sessions are dropped with the client), `error{CONNECTION_LIMIT}` sets the hint, a `registered` on `current` for a name with no live session and no closing one (whose own `unregister` releases it) is answered with `encode_unregister`, an `unregistered` for a server whose live session is registering or registered on `current` re-registers it with a fresh session (the edge may run them out of order) | `on_app(conn, body)` |
+| `Connected(conn)` | `live += conn`, `current = conn`; the queue moves to `conn` (§1.1) | create a session for every server that wants one and has none; a `Welcome` trigger for each, in config order |
+| `App(conn, body)` from a live conn | decodes once for engine-level ops: `error{UNSUPPORTED_VERSION}` closes the tunnel (hint unchanged), `error{CONNECTION_LIMIT}` sets the hint, a stale `registered` name is released (§1.1) | routed per §1.1 |
 | `Drain(conn, reason)` | `replaced` on a live conn: connection take-over (§5); on a conn already gone: ignored | `on_drain(conn, reason)` (not for `replaced`) |
-| `Disconnected(Some(conn))` | `live -= conn`; tunnel state as today (`classify_disconnect`, keyed by conn id) | `on_disconnected(conn)` on every session (a session created after the drain never knew `conn`; since 0.1.1 the session ignores it while another connection is live) |
+| `Disconnected(Some(conn))` | `live -= conn`; tunnel state as today (`classify_disconnect`, keyed by conn id); the queue's own connection: line and slot dropped, the queue follows `current` | `on_disconnected(conn)` on every session (a session created after the drain never knew `conn`; since 0.1.1 the session ignores it while another connection is live); waiting closes then run |
 | `Disconnected(None)` | as today | nothing (a dial that made no connection) |
 | `Redial` | logged (`tracing::info`); it adds nothing the `Backoff` state lacks (`retry_in` is the same delay) | — |
-| timer due | — | `on_timer(id)` on its session |
+| timer due | the engine re-sends its dropped `unregister` while the slot is still `Reserved(Engine)` | `on_timer(id)` on its session; a `RegisterRetry` of a session that can send is a queued trigger; an `Overload` runs only while that session holds the reservation |
 
 Ordering by conn id is the sessions' own (`live`, `draining`,
-`superseded`); the engine keeps `live`/`current` only for the tunnel state
-and for which connection a new session is welcomed on (`current`).
+`superseded`); the engine keeps `live`/`current` for the tunnel state and
+for which connection the queue sends on.
 
 Commands → engine effects:
 
 | Command | Effect |
 |---|---|
-| `SendApp{body, op}` | `client.send_app(body)`; a failure is `on_send_failed(op)` (a failed `register` waits for the next welcome) |
+| `SendApp{body, op}` | `client.send_app(body)`, slot `OnWire(session)`; a failure is `on_send_failed(op)` and holds no slot (a failed `register` waits for the next welcome, a failed `unregister` ends the close wait) |
 | `StartTimer` / `CancelTimer` | `timers` |
 | `Emit(Registered(reg))` | `Active{id, url}`, route set for `reg.url`'s host, "Online at …" |
 | `Emit(State(Connecting\|Registering))` | `Active` → `Pending` (`DisabledRemote` waits for the register reply) |
@@ -75,14 +165,17 @@ Commands → engine effects:
 
 Per-server commands:
 
-- **add / resume / re-add / fixed transport / Try again / out-of-order
-  re-register**: all go through `start_session`, which creates the session
-  and, on an already-live connection, feeds it `on_welcome(current)`
-  itself (the host's job per the ws-mixer guidance); otherwise the next
-  `Connected` does it.
-- **pause / remove**: `session.close()` moves it to `closing` (it sends
-  `unregister` only if it registered on the live connection, then waits
-  for `unregistered` or 2 s). The route is disabled (pause) or removed.
+- **add / resume / re-add / fixed transport / Try again**: all go through
+  `start_session`, which creates the session
+  and, on an already-live connection, queues its `Welcome` trigger (the
+  host's job per the ws-mixer guidance): it registers once the frame ahead
+  of it is answered. Otherwise the next `Connected` does it.
+- **pause / remove**: the session moves to `closing` and its `Close` is
+  queued (run at once if it cannot send, an `abort()` if its welcome was
+  still waiting). `close()` sends `unregister` only if it registered on the
+  live connection, then waits for `unregistered` or 2 s. A pause while the
+  session's own `register` is on the wire waits for that reply first. The
+  route is disabled (pause) or removed at once.
 - **retry one server** (Try again): for a `Rejected` server, taken over
   included: clears `taken_over`, then a fresh session welcomed on
   `current`, or `Pending` until the next welcome while disconnected.
@@ -91,15 +184,22 @@ Per-server commands:
   a no-op while disconnected. `retry_on_focus` in the Tauri layer also
   ignores `TAKEN_OVER` when deciding whether to call it.
 - **shutdown**: every live session is closed; the engine keeps reading
-  events (refusing streams) until the closing set is empty, the last live
-  connection ends, or `UNREGISTER_BUDGET` (2 s) runs out, then closes the
-  client gracefully for at most `SHUTDOWN_CLOSE_BUDGET` (2.5 s; past it the
-  close is dropped, which drops the event receiver and closes the client).
-  `SHUTDOWN_BUDGET` = 4.5 s, under the app's 5 s `SHUTDOWN_TIMEOUT`
-  (checked by a test).
+  events (refusing streams, routing replies) until the closing set is
+  empty, the last live connection ends, or `UNREGISTER_BUDGET` (2 s) runs
+  out, then closes the client gracefully for at most
+  `SHUTDOWN_CLOSE_BUDGET` (2.5 s; past it the close is dropped, which drops
+  the event receiver and closes the client). `SHUTDOWN_BUDGET` = 4.5 s,
+  under the app's 5 s `SHUTDOWN_TIMEOUT` (checked by a test). The
+  `unregister`s are serialized like every other frame: N registered servers
+  are N round trips inside the one 2 s budget. They go out in turn; when the
+  budget ends, the one in flight stays unconfirmed and the rest are never
+  sent, and the client close releases their names on the edge (the edge
+  keeps no registration past the connection). The budgets are not raised
+  for large N.
 
 Every `register`/`unregister` names one service (§2.1 "One service per
-message"), so a Connected with N servers sends N messages. Batching is gone.
+message"), so a Connected with N servers sends N messages, one at a time.
+Batching (the multi-service profile) is not used.
 
 ## 2. The handler
 
@@ -211,8 +311,23 @@ Reconnecting in N s, Too many devices…).
 ## 7. Tests
 
 - **Engine** (`engine/tests.rs`): the existing fake connector and synthetic
-  `Event`s stay. Expectations change from one batched `register` to one
-  message per server, in config order. New or rewritten:
+  `Event`s stay. One message per server, in config order, one at a time:
+  the fake edge answers each frame before the next goes out
+  (`answer_registers`, `register_live`). The frame queue
+  (`sessions_on_one_connection_take_turns`,
+  `a_server_added_while_live_waits_for_the_slot`,
+  `a_reply_for_an_ended_session_frees_the_slot`,
+  `a_disconnect_clears_the_line`, `a_replacement_welcome_drops_the_old_line`,
+  `overloaded_answers_only_the_frame_on_the_wire`,
+  `a_whole_frame_error_settles_only_the_frame_on_the_wire`,
+  `unsupported_version_ends_every_session`,
+  `a_resume_waits_for_the_pause_to_be_confirmed`,
+  `shutdown_unregisters_one_at_a_time_within_its_budget`,
+  `an_overloaded_re_send_does_not_cross_a_replacement`,
+  `an_overloaded_stale_release_is_re_sent`,
+  `a_reply_during_an_overloaded_pause_settles_it`,
+  `a_close_folds_into_a_reserved_slot`), plus
+  `FrameQueue`'s own unit tests in `engine/frames.rs`. New or rewritten:
   `transient_rejections_back_off_and_never_stick`,
   `overloaded_resends_only_the_outstanding_message`,
   `a_conflict_takes_one_server_over_and_keeps_the_others`,
@@ -257,8 +372,9 @@ Reconnecting in N s, Too many devices…).
 3. `hello.meta` is the SDK's `{client:"sdk-rust", version, os,
    integration}`; product identity is `integration` (one constant UUID) and
    `hello.agent.runtime = "mcpwarp-desktop/<version>"`.
-4. Register on every `Connected` = `on_welcome` on every session; one
-   service per `register`/`unregister` (the 100-per-message batch is gone).
+4. Register on every `Connected` = `on_welcome` on every session, in
+   config order, one frame in flight per connection (§1.1); one service
+   per `register`/`unregister` (the 100-per-message batch is gone).
 5. Transient register codes retry forever with `1 s … 30 s` backoff and
    never become `Rejected`; unknown codes are refusals (`Rejected`), not
    transient.
@@ -278,5 +394,6 @@ Reconnecting in N s, Too many devices…).
    own (it used to merge, inbound winning). 30 s for response headers,
    no separate connect timeout; the head is the SDK's (64 KiB, 10 s,
    RESET instead of our `408`).
-8. `OVERLOADED` re-sends only the outstanding message of each session after
-   1 s; there is no global send pause any more.
+8. `OVERLOADED` answers the one frame in flight: its session re-sends it
+   after `1 s, 2 s … 30 s`, and the connection's slot stays reserved for
+   that re-send, so no other frame goes out during the pause.
