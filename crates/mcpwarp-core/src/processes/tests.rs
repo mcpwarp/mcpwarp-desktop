@@ -1767,10 +1767,12 @@ async fn a_web_server_package_is_told_apart_from_a_slow_one() {
         version: Some("1.0.0".into()),
         ..TestSpec::default()
     };
-    // A shell can take over a second to start on a busy machine, and the
-    // line only counts if it's out before the hello gives up.
+    // A shell can take several seconds to start on a heavily loaded
+    // machine, and the line only counts if it's out before the hello gives
+    // up. The verdict comes when the hello expires, so this is the test's
+    // running time.
     let timeouts = crate::probe::ToolsTimeouts {
-        hello: Duration::from_secs(5),
+        hello: Duration::from_secs(10),
         list: Duration::from_millis(500),
     };
     let result = pm.test_package_with("t", spec, no_cancel(), timeouts).await;

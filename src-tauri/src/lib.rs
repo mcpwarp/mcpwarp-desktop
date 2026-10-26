@@ -41,10 +41,15 @@ pub fn show_main_window(app: &AppHandle) {
     }
 }
 
-/// Off macOS with the tray icon hidden, the taskbar button is the only way
-/// back in, so the window minimizes instead of hiding. macOS has the Dock
-/// and Reopen; tray only keeps the icon. Reads the icon as shown now.
+/// Whether closing the window minimizes it instead of hiding it. On Linux
+/// always: many desktops (GNOME) have no tray, so a shown icon may not
+/// exist and the taskbar entry is the only way back in. On Windows only
+/// with the tray icon hidden (reads the icon as shown now). macOS has the
+/// Dock and Reopen; tray only keeps the icon.
 fn keep_in_taskbar(app: &AppHandle) -> bool {
+    if cfg!(target_os = "linux") {
+        return true;
+    }
     !cfg!(target_os = "macos")
         && app
             .try_state::<tray::Tray>()
@@ -166,6 +171,9 @@ pub fn run() {
                 // Minimized before it first shows, so it never flashes up.
                 let _ = w.minimize();
                 let _ = w.show();
+                // Wayland may drop an iconify request sent before the window is mapped.
+                #[cfg(target_os = "linux")]
+                let _ = w.minimize();
             }
             Ok(())
         })

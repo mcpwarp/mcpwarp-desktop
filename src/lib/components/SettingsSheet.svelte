@@ -168,10 +168,10 @@
           onchange={(e) => setPresence({ icon: e.currentTarget.checked })}
         />
       </label>
-      {#if app.presence.platform !== "macos" && !app.presence.icon}
-        <!-- No tray icon off macOS means no tray Quit. -->
+      {#if app.presence.platform === "linux" || (app.presence.platform !== "macos" && !app.presence.icon)}
+        <!-- No tray icon off macOS means no tray Quit; on Linux the tray may not exist at all. -->
         <div class="line">
-          <span class="hint">{LABELS.quitHint}</span>
+          <span class="hint">{app.presence.platform === "linux" ? LABELS.quitHintLinux : LABELS.quitHint}</span>
           <button class="btn quiet" type="button" onclick={() => app.attempt(() => api.appQuit())}>
             {LABELS.quit}
           </button>

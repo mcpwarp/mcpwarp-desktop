@@ -2,6 +2,16 @@
 
 import type { AuthStatus, Exit, Platform, ProcessState, ServerView, Transport, TunnelState } from "./api";
 
+const PRESENCE_OTHER = {
+  launchHint: "mcpwarp starts in the system tray and brings your servers online.",
+  launchHintNoIcon: "mcpwarp starts minimized in the taskbar and brings your servers online.",
+  icon: "Show in system tray",
+  iconHint: "Status and quick actions in the system tray. Without it, closing the window minimizes it.",
+  iconLocked: "Stays on while mcpwarp is hidden from the taskbar, so you can still open it.",
+  trayOnly: "Hide from taskbar — live in the system tray",
+  trayOnlyHint: "No taskbar button. Open mcpwarp from its tray icon.",
+} as const;
+
 /**
  * Labels for the app bar and the server row's actions. A server is
  * "Online"; only the app's own link to mcpwarp is "Connected", so nothing
@@ -25,6 +35,7 @@ export const LABELS = {
   stayingAwake: "Staying awake",
   quit: "Quit mcpwarp",
   quitHint: "With the tray icon hidden, quit from here. Your servers go offline.",
+  quitHintLinux: "Closing only minimizes mcpwarp. Quit from here; your servers go offline.",
   /** Settings for the tray icon, worded per platform; see `presenceLabels`. */
   presence: {
     macos: {
@@ -36,21 +47,20 @@ export const LABELS = {
       trayOnly: "Hide from Dock — live in the menu bar",
       trayOnlyHint: "No Dock icon. Open mcpwarp from its menu-bar icon.",
     },
-    other: {
-      launchHint: "mcpwarp starts in the system tray and brings your servers online.",
-      launchHintNoIcon: "mcpwarp starts minimized in the taskbar and brings your servers online.",
-      icon: "Show in system tray",
-      iconHint: "Status and quick actions in the system tray. Without it, closing the window minimizes it.",
-      iconLocked: "Stays on while mcpwarp is hidden from the taskbar, so you can still open it.",
-      trayOnly: "Hide from taskbar — live in the system tray",
-      trayOnlyHint: "No taskbar button. Open mcpwarp from its tray icon.",
+    other: PRESENCE_OTHER,
+    /** Closing always minimizes on Linux: the desktop may have no tray. */
+    linux: {
+      ...PRESENCE_OTHER,
+      launchHint: PRESENCE_OTHER.launchHintNoIcon,
+      iconHint: "Status and quick actions in the system tray. Closing the window minimizes it either way.",
     },
   },
 } as const;
 
-/** "Menu bar" words on macOS, "system tray" elsewhere. */
+/** "Menu bar" words on macOS, "system tray" elsewhere; Linux always minimizes. */
 export function presenceLabels(platform: Platform) {
-  return platform === "macos" ? LABELS.presence.macos : LABELS.presence.other;
+  if (platform === "macos") return LABELS.presence.macos;
+  return platform === "linux" ? LABELS.presence.linux : LABELS.presence.other;
 }
 
 /** `stopped`: all traffic stopped by the user (a hollow red dot). */

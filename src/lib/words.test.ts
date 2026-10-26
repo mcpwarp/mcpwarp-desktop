@@ -314,6 +314,9 @@ describe("app bar", () => {
       expect(presenceLabels(p).launchHintNoIcon).toMatch(/minimized in the taskbar/);
       expect(Object.values(presenceLabels(p)).join(" ")).not.toMatch(/menu bar|Dock/);
     }
+    expect(presenceLabels("linux").launchHint).toMatch(/minimized in the taskbar/);
+    expect(presenceLabels("windows").launchHint).toMatch(/system tray/);
+    expect(LABELS.quitHintLinux).not.toMatch(/hidden/);
   });
 });
 
