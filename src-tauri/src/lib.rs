@@ -7,6 +7,8 @@ mod commands;
 mod errors;
 mod events;
 mod logging;
+#[cfg(target_os = "macos")]
+mod menu;
 mod normalize;
 mod runtimes;
 mod state;
@@ -76,6 +78,8 @@ pub fn run() {
         tauri_plugin_autostart::MacosLauncher::LaunchAgent,
         Some(vec![AUTOSTART_ARG]),
     ));
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(menu::build).on_menu_event(menu::on_event);
     let app = builder
         .invoke_handler(tauri::generate_handler![
             commands::auth_status,

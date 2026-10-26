@@ -225,22 +225,9 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
             MENU_OPEN => crate::show_main_window(app),
-            MENU_SETTINGS => {
-                crate::show_main_window(app);
-                let _ = app.emit(events::SETTINGS_OPEN, ());
-            }
-            MENU_DASHBOARD => {
-                if let Some(state) = app.try_state::<AppState>() {
-                    let url = state
-                        .rt()
-                        .endpoints
-                        .web_url
-                        .trim_end_matches('/')
-                        .to_owned();
-                    open_link(app, &url);
-                }
-            }
-            MENU_DOCS => open_link(app, DOCS_URL),
+            MENU_SETTINGS => open_settings(app),
+            MENU_DASHBOARD => open_dashboard(app),
+            MENU_DOCS => open_docs(app),
             MENU_TOGGLE => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -272,6 +259,27 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
         tray_only: AtomicBool::new(false),
         icon_shown: AtomicBool::new(true),
     })
+}
+
+pub(crate) fn open_settings(app: &AppHandle) {
+    crate::show_main_window(app);
+    let _ = app.emit(events::SETTINGS_OPEN, ());
+}
+
+pub(crate) fn open_dashboard(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let url = state
+            .rt()
+            .endpoints
+            .web_url
+            .trim_end_matches('/')
+            .to_owned();
+        open_link(app, &url);
+    }
+}
+
+pub(crate) fn open_docs(app: &AppHandle) {
+    open_link(app, DOCS_URL);
 }
 
 fn open_link(app: &AppHandle, url: &str) {
