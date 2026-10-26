@@ -622,11 +622,8 @@ mod tests {
 
     #[tokio::test]
     async fn unreachable() {
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let r = probe_with(&client(), &format!("http://{addr}/mcp")).await;
+        let port = crate::processes::web::free_port().unwrap();
+        let r = probe_with(&client(), &format!("http://127.0.0.1:{port}/mcp")).await;
         assert!(matches!(r, ProbeResult::Unreachable { .. }), "{r:?}");
     }
 
@@ -744,13 +741,11 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_stops_when_nothing_answers() {
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let d = discover_with(&client(), &format!("http://{addr}")).await;
+        let port = crate::processes::web::free_port().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let d = discover_with(&client(), &base).await;
         assert!(matches!(d.result, ProbeResult::Unreachable { .. }), "{d:?}");
-        assert_eq!(d.tried, [format!("http://{addr}/mcp")]);
+        assert_eq!(d.tried, [format!("{base}/mcp")]);
     }
 
     #[tokio::test]

@@ -236,6 +236,19 @@ export interface KeepAwakeView {
   held: boolean;
 }
 
+/** Rust's `std::env::consts::OS` for the platforms mcpwarp ships on. */
+export type Platform = "macos" | "windows" | "linux";
+
+/** The tray icon and "tray only" (no Dock icon / taskbar button). */
+export interface PresenceView {
+  /** Always true while `tray_only` is. */
+  icon: boolean;
+  tray_only: boolean;
+  /** macOS and Windows. */
+  tray_only_supported: boolean;
+  platform: Platform;
+}
+
 export interface Features {
   /** The developer-only "Custom command" source (`MCPWARP_DEV=1` or the config flag). */
   dev_custom_command: boolean;
@@ -263,6 +276,7 @@ export interface AppSnapshot extends EngineSnapshot {
   /** Startup notices not yet shown. */
   notices: string[];
   keep_awake: KeepAwakeView;
+  presence: PresenceView;
   features: Features;
 }
 
@@ -381,8 +395,14 @@ export const api = {
   settingsSet: (urls: UrlEdit | null) => invoke<SettingsView>("settings_set", { urls }),
   /** Returns what took effect: it comes back off if this system can't hold it. */
   keepAwakeSet: (enabled: boolean) => invoke<KeepAwakeView>("keep_awake_set", { enabled }),
+  /** A field left out keeps its value. Hiding the icon while tray only is on is refused. */
+  presenceSet: (edit: { icon?: boolean; trayOnly?: boolean }) =>
+    invoke<PresenceView>("presence_set", { icon: edit.icon ?? null, trayOnly: edit.trayOnly ?? null }),
 
-  copyToClipboard: (text: string) => invoke<void>("copy_to_clipboard", { text }),
+  /** Same as the tray's Quit: closes the tunnel, stops servers, exits. */
+  appQuit: () => invoke<void>("app_quit"),
+
+  copyToClipboard:(text: string) => invoke<void>("copy_to_clipboard", { text }),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
 };
 
@@ -394,6 +414,8 @@ export interface EventMap {
   "servers:changed": EngineSnapshot;
   "server:log": LogLine;
   "keep_awake:changed": KeepAwakeView;
+  /** The tray's Settings…: open the Settings sheet. */
+  "settings:open": null;
   notice: string;
   "package:progress": PackageProgress;
 }

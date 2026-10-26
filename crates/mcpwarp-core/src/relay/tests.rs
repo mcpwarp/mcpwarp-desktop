@@ -444,10 +444,7 @@ async fn no_target_is_502() {
 
 #[tokio::test]
 async fn an_unreachable_target_is_the_sdks_exact_502() {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let port = crate::processes::web::free_port().unwrap();
     let (relay, logs) = relay_with(
         vec![(
             HOST,

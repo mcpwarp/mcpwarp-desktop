@@ -40,6 +40,8 @@ pub enum ParseErrorKind {
     Docker,
     /// A program (`node server.js`, a path), not a package.
     Command,
+    /// A GitHub repository (`owner/repo`, its URL), not a package.
+    Github,
     /// A custom registry, extra packages, another Python, extras.
     Unsupported,
     Unrecognized,
@@ -59,6 +61,9 @@ impl ParseError {
             ParseErrorKind::Empty => "Paste a package name or the setup from its instructions.",
             ParseErrorKind::Docker => "Docker servers aren't supported yet.",
             ParseErrorKind::Command => "That's a command, not a package.",
+            ParseErrorKind::Github => {
+                "That looks like a GitHub repository. Paste the setup command from its README, or the package name from npm or PyPI."
+            }
             ParseErrorKind::Unsupported => "Custom registries and extra packages aren't supported.",
             ParseErrorKind::Unrecognized => "mcpwarp couldn't find a package name in that.",
         };
@@ -233,6 +238,60 @@ const COMMANDS: [&str; 10] = [
     "go",
 ];
 
+const SCRIPT_EXTS: [&str; 9] = ["js", "mjs", "cjs", "ts", "py", "sh", "exe", "bat", "cmd"];
+
+/// `bin/run`, `dist/server`: a path into a project, not `owner/repo`.
+const DIRS: [&str; 10] = [
+    "bin",
+    "build",
+    "dist",
+    "lib",
+    "node_modules",
+    "out",
+    "scripts",
+    "src",
+    "target",
+    "venv",
+];
+
+fn segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// `https://github.com/o/r…`, `github.com/o/r.git`.
+fn github_url(t: &str) -> bool {
+    let t = t.to_ascii_lowercase();
+    let rest = t
+        .strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"))
+        .unwrap_or(&t);
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let Some(path) = rest.strip_prefix("github.com/") else {
+        return false;
+    };
+    let Some((owner, rest)) = path.split_once('/') else {
+        return false;
+    };
+    segment(owner) && rest.split(['/', '?', '#']).next().is_some_and(segment)
+}
+
+/// `owner/repo`, not `dir.d/x`, `a/b.py` or `bin/run`.
+fn github_shorthand(t: &str) -> bool {
+    let Some((owner, repo)) = t.split_once('/') else {
+        return false;
+    };
+    let script = repo
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| SCRIPT_EXTS.contains(&ext.to_ascii_lowercase().as_str()));
+    segment(owner)
+        && segment(repo)
+        && !owner.contains('.')
+        && !DIRS.contains(&owner.to_ascii_lowercase().as_str())
+        && !script
+}
+
 fn parse_tokens(t: &[String]) -> Result<Parsed, ParseError> {
     let Some(first) = t.first() else {
         return Err(ParseError::new(ParseErrorKind::Empty));
@@ -240,6 +299,9 @@ fn parse_tokens(t: &[String]) -> Result<Parsed, ParseError> {
     // `@scope/pkg` has a slash but isn't a path.
     if first.starts_with('@') {
         return bare(first, &t[1..]);
+    }
+    if github_url(first) {
+        return Err(ParseError::new(ParseErrorKind::Github));
     }
     let prog = program(first);
     let rest = &t[1..];
@@ -282,6 +344,9 @@ fn parse_tokens(t: &[String]) -> Result<Parsed, ParseError> {
             }
         }
         "docker" | "podman" => Err(ParseError::new(ParseErrorKind::Docker)),
+        p if !COMMANDS.contains(&p) && github_shorthand(first) => {
+            Err(ParseError::new(ParseErrorKind::Github))
+        }
         p if COMMANDS.contains(&p) || looks_like_path(first) => {
             Err(ParseError::new(ParseErrorKind::Command))
         }

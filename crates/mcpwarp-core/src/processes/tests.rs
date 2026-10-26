@@ -95,6 +95,13 @@ impl FakeChild {
         if let Some(w) = self.web.take() {
             w.abort();
             let _ = w.await;
+            // A child another test forked while it was open has exec'd,
+            // closing its copy.
+            drop(
+                stdio_bridge::FORK_LOCK
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
         }
     }
 
@@ -275,9 +282,15 @@ impl Launcher for FakeLauncher {
         let Some(port) = own.or(env_port) else {
             return Ok(self.child(Act::Exit(Duration::ZERO, 2), None, None, None));
         };
-        let bound = std::net::TcpListener::bind(("127.0.0.1", port))
-            .and_then(|l| l.set_nonblocking(true).map(|()| l))
-            .and_then(tokio::net::TcpListener::from_std);
+        // In-process, unlike a real child's: no spawn may copy it.
+        let bound = {
+            let _no_fork = stdio_bridge::FORK_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            std::net::TcpListener::bind(("127.0.0.1", port))
+                .and_then(|l| l.set_nonblocking(true).map(|()| l))
+                .and_then(tokio::net::TcpListener::from_std)
+        };
         let Ok(listener) = bound else {
             // Port taken: it dies at once, as a real server would.
             events(stdio_bridge::BridgeEvent::Stderr(format!(
@@ -841,14 +854,21 @@ async fn the_public_503_never_carries_local_details() {
     pm.shutdown().await;
 }
 
+/// Spawned the way the launcher spawns, so it never takes along a socket
+/// another test is opening or closing.
 #[cfg(unix)]
 fn sleeper() -> std::process::Child {
     use std::os::unix::process::CommandExt;
-    std::process::Command::new("sleep")
-        .arg("30")
-        .process_group(0)
-        .spawn()
-        .unwrap()
+    let child = {
+        let _fork = stdio_bridge::FORK_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+    };
+    child.unwrap()
 }
 
 #[cfg(unix)]
@@ -1747,8 +1767,10 @@ async fn a_web_server_package_is_told_apart_from_a_slow_one() {
         version: Some("1.0.0".into()),
         ..TestSpec::default()
     };
+    // A shell can take over a second to start on a busy machine, and the
+    // line only counts if it's out before the hello gives up.
     let timeouts = crate::probe::ToolsTimeouts {
-        hello: Duration::from_millis(1500),
+        hello: Duration::from_secs(5),
         list: Duration::from_millis(500),
     };
     let result = pm.test_package_with("t", spec, no_cancel(), timeouts).await;

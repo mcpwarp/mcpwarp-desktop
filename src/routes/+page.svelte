@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { fade } from "svelte/transition";
+  import { on } from "$lib/api";
   import { app } from "$lib/state.svelte";
   import SignIn from "$lib/components/SignIn.svelte";
   import EmptyState from "$lib/components/EmptyState.svelte";
@@ -17,6 +18,7 @@
   /** The Add server sheet, and the step it opens on. */
   let adding = $state<"choose" | "form" | "command" | "package" | null>(null);
   let settingsOpen = $state(false);
+  let settingsPending = $state(false);
   /** The server whose Settings (env values) sheet is open. */
   let serverSettings = $state<string | null>(null);
   let logsFor = $state<string | null>(null);
@@ -27,6 +29,16 @@
 
   onMount(() => {
     app.init().catch((e) => (failed = String(e)));
+    // The tray's Settings…: opens over whatever is open, which keeps its
+    // input; before the window has loaded, once it has.
+    const unlisten = on("settings:open", () => (settingsPending = true));
+    return () => unlisten.then((f) => f());
+  });
+  $effect(() => {
+    if (settingsPending && app.loaded && !failed) {
+      settingsPending = false;
+      settingsOpen = true;
+    }
   });
 
   // A server removed elsewhere closes its logs and settings.
@@ -116,36 +128,39 @@
   {/if}
 </div>
 
-{#if adding}
-  <AddServerSheet start={adding} onclose={() => (adding = null)} />
-{/if}
+<!-- The tray's Settings… can open over any of these; they keep their input. -->
+<div inert={settingsOpen}>
+  {#if adding}
+    <AddServerSheet start={adding} onclose={() => (adding = null)} />
+  {/if}
+  {#if logsFor}
+    <LogsDrawer name={logsFor} returnFocus={logsReturn} onclose={() => (logsFor = null)} />
+  {/if}
+  {#if settingsServer}
+    <ServerSettingsSheet server={settingsServer} onclose={() => (serverSettings = null)} />
+  {/if}
+  {#if confirmSignOut}
+    <Sheet
+      title={LABELS.signOutTitle}
+      centered
+      describedby="signout-message"
+      width={400}
+      onclose={() => {
+        if (!signingOut) confirmSignOut = false;
+      }}
+    >
+      <p id="signout-message" class="confirm-body">{LABELS.signOutMessage}</p>
+      {#snippet footer()}
+        <button class="btn" type="button" disabled={signingOut} onclick={() => (confirmSignOut = false)}>
+          {LABELS.cancel}
+        </button>
+        <button class="btn danger" type="button" disabled={signingOut} onclick={signOut}>{LABELS.signOut}</button>
+      {/snippet}
+    </Sheet>
+  {/if}
+</div>
 {#if settingsOpen}
   <SettingsSheet onclose={() => (settingsOpen = false)} />
-{/if}
-{#if logsFor}
-  <LogsDrawer name={logsFor} returnFocus={logsReturn} onclose={() => (logsFor = null)} />
-{/if}
-{#if settingsServer}
-  <ServerSettingsSheet server={settingsServer} onclose={() => (serverSettings = null)} />
-{/if}
-{#if confirmSignOut}
-  <Sheet
-    title={LABELS.signOutTitle}
-    centered
-    describedby="signout-message"
-    width={400}
-    onclose={() => {
-      if (!signingOut) confirmSignOut = false;
-    }}
-  >
-    <p id="signout-message" class="confirm-body">{LABELS.signOutMessage}</p>
-    {#snippet footer()}
-      <button class="btn" type="button" disabled={signingOut} onclick={() => (confirmSignOut = false)}>
-        {LABELS.cancel}
-      </button>
-      <button class="btn danger" type="button" disabled={signingOut} onclick={signOut}>{LABELS.signOut}</button>
-    {/snippet}
-  </Sheet>
 {/if}
 
 <style>

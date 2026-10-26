@@ -594,13 +594,10 @@ mod tests {
             miss(lookup_with(&client(), &reg, Registry::Npm, "x", Some("^1.0")).await);
         assert_eq!(reason, MissReason::Invalid);
         // Nothing listening.
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let port = crate::processes::web::free_port().unwrap();
         let gone = Registries {
-            npm: format!("http://{addr}"),
-            pypi: format!("http://{addr}"),
+            npm: format!("http://127.0.0.1:{port}"),
+            pypi: format!("http://127.0.0.1:{port}"),
         };
         let (reason, detail) = miss(lookup_with(&client(), &gone, Registry::Npm, "x", None).await);
         assert_eq!(reason, MissReason::Offline);

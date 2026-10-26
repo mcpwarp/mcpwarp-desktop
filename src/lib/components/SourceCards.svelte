@@ -8,11 +8,17 @@
     oncommand,
   }: { onlocal: () => void; onpackage?: () => void; oncommand?: () => void } = $props();
 
+  // The catalog is parked; its card comes back when this flips to true.
+  const SHOW_CATALOG = false;
+
   // Packages need both bundled runtimes.
   const packages = $derived(app.features.runtimes && onpackage !== undefined);
+  const dev = $derived(app.features.dev_custom_command && oncommand !== undefined);
+  // Up to three across, so the cards that show fill the row.
+  const cols = $derived(Math.min(3, 2 + Number(SHOW_CATALOG) + Number(dev)));
 </script>
 
-<div class="cards">
+<div class="cards" style:--cols={cols}>
   <button class="card live" type="button" onclick={onlocal}>
     <span class="glyph" aria-hidden="true">
       <svg viewBox="0 0 32 32" width="28" height="28">
@@ -38,21 +44,23 @@
     {#if !packages}<span class="tag">Not in this build</span>{/if}
   </button>
 
-  <button class="card soon" type="button" disabled>
-    <span class="glyph" aria-hidden="true">
-      <svg viewBox="0 0 32 32" width="28" height="28">
-        <rect x="5" y="5" width="9" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
-        <rect x="18" y="5" width="9" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
-        <rect x="5" y="18" width="9" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
-        <rect x="18" y="18" width="9" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
-      </svg>
-    </span>
-    <span class="name">From our catalog</span>
-    <span class="desc">Choose a ready-made server and set it up in a click.</span>
-    <span class="tag">Coming soon</span>
-  </button>
+  {#if SHOW_CATALOG}
+    <button class="card soon" type="button" disabled>
+      <span class="glyph" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="28" height="28">
+          <rect x="5" y="5" width="9" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
+          <rect x="18" y="5" width="9" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
+          <rect x="5" y="18" width="9" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
+          <rect x="18" y="18" width="9" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
+        </svg>
+      </span>
+      <span class="name">From our catalog</span>
+      <span class="desc">Choose a ready-made server and set it up in a click.</span>
+      <span class="tag">Coming soon</span>
+    </button>
+  {/if}
 
-  {#if app.features.dev_custom_command && oncommand}
+  {#if dev}
     <button class="card dev" type="button" onclick={oncommand}>
       <span class="glyph" aria-hidden="true">
         <svg viewBox="0 0 32 32" width="28" height="28">
@@ -69,7 +77,7 @@
 <style>
   .cards {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(var(--cols), 1fr);
     gap: 14px;
   }
   .card {

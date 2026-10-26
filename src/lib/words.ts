@@ -1,6 +1,6 @@
 // Plain words for states. No protocol jargon reaches the screen.
 
-import type { AuthStatus, Exit, ProcessState, ServerView, Transport, TunnelState } from "./api";
+import type { AuthStatus, Exit, Platform, ProcessState, ServerView, Transport, TunnelState } from "./api";
 
 /**
  * Labels for the app bar and the server row's actions. A server is
@@ -15,6 +15,7 @@ export const LABELS = {
   signOutTitle: "Sign out of mcpwarp?",
   signOutMessage: "Your servers stop being public until you sign in again.",
   cancel: "Cancel",
+  docs: "Docs",
   dashboard: "Dashboard",
   stopAll: "Stop all traffic",
   allStopped: "All traffic stopped",
@@ -22,7 +23,35 @@ export const LABELS = {
   resume: "Resume traffic",
   reconnect: "Reconnect",
   stayingAwake: "Staying awake",
+  quit: "Quit mcpwarp",
+  quitHint: "With the tray icon hidden, quit from here. Your servers go offline.",
+  /** Settings for the tray icon, worded per platform; see `presenceLabels`. */
+  presence: {
+    macos: {
+      launchHint: "mcpwarp starts in the menu bar and brings your servers online.",
+      launchHintNoIcon: "mcpwarp starts in the Dock and brings your servers online.",
+      icon: "Show in menu bar",
+      iconHint: "Status and quick actions in the menu bar.",
+      iconLocked: "Stays on while mcpwarp is hidden from the Dock, so you can still open it.",
+      trayOnly: "Hide from Dock — live in the menu bar",
+      trayOnlyHint: "No Dock icon. Open mcpwarp from its menu-bar icon.",
+    },
+    other: {
+      launchHint: "mcpwarp starts in the system tray and brings your servers online.",
+      launchHintNoIcon: "mcpwarp starts minimized in the taskbar and brings your servers online.",
+      icon: "Show in system tray",
+      iconHint: "Status and quick actions in the system tray. Without it, closing the window minimizes it.",
+      iconLocked: "Stays on while mcpwarp is hidden from the taskbar, so you can still open it.",
+      trayOnly: "Hide from taskbar — live in the system tray",
+      trayOnlyHint: "No taskbar button. Open mcpwarp from its tray icon.",
+    },
+  },
 } as const;
+
+/** "Menu bar" words on macOS, "system tray" elsewhere. */
+export function presenceLabels(platform: Platform) {
+  return platform === "macos" ? LABELS.presence.macos : LABELS.presence.other;
+}
 
 /** `stopped`: all traffic stopped by the user (a hollow red dot). */
 export type Tone = "ok" | "busy" | "idle" | "bad" | "stopped";

@@ -23,7 +23,7 @@ use std::time::Duration;
 pub use body::Body;
 pub use endpoint::Endpoint;
 pub use pipe::Bridge;
-pub use process::{ChildPipes, ChildProcess, Exit, LaunchSpec, StopTimings};
+pub use process::{ChildPipes, ChildProcess, Exit, FORK_LOCK, LaunchSpec, StopTimings};
 pub use server::StdioServer;
 pub use stderr::strip_ansi;
 

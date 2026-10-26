@@ -509,6 +509,13 @@ pub struct AppConfig {
     /// Keep the computer from idle-sleeping while signed in and serving.
     #[serde(default)]
     pub keep_awake: bool,
+    /// Hides the menu-bar / system-tray icon. Overridden by `tray_only`.
+    #[serde(default)]
+    pub hide_tray_icon: bool,
+    /// No Dock icon (macOS) or taskbar button (Windows): mcpwarp lives in
+    /// the tray only, which therefore stays visible.
+    #[serde(default)]
+    pub tray_only: bool,
     /// Shows the developer-only "Custom command" card. `MCPWARP_DEV=1`
     /// forces it on.
     #[serde(default)]
@@ -716,6 +723,8 @@ mod tests {
         cfg.endpoints = Some(Endpoints::dev());
         cfg.traffic_stopped = true;
         cfg.keep_awake = true;
+        cfg.hide_tray_icon = true;
+        cfg.tray_only = true;
         cfg.dev_custom_command = true;
         cfg.save(&path).unwrap();
         assert_eq!(AppConfig::load(&path).unwrap(), cfg);
@@ -1006,6 +1015,7 @@ mod tests {
         .unwrap();
         assert!(!old.traffic_stopped);
         assert!(!old.keep_awake);
+        assert!(!old.hide_tray_icon && !old.tray_only);
         assert_eq!(old.servers.len(), 1);
         let v = AppConfig {
             traffic_stopped: true,
@@ -1015,7 +1025,7 @@ mod tests {
         assert_eq!(
             v,
             json!({"version": 2, "servers": [], "traffic_stopped": true, "keep_awake": false,
-                   "dev_custom_command": false})
+                   "hide_tray_icon": false, "tray_only": false, "dev_custom_command": false})
         );
     }
 

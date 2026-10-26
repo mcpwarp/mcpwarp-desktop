@@ -21,7 +21,7 @@ export interface Parsed {
   name: string | null;
 }
 
-export type ParseErrorKind = "empty" | "docker" | "command" | "unsupported" | "unrecognized";
+export type ParseErrorKind = "empty" | "docker" | "command" | "github" | "unsupported" | "unrecognized";
 
 export type ParseResult = { ok: true; value: Parsed } | { ok: false; kind: ParseErrorKind; message: string };
 
@@ -29,6 +29,7 @@ const MESSAGES: Record<ParseErrorKind, string> = {
   empty: "Paste a package name or the setup from its instructions.",
   docker: "Docker servers aren't supported yet.",
   command: "That's a command, not a package.",
+  github: "That looks like a GitHub repository. Paste the setup command from its README, or the package name from npm or PyPI.",
   unsupported: "Custom registries and extra packages aren't supported.",
   unrecognized: "mcpwarp couldn't find a package name in that.",
 };
@@ -142,10 +143,36 @@ function program(t: string): string {
 
 const COMMANDS = new Set(["node", "deno", "bun", "sh", "bash", "zsh", "cmd", "powershell", "java", "go"]);
 
+const SEGMENT = /^[A-Za-z0-9_.-]+$/;
+const SCRIPT = /\.(js|mjs|cjs|ts|py|sh|exe|bat|cmd)$/i;
+/** `bin/run`, `dist/server`: a path into a project, not `owner/repo`. */
+const DIRS = new Set(["bin", "build", "dist", "lib", "node_modules", "out", "scripts", "src", "target", "venv"]);
+
+/** Mirrors `github_url`: `https://github.com/o/r…`, `github.com/o/r.git`. */
+function githubUrl(t: string): boolean {
+  const m = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/?#]+)\/([^/?#]+)(?:[/?#]|$)/i.exec(t);
+  return m !== null && SEGMENT.test(m[1]) && SEGMENT.test(m[2]);
+}
+
+/** Mirrors `github_shorthand`: `owner/repo`, not `dir.d/x`, `a/b.py` or `bin/run`. */
+function githubShorthand(t: string): boolean {
+  const parts = t.split("/");
+  if (parts.length !== 2) return false;
+  const [owner, repo] = parts;
+  return (
+    SEGMENT.test(owner) &&
+    SEGMENT.test(repo) &&
+    !owner.includes(".") &&
+    !DIRS.has(owner.toLowerCase()) &&
+    !SCRIPT.test(repo)
+  );
+}
+
 function parseTokens(t: string[]): Parsed {
   const first = t[0];
   if (first === undefined) throw new ParseError("empty");
   if (first.startsWith("@")) return bare(first, t.slice(1));
+  if (githubUrl(first)) throw new ParseError("github");
   const prog = program(first);
   const rest = t.slice(1);
   const sub = rest[0];
@@ -190,6 +217,7 @@ function parseTokens(t: string[]): Parsed {
     case "podman":
       throw new ParseError("docker");
   }
+  if (!COMMANDS.has(prog) && githubShorthand(first)) throw new ParseError("github");
   if (COMMANDS.has(prog) || /[/\\]/.test(first) || /^[.~]/.test(first)) throw new ParseError("command");
   return bare(first, rest);
 }

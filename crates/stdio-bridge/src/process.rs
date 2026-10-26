@@ -6,10 +6,20 @@
 use std::io;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+
+/// Go's `syscall.ForkLock`. A child forked while a socket of ours is open
+/// holds it until it execs, and for good where close-on-exec is set in a
+/// second step (macOS has no `SOCK_CLOEXEC`), so a listener we close can
+/// keep its port in some unrelated child. Spawns hold this for writing
+/// until the child has exec'd; code whose sockets must not outlive their
+/// close (a port picked for a child) opens and closes them holding it for
+/// reading.
+pub static FORK_LOCK: RwLock<()> = RwLock::new(());
 
 /// What to run. Resolved by the caller; nothing here looks at config.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -142,7 +152,11 @@ impl ChildProcess {
             wrap.wrap(process_wrap::tokio::JobObject);
         }
         wrap.wrap(KillOnDrop);
-        let mut child = wrap.spawn()?;
+        // Returns once the child has exec'd (or failed to).
+        let mut child = {
+            let _fork = FORK_LOCK.write().unwrap_or_else(|e| e.into_inner());
+            wrap.spawn()?
+        };
         let pid = child.id().unwrap_or_default();
         let missing = || io::Error::other("child pipes missing");
         let pipes = ChildPipes {

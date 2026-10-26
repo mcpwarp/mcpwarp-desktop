@@ -15,7 +15,7 @@ pub mod packages;
 mod pidfile;
 pub mod runtimes;
 mod secrets;
-mod web;
+pub(crate) mod web;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;

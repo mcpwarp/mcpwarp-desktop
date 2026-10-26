@@ -163,11 +163,18 @@ async fn round_trip_through_a_real_child_and_a_clean_stop() {
 /// alone doesn't: it never reads it).
 #[tokio::test]
 async fn a_web_child_serves_its_own_port_and_stops() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Opened and closed with no spawn in between, so no other test's child
+    // keeps it.
+    let port = {
+        let _no_fork = stdio_bridge::FORK_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
     let (sink, events) = recorder();
     let mut s = spec(&["--http"]);
     s.env = vec![("PORT".into(), port.to_string())];

@@ -44,13 +44,28 @@ pnpm tauri dev
 
 `pnpm tauri dev` builds are ad-hoc signed, so each Rust rebuild gets a new
 code identity and macOS asks again whether mcpwarp may use its keychain items.
-To give dev builds a stable signature, run `scripts/dev-cert.sh` once. It
-creates a self-signed "mcpwarp dev" identity in its own keychain
-(`~/Library/Keychains/mcpwarp-dev.keychain-db`, added to the search list) and
-asks for your password once, to trust the certificate (cancelling is fine).
-From then on, run `pnpm dev:signed` instead of `pnpm tauri dev` and click
-"Always Allow" once. Anything running as your user can sign with this identity,
-so use it only for dev secrets.
+To give dev builds a stable signature, create a free Apple Development
+certificate: Xcode → Settings → Accounts → add your Apple ID → Manage
+Certificates → + → Apple Development. It carries a team ID, so keychain items
+get a stable partition and rebuilds do not prompt. Then run `pnpm dev:signed`
+instead of `pnpm tauri dev` and click "Always Allow" once. The runner picks the
+first valid "Apple Development:" identity; set `MCPWARP_SIGN_IDENTITY` (a name
+or hash) to choose another. If codesign says "unable to build chain to
+self-signed root", import Apple's WWDR G3 intermediate:
+
+```sh
+curl -fsSLO https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
+security import AppleWWDRCAG3.cer -k ~/Library/Keychains/login.keychain-db
+```
+
+Fallback: `scripts/dev-cert.sh` creates a self-signed "mcpwarp dev" identity in
+its own keychain (`~/Library/Keychains/mcpwarp-dev.keychain-db`, added to the
+search list) and asks for your password once, to trust the certificate
+(cancelling is fine). It has no team ID, so the login keychain partitions by
+per-build cdhash and you get one prompt per rebuild. A Rust rebuild while the
+previous instance is still shutting down can also prompt, so the runner stops
+the old instance before it builds. Anything running as your user can sign with
+the self-signed identity, so use it only for dev secrets.
 
 ## Test and lint
 

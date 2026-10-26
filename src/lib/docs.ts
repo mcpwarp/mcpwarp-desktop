@@ -1,3 +1,5 @@
+export const DOCS_URL = "https://mcpwarp.io/docs/";
+
 // Step-by-step guides on the mcpwarp site, one per client.
 
 export const CONNECT_GUIDES = {

@@ -168,6 +168,15 @@ button {
   padding: 0 9px;
   font-size: 12px;
 }
+/* Square, for a lone icon; pair with a tooltip. */
+.btn.icon {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+.btn.icon svg {
+  flex: none;
+}
 .link {
   border: 0;
   background: none;

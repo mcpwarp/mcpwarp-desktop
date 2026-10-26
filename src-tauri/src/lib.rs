@@ -1,6 +1,6 @@
 //! Tauri glue around `mcpwarp-core`: commands, events, tray, window
-//! lifecycle. Closing the window hides it; the tunnel keeps running until
-//! Quit.
+//! lifecycle. Closing the window hides it (or minimizes it, see
+//! [`keep_in_taskbar`]); the tunnel keeps running until Quit.
 
 mod awake;
 mod commands;
@@ -12,20 +12,43 @@ mod runtimes;
 mod state;
 mod tray;
 
+use std::path::PathBuf;
+use std::sync::Mutex;
+
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
-use crate::state::AppState;
+use crate::state::{AppState, LoadedConfig};
+
+/// The config read before the event loop starts, handed to `setup`.
+struct Launch(Mutex<Option<tauri::Result<(PathBuf, LoadedConfig)>>>);
 
 /// Passed by the login item so a launch at login starts in the background.
 const AUTOSTART_ARG: &str = "--autostart";
-const MAIN_WINDOW: &str = "main";
+pub(crate) const MAIN_WINDOW: &str = "main";
 
+/// `set_focus` also activates the app (macOS), which tray only (Accessory)
+/// needs to come to the front.
 pub fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(MAIN_WINDOW) {
         let _ = w.unminimize();
         let _ = w.show();
+        // Showing a hidden window can bring its taskbar button back.
+        #[cfg(windows)]
+        if app.try_state::<tray::Tray>().is_some_and(|t| t.tray_only()) {
+            let _ = w.set_skip_taskbar(true);
+        }
         let _ = w.set_focus();
     }
+}
+
+/// Off macOS with the tray icon hidden, the taskbar button is the only way
+/// back in, so the window minimizes instead of hiding. macOS has the Dock
+/// and Reopen; tray only keeps the icon. Reads the icon as shown now.
+fn keep_in_taskbar(app: &AppHandle) -> bool {
+    !cfg!(target_os = "macos")
+        && app
+            .try_state::<tray::Tray>()
+            .is_none_or(|t| !t.icon_shown())
 }
 
 pub fn quit(app: &AppHandle) {
@@ -77,6 +100,8 @@ pub fn run() {
             commands::settings_get,
             commands::settings_set,
             commands::keep_awake_set,
+            commands::presence_set,
+            commands::app_quit,
             commands::server_logs,
             commands::server_logs_clear,
             commands::copy_to_clipboard,
@@ -89,7 +114,11 @@ pub fn run() {
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
-                    let _ = window.hide();
+                    if keep_in_taskbar(window.app_handle()) {
+                        let _ = window.minimize();
+                    } else {
+                        let _ = window.hide();
+                    }
                 }
                 WindowEvent::Focused(true) => {
                     if let Some(state) = window.try_state::<AppState>() {
@@ -100,12 +129,13 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            let guard = logging::init(app.path().app_log_dir().ok().as_deref());
-            app.manage(guard);
-            tracing::info!(version = %app.package_info().version, "mcpwarp starting");
-
-            let config_path = app.path().app_config_dir()?.join("config.json");
-            tracing::info!(path = %config_path.display(), "config");
+            let (config_path, loaded) = app
+                .state::<Launch>()
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .ok_or("setup ran twice")??;
             let data_dir = app.path().app_data_dir()?;
             let cache_dir = app.path().app_cache_dir()?;
             let (runtimes, runtimes_dir) = runtimes::resolve(app.handle());
@@ -118,9 +148,11 @@ pub fn run() {
             app.manage(tray::build(app.handle())?);
             let handle = app.handle().clone();
             let state = tauri::async_runtime::block_on(async {
-                AppState::new(&handle, config_path, data_dir, cache_dir, runtimes)
+                AppState::new(&handle, config_path, loaded, data_dir, cache_dir, runtimes)
             })?;
+            let presence = tauri::async_runtime::block_on(state.presence());
             app.manage(state);
+            tray::init_presence(app, presence);
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -128,11 +160,42 @@ pub fn run() {
             });
             if !std::env::args().any(|a| a == AUTOSTART_ARG) {
                 show_main_window(app.handle());
+            } else if keep_in_taskbar(app.handle())
+                && let Some(w) = app.get_webview_window(MAIN_WINDOW)
+            {
+                // Minimized before it first shows, so it never flashes up.
+                let _ = w.minimize();
+                let _ = w.show();
             }
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building the mcpwarp app");
+
+    // Logging and the config come up before the event loop, so the Dock
+    // policy below can be set in time; `setup` takes the config from here.
+    let guard = logging::init(app.path().app_log_dir().ok().as_deref());
+    app.manage(guard);
+    tracing::info!(version = %app.package_info().version, "mcpwarp starting");
+    let launch = app.path().app_config_dir().map(|dir| {
+        let path = dir.join("config.json");
+        tracing::info!(path = %path.display(), "config");
+        let loaded = state::load_launch_config(&path);
+        (path, loaded)
+    });
+    // macOS applies the activation policy at launch, before `setup` runs;
+    // setting it there would flash the Dock icon.
+    #[cfg(target_os = "macos")]
+    let app = {
+        let mut app = app;
+        if let Ok((_, (cfg, ..))) = &launch
+            && tray::presence(cfg, tray::TRAY_ONLY_SUPPORTED).tray_only
+        {
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+        }
+        app
+    };
+    app.manage(Launch(Mutex::new(Some(launch))));
 
     app.run(|app, event| match event {
         RunEvent::ExitRequested { api, .. } => {

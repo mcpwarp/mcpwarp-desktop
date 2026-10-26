@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -116,9 +116,18 @@ impl Tail {
 /// child binds it a moment later; another program taking it in between is
 /// rare and shows as the child failing to listen.
 pub(crate) fn free_port() -> io::Result<u16> {
-    Ok(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
-        .local_addr()?
-        .port())
+    bind_briefly((Ipv4Addr::LOCALHOST, 0))
+}
+
+/// Binds `addr` and closes it again with no spawn in between
+/// ([`stdio_bridge::FORK_LOCK`]): a server we start at that instant would
+/// otherwise keep the socket, and with it the port, open.
+fn bind_briefly(addr: impl ToSocketAddrs) -> io::Result<u16> {
+    let _no_fork = stdio_bridge::FORK_LOCK
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let l = std::net::TcpListener::bind(addr)?;
+    l.local_addr().map(|a| a.port())
 }
 
 /// [`free_port`], skipping one [`port_taken`] says is in use after all.
@@ -137,8 +146,7 @@ pub(crate) async fn pick_port() -> io::Result<u16> {
 /// isn't enough: std sets `SO_REUSEADDR`, which on macOS lets it succeed
 /// next to a socket on `0.0.0.0` or `[::]` (Node's default).
 pub(crate) async fn port_taken(port: u16) -> bool {
-    listening_on(port).await.is_some()
-        || std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_err()
+    listening_on(port).await.is_some() || bind_briefly((Ipv4Addr::UNSPECIFIED, port)).is_err()
 }
 
 /// The port a line of output says the program serves on, if one does:
@@ -384,10 +392,21 @@ mod tests {
     /// would succeed next to it on macOS (`SO_REUSEADDR`); this must not.
     #[tokio::test]
     async fn a_port_held_on_all_interfaces_is_taken() {
-        let held = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let held = {
+            let _no_fork = stdio_bridge::FORK_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap()
+        };
         let p = held.local_addr().unwrap().port();
         assert!(port_taken(p).await);
         drop(held);
+        // A child forked while it was open has exec'd, closing its copy.
+        drop(
+            stdio_bridge::FORK_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         assert!(!port_taken(p).await);
     }
 

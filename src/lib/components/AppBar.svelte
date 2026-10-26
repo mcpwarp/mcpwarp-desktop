@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { DOCS_URL } from "$lib/docs";
   import { app } from "$lib/state.svelte";
   import { LABELS, appStatus } from "$lib/words";
 
@@ -58,6 +59,9 @@
       {/if}
       <button class="btn" type="button" title={app.dashboardUrl} onclick={() => app.openTarget("dashboard")}>
         {LABELS.dashboard} <span aria-hidden="true">↗</span>
+      </button>
+      <button class="btn" type="button" title={DOCS_URL} onclick={() => app.open(DOCS_URL)}>
+        {LABELS.docs} <span aria-hidden="true">↗</span>
       </button>
       <button class="btn" type="button" onclick={onsettings}>
         <svg

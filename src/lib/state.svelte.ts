@@ -11,6 +11,7 @@ import {
   type Features,
   type KeepAwakeView,
   type LogLine,
+  type PresenceView,
   type ServerView,
   type SettingsView,
   type TunnelState,
@@ -44,6 +45,12 @@ class AppStore {
   /** Messages that stay until dismissed (e.g. the config couldn't be read). */
   banners = $state<string[]>([]);
   keepAwake = $state<KeepAwakeView>({ enabled: false, held: false });
+  presence = $state<PresenceView>({
+    icon: true,
+    tray_only: false,
+    tray_only_supported: false,
+    platform: "macos",
+  });
   features = $state<Features>({ dev_custom_command: false, runtimes: false });
   /** The client last picked in the Connect popover; this session only. */
   connectClient = $state<ConnectClient>("claude");
@@ -84,6 +91,7 @@ class AppStore {
     this.servers = snap.servers;
     this.#setTunnel(snap.tunnel);
     this.keepAwake = snap.keep_awake;
+    this.presence = snap.presence;
     this.features = snap.features;
     for (const n of snap.notices) this.#addBanner(n);
   }
@@ -239,6 +247,12 @@ class AppStore {
   async setKeepAwake(enabled: boolean) {
     await this.attempt(async () => {
       this.keepAwake = await api.keepAwakeSet(enabled);
+    });
+  }
+
+  async setPresence(edit: { icon?: boolean; trayOnly?: boolean }) {
+    await this.attempt(async () => {
+      this.presence = await api.presenceSet(edit);
     });
   }
 

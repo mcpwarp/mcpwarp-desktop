@@ -3,6 +3,7 @@
   import { api, errorText, type RuntimesStatus, type UrlEdit, type UrlSet } from "$lib/api";
   import { runtimesLine } from "$lib/runtimes";
   import { app } from "$lib/state.svelte";
+  import { LABELS, presenceLabels } from "$lib/words";
   import Sheet from "./Sheet.svelte";
 
   let { onclose }: { onclose: () => void } = $props();
@@ -12,6 +13,10 @@
   let confirmAwake = $state(false);
   let savingAwake = $state(false);
   let awakeInput: HTMLInputElement | undefined = $state();
+  let savingPresence = $state(false);
+  let iconInput: HTMLInputElement | undefined = $state();
+  let trayOnlyInput: HTMLInputElement | undefined = $state();
+  const words = $derived(presenceLabels(app.presence.platform));
 
   const initial: UrlSet = {
     auth_url: app.settings?.auth_url ?? "",
@@ -83,6 +88,21 @@
     if (awakeInput) awakeInput.checked = app.keepAwake.enabled;
   }
 
+  async function setPresence(edit: { icon?: boolean; trayOnly?: boolean }) {
+    savingPresence = true;
+    await app.setPresence(edit);
+    savingPresence = false;
+    // As with keep-awake: a refused change leaves the value as it was.
+    if (iconInput) iconInput.checked = app.presence.icon;
+    if (trayOnlyInput) trayOnlyInput.checked = app.presence.tray_only;
+  }
+
+  // Not `disabled` while saving, which would drop keyboard focus to the
+  // page: a click then just doesn't flip the switch.
+  function holdWhileSaving(e: MouseEvent) {
+    if (savingPresence) e.preventDefault();
+  }
+
   async function applyUrls(next: UrlSet | null) {
     savingUrls = true;
     urlMessage = null;
@@ -121,7 +141,7 @@
       <label class="line toggle">
         <span>
           Launch at login
-          <span class="hint block">mcpwarp starts in the menu bar and brings your servers online.</span>
+          <span class="hint block">{app.presence.icon ? words.launchHint : words.launchHintNoIcon}</span>
         </span>
         <input
           type="checkbox"
@@ -132,6 +152,48 @@
         />
       </label>
       {#if launchError}<p class="error-text">{launchError}</p>{/if}
+      <label class="line toggle">
+        <span>
+          {words.icon}
+          <span class="hint block">{app.presence.tray_only ? words.iconLocked : words.iconHint}</span>
+        </span>
+        <input
+          type="checkbox"
+          role="switch"
+          checked={app.presence.icon}
+          bind:this={iconInput}
+          disabled={app.presence.tray_only}
+          aria-disabled={savingPresence}
+          onclick={holdWhileSaving}
+          onchange={(e) => setPresence({ icon: e.currentTarget.checked })}
+        />
+      </label>
+      {#if app.presence.platform !== "macos" && !app.presence.icon}
+        <!-- No tray icon off macOS means no tray Quit. -->
+        <div class="line">
+          <span class="hint">{LABELS.quitHint}</span>
+          <button class="btn quiet" type="button" onclick={() => app.attempt(() => api.appQuit())}>
+            {LABELS.quit}
+          </button>
+        </div>
+      {/if}
+      {#if app.presence.tray_only_supported}
+        <label class="line toggle">
+          <span>
+            {words.trayOnly}
+            <span class="hint block">{words.trayOnlyHint}</span>
+          </span>
+          <input
+            type="checkbox"
+            role="switch"
+            checked={app.presence.tray_only}
+            bind:this={trayOnlyInput}
+            aria-disabled={savingPresence}
+            onclick={holdWhileSaving}
+            onchange={(e) => setPresence({ trayOnly: e.currentTarget.checked })}
+          />
+        </label>
+      {/if}
       <label class="line toggle">
         <span>
           Keep this computer awake
@@ -285,6 +347,10 @@
   }
   input[type="checkbox"][role="switch"]:checked::after {
     translate: 14px 0;
+  }
+  input[type="checkbox"][role="switch"]:disabled,
+  input[type="checkbox"][role="switch"][aria-disabled="true"] {
+    opacity: 0.5;
   }
   details {
     border-top: 1px solid var(--line);

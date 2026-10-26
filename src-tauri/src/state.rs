@@ -45,7 +45,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::awake::{Awake, should_hold};
 use crate::events::{self, AuthChanged, FlowOutcome};
-use crate::tray::Tray;
+use crate::tray::{self, PresenceView, TRAY_ONLY_SUPPORTED, Tray};
 
 const TOO_NEW: &str = "This settings file was made by a newer mcpwarp.";
 const KEEP_AWAKE_FAILED: &str = "Couldn't keep this computer awake on this system.";
@@ -77,6 +77,8 @@ pub struct AppState {
     servers_lock: tokio::sync::Mutex<()>,
     config_path: PathBuf,
     config: tokio::sync::Mutex<AppConfig>,
+    /// Serialises `set_presence`; see there.
+    presence_lock: tokio::sync::Mutex<()>,
     /// The config existed but couldn't be read, so saving would overwrite
     /// it with an empty one. Saves are refused until a restart.
     config_read_failed: bool,
@@ -100,6 +102,7 @@ pub struct AppSnapshot {
     pub servers: Vec<ServerView>,
     pub notices: Vec<String>,
     pub keep_awake: KeepAwakeView,
+    pub presence: PresenceView,
     pub features: Features,
 }
 
@@ -180,17 +183,19 @@ fn env_overrides() -> Vec<&'static str> {
 }
 
 impl AppState {
-    /// Loads the config and builds the first runtime. Must run inside the
-    /// async runtime. Credentials are loaded later (see [`Self::boot`]) so
-    /// a keychain prompt cannot block window creation.
+    /// Builds the first runtime from the config [`load_launch_config`]
+    /// read. Must run inside the async runtime. Credentials are loaded
+    /// later (see [`Self::boot`]) so a keychain prompt cannot block window
+    /// creation.
     pub fn new(
         app: &AppHandle,
         config_path: PathBuf,
+        loaded: LoadedConfig,
         data_dir: PathBuf,
         cache_dir: PathBuf,
         runtimes: Runtimes,
     ) -> Result<Self, String> {
-        let (config, notice, config_read_failed) = load_config(&config_path);
+        let (config, notice, config_read_failed) = loaded;
         let endpoints = effective_endpoints(config.endpoints.as_ref());
         let logs = LogBook::default();
         // Sweeps children a previous run left behind before any start.
@@ -225,6 +230,7 @@ impl AppState {
             servers_lock: tokio::sync::Mutex::new(()),
             config_path,
             config: tokio::sync::Mutex::new(config),
+            presence_lock: tokio::sync::Mutex::new(()),
             config_read_failed,
             device_flow: std::sync::Mutex::new(None),
             restart: tokio::sync::RwLock::new(()),
@@ -345,6 +351,7 @@ impl AppState {
         }
         let engine = rt.engine.snapshot();
         let keep_awake = self.keep_awake().await;
+        let presence = self.presence().await;
         let features = self.features().await;
         AppSnapshot {
             auth: rt.auth.status(),
@@ -352,6 +359,7 @@ impl AppState {
             servers: engine.servers,
             notices: std::mem::take(&mut *self.notices.lock().unwrap_or_else(|e| e.into_inner())),
             keep_awake,
+            presence,
             features,
         }
     }
@@ -494,6 +502,39 @@ impl AppState {
         }
         self.reconcile_keep_awake(app).await;
         Ok(self.keep_awake().await)
+    }
+
+    pub async fn presence(&self) -> PresenceView {
+        tray::presence(&*self.config.lock().await, TRAY_ONLY_SUPPORTED)
+    }
+
+    /// Saves the tray icon and tray-only switches and applies them. Calls
+    /// are serialised from save through apply, so overlapping ones can't
+    /// interleave and leave neither icon. Not under the config lock: the
+    /// tray calls wait for the main thread, which may itself be waiting
+    /// for that lock in `shutdown` (`RunEvent::Exit`).
+    pub async fn set_presence(
+        &self,
+        app: &AppHandle,
+        icon: Option<bool>,
+        tray_only: Option<bool>,
+    ) -> Result<PresenceView, String> {
+        if self.config_read_failed {
+            return Err(unread_config(&self.config_path));
+        }
+        let _serial = self.presence_lock.lock().await;
+        let view = {
+            let mut cfg = self.config.lock().await;
+            let mut next = cfg.clone();
+            tray::edit_presence(&mut next, icon, tray_only, TRAY_ONLY_SUPPORTED)
+                .map_err(str::to_owned)?;
+            commit(&mut cfg, next, async |c| self.save(c, "settings").await).await?;
+            tray::presence(&cfg, TRAY_ONLY_SUPPORTED)
+        };
+        if let Some(t) = app.try_state::<Tray>() {
+            t.apply_presence(app, view);
+        }
+        Ok(view)
     }
 
     /// Holds or releases the keep-awake assertion per [`should_hold`].
@@ -814,11 +855,36 @@ fn write_config(path: &Path, cfg: &AppConfig, read_failed: bool, what: &str) -> 
     })
 }
 
+/// Replaces `cfg` with `next` only once `save` has written it.
+async fn commit(
+    cfg: &mut AppConfig,
+    next: AppConfig,
+    save: impl AsyncFnOnce(&AppConfig) -> Result<(), String>,
+) -> Result<(), String> {
+    if next != *cfg {
+        save(&next).await?;
+        *cfg = next;
+    }
+    Ok(())
+}
+
 fn unread_config(path: &Path) -> String {
     format!(
         "mcpwarp couldn't read its saved servers, so it won't overwrite them. Fix or move {}, then restart mcpwarp.",
         path.display()
     )
+}
+
+/// The config, a notice for the UI, and whether the file couldn't be read
+/// (see [`load_config`]).
+pub type LoadedConfig = (AppConfig, Option<String>, bool);
+
+/// Read once, before the event loop starts: macOS applies the Dock policy
+/// at launch, before `setup` runs. [`AppState::new`] takes the result.
+pub fn load_launch_config(path: &Path) -> LoadedConfig {
+    let (mut config, notice, read_failed) = load_config(path);
+    tray::normalise_presence(&mut config, TRAY_ONLY_SUPPORTED);
+    (config, notice, read_failed)
 }
 
 /// A missing file is an empty config. One that is not valid JSON is moved
@@ -1115,6 +1181,30 @@ mod tests {
         assert!(err.contains(&path.display().to_string()));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn a_failed_save_changes_nothing() {
+        let mut cfg = AppConfig::default();
+        let mut next = cfg.clone();
+        crate::tray::edit_presence(&mut next, None, Some(true), true).unwrap();
+        let err = tauri::async_runtime::block_on(commit(&mut cfg, next.clone(), async |_| {
+            Err("disk full".to_owned())
+        }));
+        assert_eq!(err, Err("disk full".to_owned()));
+        assert_eq!(cfg, AppConfig::default());
+        let mut saved = None;
+        tauri::async_runtime::block_on(commit(&mut cfg, next.clone(), async |c| {
+            saved = Some(c.clone());
+            Ok(())
+        }))
+        .unwrap();
+        assert_eq!((cfg.clone(), saved), (next.clone(), Some(next)));
+        // Nothing changed: nothing written.
+        tauri::async_runtime::block_on(commit(&mut cfg.clone(), cfg, async |_| {
+            panic!("saved an unchanged config")
+        }))
+        .unwrap();
     }
 
     #[test]

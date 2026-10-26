@@ -6,6 +6,7 @@ import {
   clock,
   exitWords,
   formatCode,
+  presenceLabels,
   runsAs,
   serverStatus,
   tunnelStatus,
@@ -301,6 +302,18 @@ describe("app bar", () => {
     expect(LABELS.stopAllHint).toBe(
       "Your servers go offline for every app right away. You stay signed in, and nothing is deleted.",
     );
+  });
+
+  it("words the tray per platform", () => {
+    expect(LABELS.quit).toBe("Quit mcpwarp");
+    expect(presenceLabels("macos").icon).toBe("Show in menu bar");
+    expect(presenceLabels("macos").trayOnly).toBe("Hide from Dock — live in the menu bar");
+    for (const p of ["windows", "linux"] as const) {
+      expect(presenceLabels(p).icon).toBe("Show in system tray");
+      expect(presenceLabels(p).trayOnly).toBe("Hide from taskbar — live in the system tray");
+      expect(presenceLabels(p).launchHintNoIcon).toMatch(/minimized in the taskbar/);
+      expect(Object.values(presenceLabels(p)).join(" ")).not.toMatch(/menu bar|Dock/);
+    }
   });
 });
 

@@ -2561,6 +2561,7 @@ dependencies = [
  "mcpwarp-core",
  "serde",
  "serde_json",
+ "stdio-bridge",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",

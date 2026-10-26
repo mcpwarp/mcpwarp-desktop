@@ -6,6 +6,7 @@
   import { LABELS, serverStatus } from "$lib/words";
   import CopyButton from "./CopyButton.svelte";
   import ConnectPopover from "./ConnectPopover.svelte";
+  import Tooltip from "./Tooltip.svelte";
   import { tick } from "svelte";
 
   let {
@@ -115,6 +116,12 @@
     }, 200);
   }
 
+  // The popover goes with its button (asking to remove, or the address
+  // going away), so it can't come back by itself. Focus is left alone.
+  $effect(() => {
+    if (confirming || !publicUrl) connectOpen = false;
+  });
+
   // Esc leaves focus in the popover; hand it back to the button.
   function closeConnect() {
     const inside = connectAnchor?.contains(document.activeElement);
@@ -123,11 +130,67 @@
   }
 </script>
 
+{#snippet icon(d: string)}
+  <svg
+    viewBox="0 0 24 24"
+    width="16"
+    height="16"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.75"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >
+    <path {d} />
+  </svg>
+{/snippet}
+
 <li class="row" class:paused={!server.enabled}>
   <div class="head">
     <span class="dot {status.tone}" aria-hidden="true"></span>
     <h3 class="name" title={server.name}>{server.name}</h3>
     {#if !confirming}<span class="word {status.tone}">{status.word}</span>{/if}
+    {#if publicUrl && !confirming}
+      <div class="anchor" bind:this={connectAnchor}>
+        <button
+          class="btn help"
+          type="button"
+          aria-label="{LABELS.addToAppHelp}: {server.name}"
+          aria-expanded={connectOpen}
+          aria-haspopup="dialog"
+          aria-controls={connectOpen ? `${uid}-use` : undefined}
+          title={LABELS.addToAppHelp}
+          bind:this={connectBtn}
+          onclick={(e) => {
+            // A click from Enter or Space has no pointer detail.
+            connectByKeyboard = e.detail === 0;
+            connectOpen = !connectOpen;
+          }}
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+            <path
+              d="M5.8 6a2.2 2.2 0 1 1 3.1 2c-.5.2-.9.7-.9 1.3v.6"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <circle cx="8" cy="12.4" r="0.95" fill="currentColor" />
+          </svg>
+        </button>
+        {#if connectOpen}
+          <ConnectPopover
+            url={publicUrl}
+            id="{uid}-use"
+            anchor={connectAnchor}
+            focusFirst={connectByKeyboard}
+            onclose={closeConnect}
+          />
+        {/if}
+      </div>
+    {/if}
   </div>
 
   <div class="actions">
@@ -149,38 +212,64 @@
         >
       </div>
     {:else}
-      <button
-        class="btn small quiet"
-        type="button"
-        aria-label="{server.enabled ? 'Pause' : 'Resume'} {server.name}"
-        disabled={busy}
-        onclick={toggle}
-      >
-        {server.enabled ? "Pause" : "Resume"}
-      </button>
-      <button
-        class="btn small quiet"
-        type="button"
-        aria-label="Logs for {server.name}"
-        onclick={(e) => onlogs(server.name, e.currentTarget)}>Logs</button
-      >
+      <Tooltip text={server.enabled ? "Pause" : "Resume"}>
+        {#snippet children()}
+          <button
+            class="btn quiet icon {server.enabled ? 'pause' : 'resume'}"
+            type="button"
+            aria-label="{server.enabled ? 'Pause' : 'Resume'} {server.name}"
+            disabled={busy}
+            onclick={toggle}
+          >
+            {@render icon(
+              server.enabled
+                ? "M7 6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1zM13 6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1z"
+                : "M7 5.2v13.6a1 1 0 0 0 1.52.85l10.9-6.8a1 1 0 0 0 0-1.7L8.52 4.35A1 1 0 0 0 7 5.2z",
+            )}
+          </button>
+        {/snippet}
+      </Tooltip>
+      <Tooltip text="Logs">
+        {#snippet children()}
+          <button
+            class="btn quiet icon"
+            type="button"
+            aria-label="Logs for {server.name}"
+            onclick={(e) => onlogs(server.name, e.currentTarget)}
+          >
+            {@render icon("M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M9 13h6M9 17h6")}
+          </button>
+        {/snippet}
+      </Tooltip>
       {#if hasSettings}
-        <button
-          class="btn small quiet"
-          type="button"
-          aria-label="Settings for {server.name}"
-          disabled={busy}
-          onclick={() => onsettings(server.name)}>Settings</button
-        >
+        <Tooltip text="Settings">
+          {#snippet children()}
+            <button
+              class="btn quiet icon"
+              type="button"
+              aria-label="Settings for {server.name}"
+              disabled={busy}
+              onclick={() => onsettings(server.name)}
+            >
+              {@render icon("M4 7h9M17 7h3M4 17h3M11 17h9M17 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM11 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0z")}
+            </button>
+          {/snippet}
+        </Tooltip>
       {/if}
-      <button
-        class="btn small quiet"
-        type="button"
-        aria-label="Remove {server.name}"
-        disabled={busy}
-        bind:this={removeBtn}
-        onclick={() => (confirming = true)}>Remove</button
-      >
+      <Tooltip text="Remove">
+        {#snippet children()}
+          <button
+            class="btn quiet icon remove"
+            type="button"
+            aria-label="Remove {server.name}"
+            disabled={busy}
+            bind:this={removeBtn}
+            onclick={() => (confirming = true)}
+          >
+            {@render icon("M4 7h16M9 7V4h6v3M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M10 11v6M14 11v6")}
+          </button>
+        {/snippet}
+      </Tooltip>
     {/if}
   </div>
 
@@ -191,44 +280,6 @@
       <div class="pill">
         <span class="url mono selectable" title={publicUrl}>{publicUrl}</span>
         <CopyButton text={publicUrl} />
-      </div>
-      <div class="anchor" bind:this={connectAnchor}>
-        <button
-          class="btn help"
-          type="button"
-          aria-label="{LABELS.addToAppHelp}: {server.name}"
-          aria-expanded={connectOpen}
-          aria-haspopup="dialog"
-          aria-controls={connectOpen ? `${uid}-use` : undefined}
-          title={LABELS.addToAppHelp}
-          bind:this={connectBtn}
-          onclick={(e) => {
-            // A click from Enter or Space has no pointer detail.
-            connectByKeyboard = e.detail === 0;
-            connectOpen = !connectOpen;
-          }}
-        >
-          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-            <path
-              d="M5.8 6a2.2 2.2 0 1 1 3.1 2c-.5.2-.9.7-.9 1.3v.6"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-            <circle cx="8" cy="12.4" r="0.95" fill="currentColor" />
-          </svg>
-        </button>
-        {#if connectOpen}
-          <ConnectPopover
-            url={publicUrl}
-            id="{uid}-use"
-            anchor={connectAnchor}
-            focusFirst={connectByKeyboard}
-            onclose={closeConnect}
-          />
-        {/if}
       </div>
     {:else}
       <span class="pill empty mono">{server.enabled ? "public address appears once online" : "paused, no public address"}</span>
@@ -279,7 +330,9 @@
   .detail {
     grid-column: 1 / -1;
   }
+  /* Holds the connect popover, so it opens from the row's left edge and stays in the window. */
   .head {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 9px;
@@ -436,27 +489,48 @@
     display: flex;
     align-items: center;
     justify-content: flex-end;
-    gap: 4px;
+    gap: 2px;
     min-width: 0;
   }
+  /* Amber is darkened toward the ink so the icon keeps 3:1 against the light surface. */
+  .btn.pause {
+    color: color-mix(in srgb, var(--busy) 85%, var(--ink));
+  }
+  .btn.pause:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--busy) 14%, transparent);
+  }
+  .btn.resume {
+    color: var(--ok);
+  }
+  .btn.resume:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--ok) 14%, transparent);
+  }
+  /* Calm at rest; only says "destructive" once pointed at. */
+  .btn.remove:hover:not(:disabled) {
+    color: var(--bad);
+    background: var(--bad-soft);
+  }
   .anchor {
-    position: relative;
     flex: none;
     display: flex;
-    margin-left: 8px;
+  }
+  .anchor :global(.pop) {
+    left: 0;
+    right: auto;
   }
   .help {
-    width: 28px;
-    height: 28px;
+    width: 22px;
+    height: 22px;
     padding: 0;
     border-radius: 50%;
     border-color: var(--line-strong);
     background: var(--paper);
-    color: var(--ink-2);
+    color: var(--ink);
   }
-  .route .help:hover:not(:disabled),
-  .route .help[aria-expanded="true"] {
+  .head .help:hover:not(:disabled),
+  .head .help[aria-expanded="true"] {
     background: var(--sunken);
+    border-color: var(--muted);
   }
   .help:focus-visible {
     border-color: var(--line-strong);

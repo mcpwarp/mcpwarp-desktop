@@ -529,11 +529,7 @@ async fn refresh_server_error_is_transient() {
 
 #[tokio::test]
 async fn unreachable_issuer_is_transient() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = crate::processes::web::free_port().unwrap();
     let mgr = AuthManager::with_http(
         AuthConfig {
             issuer: format!("http://127.0.0.1:{port}/realms/x"),

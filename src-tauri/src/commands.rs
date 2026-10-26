@@ -28,6 +28,7 @@ use crate::runtimes::RuntimesStatus;
 use crate::state::{
     AppSnapshot, AppState, Features, KeepAwakeView, SettingsView, UrlEdit, emit_flow,
 };
+use crate::tray::PresenceView;
 
 type Res<T> = Result<T, String>;
 
@@ -874,6 +875,26 @@ pub async fn keep_awake_set(
     state.set_keep_awake(&app, enabled).await
 }
 
+/// The tray's Quit, for when there is no tray icon to quit from.
+#[tauri::command]
+pub fn app_quit(app: AppHandle) {
+    crate::quit(&app);
+}
+
+/// Saves "Show in menu bar / system tray" and "tray only" (a field left
+/// out keeps its value) and applies them at once. Hiding the icon while
+/// tray only is on is refused.
+#[tauri::command]
+pub async fn presence_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    icon: Option<bool>,
+    tray_only: Option<bool>,
+) -> Res<PresenceView> {
+    let _guard = state.guard().await;
+    state.set_presence(&app, icon, tray_only).await
+}
+
 fn validate_urls(u: UrlEdit) -> Res<UrlEdit> {
     fn check(label: &str, v: Option<String>, schemes: &[&str]) -> Res<Option<String>> {
         let Some(v) = v else { return Ok(None) };
@@ -919,7 +940,17 @@ pub fn copy_to_clipboard(app: AppHandle, text: String) -> Res<()> {
 
 #[tauri::command]
 pub fn open_url(app: AppHandle, url: String) -> Res<()> {
-    let url = normalize::external_url(&url)?;
+    open_external(&app, &url)
+}
+
+/// Also used by the tray's Dashboard and Docs. The opener spawns `open`
+/// (`xdg-open` on Linux), so it holds [`stdio_bridge::FORK_LOCK`] like
+/// every spawn: a port being picked for a server never ends up in it.
+pub fn open_external(app: &AppHandle, url: &str) -> Res<()> {
+    let url = normalize::external_url(url)?;
+    let _fork = stdio_bridge::FORK_LOCK
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     app.opener()
         .open_url(url.as_str(), None::<&str>)
         .map_err(|e| {
