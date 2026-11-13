@@ -94,7 +94,7 @@ Where they live:
 
 | Name | Kind | Where | Used by |
 |---|---|---|---|
-| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | secrets | Settings → Environments → **`release`** → Environment secrets | `release.yml`, tag runs only |
+| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_KEY_P8` (or `APPLE_ID`, `APPLE_PASSWORD` instead of the API key) | secrets | Settings → Environments → **`release`** → Environment secrets | `release.yml`, tag runs only |
 
 Create the `release` environment with "Deployment branches and tags" set
 to **Selected**, rule: tag `v*`, so nothing but a version tag can read the
@@ -118,22 +118,31 @@ Developer Program membership):
 - `APPLE_SIGNING_IDENTITY`: the certificate's name as
   `security find-identity -v -p codesigning` prints it, e.g.
   `Developer ID Application: Example Ltd (TEAMID1234)`.
-- `APPLE_ID`: the Apple account email used for notarization.
-- `APPLE_PASSWORD`: an **app-specific password** for that account
-  (account.apple.com → Sign-In and Security → App-Specific Passwords), not
-  the account password.
 - `APPLE_TEAM_ID`: developer.apple.com → Account → Membership details →
   Team ID (also the part in parentheses in the identity).
 
-Tauri also notarizes with an App Store Connect API key (`APPLE_API_ISSUER`,
-`APPLE_API_KEY`, `APPLE_API_KEY_PATH`), which avoids a personal account's
-password. It is not wired into the workflow; adding it means writing the
-`.p8` to a file in the signing step and exporting those three instead.
+Notarization uses an **App Store Connect API key** (a team key, revocable,
+not tied to a personal password):
 
-### Unsigned until the secrets exist
+- `APPLE_API_ISSUER`: App Store Connect → Users and Access → Integrations →
+  App Store Connect API → Team Keys, the Issuer ID above the table.
+- `APPLE_API_KEY`: the key's Key ID in that table. Create the key with
+  **Developer** access.
+- `APPLE_API_KEY_P8`: the contents of the `AuthKey_<KeyID>.p8` file
+  (`gh secret set APPLE_API_KEY_P8 --env release < AuthKey_<KeyID>.p8`).
+  Apple lets you download it once; the signing step writes it to
+  `$RUNNER_TEMP` and exports `APPLE_API_KEY_PATH` for Tauri.
 
-Signing is not configured yet, and the workflow builds unsigned without
-the secrets. Not by tauri-action itself: the Tauri CLI reads the `APPLE_*`
+Fallback, used only when the three API key secrets are not all set:
+`APPLE_ID` (the Apple account email) and `APPLE_PASSWORD` (an
+**app-specific password**, account.apple.com → Sign-In and Security →
+App-Specific Passwords), with `APPLE_TEAM_ID`.
+
+### Unsigned without the secrets
+
+The secrets are set in `mcpwarp/mcpwarp-desktop`'s `release` environment,
+so tag runs sign and notarize. Without the secrets the workflow builds
+unsigned. Not by tauri-action itself: the Tauri CLI reads the `APPLE_*`
 variables with `var_os`, so a variable that is set but empty (what
 `${{ secrets.X }}` gives when X doesn't exist) counts as set, and Tauri
 would run `codesign -s ""` or try to notarize with empty credentials. So
@@ -141,8 +150,9 @@ the workflow never puts the secrets in `env:` directly; its "Signing
 secrets" step exports only the ones that are non-empty, and only when both
 `APPLE_CERTIFICATE` and `APPLE_SIGNING_IDENTITY` are there. Without them
 Tauri finds no identity and skips signing and notarization. With them but
-without all three of `APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`, the app is
-signed but not notarized (a warning in the log).
+without a complete notarization set (`APPLE_API_ISSUER`/`APPLE_API_KEY`/
+`APPLE_API_KEY_P8`, or `APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`), the app
+is signed but not notarized (a warning in the log).
 
 An unsigned macOS build opens only after the user allows it in System
 Settings → Privacy & Security; fine for testing, not for users.
@@ -162,8 +172,13 @@ out:
    (JIT), `uv` and `uvx`, hardened runtime and a secure timestamp.
 3. **`tauri build`** signs the main binary and the `.app` (whose seal covers
    the signed runtimes), builds the DMG.
-4. **Notarize** (Tauri, with `APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`)
-   and staple.
+4. **Notarize** (Tauri, with the App Store Connect API key, or
+   `APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`) and staple the `.app`.
+5. **Notarize the DMG** (workflow step "Notarize the DMG"): Tauri leaves
+   the DMG itself unnotarized, so Gatekeeper would reject the download
+   (`spctl -t open`: "Unnotarized Developer ID") even though the app inside
+   passes. The step submits it with `notarytool`, staples it, and replaces
+   the release asset tauri-action uploaded.
 
 ### Windows signing
 
