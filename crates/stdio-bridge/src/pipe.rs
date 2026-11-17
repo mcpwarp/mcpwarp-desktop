@@ -250,13 +250,18 @@ impl Refusal {
                 json!({"supported": supported}),
             ),
         };
-        let mut body = json!({"jsonrpc": "2.0",
-            "error": {"code": code, "message": message, "data": data}});
-        if let Some(id) = id {
-            body["id"] = id.clone();
-        }
-        json_response(StatusCode::BAD_REQUEST, &body)
+        refusal_response(id, json!({"code": code, "message": message, "data": data}))
     }
+}
+
+/// 400 with a JSON-RPC `error` answering client id `id`; a notification has
+/// none, and its body has no `id` member.
+fn refusal_response(id: Option<&Value>, error: Value) -> Response<Body> {
+    let mut body = json!({"jsonrpc": "2.0", "error": error});
+    if let Some(id) = id {
+        body["id"] = id.clone();
+    }
+    json_response(StatusCode::BAD_REQUEST, &body)
 }
 
 fn with_session(mut r: Response<Body>, sid: &str) -> Response<Body> {
@@ -437,7 +442,7 @@ pub(crate) fn plain(status: StatusCode, msg: &str) -> Response<Body> {
     r
 }
 
-/// An HTTP error whose body is a JSON-RPC error with no id.
+/// An HTTP error whose body is a JSON-RPC error with `"id": null`.
 fn rpc_error(status: StatusCode, code: i64, msg: &str) -> Response<Body> {
     json_response(
         status,
@@ -508,10 +513,7 @@ fn json_bytes_response(status: StatusCode, body: impl Into<Bytes>) -> Response<B
 
 /// 400 with a JSON-RPC error for `msg`, which the bridge refused itself.
 fn rpc_error_for(msg: &Value, code: i64, message: &str) -> Response<Body> {
-    json_response(
-        StatusCode::BAD_REQUEST,
-        &json!({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": code, "message": message}}),
-    )
+    refusal_response(msg.get("id"), json!({"code": code, "message": message}))
 }
 
 /// The value `Mcp-Name` carries: plain, or `=?base64?...?=` when the client

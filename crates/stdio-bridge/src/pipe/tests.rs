@@ -1239,6 +1239,18 @@ fn refused_legacy(id: impl Into<Value>) -> Value {
     )
 }
 
+/// The same refusal for a 2026 notification: no `id` member at all.
+fn expect_refused_legacy_notification(w: &Wire) {
+    let error = refused_legacy(0)["error"].clone();
+    expect(
+        w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        json!({"jsonrpc":"2.0","error":error}),
+    );
+    assert!(w.body.get("id").is_none(), "{w:?}");
+}
+
 async fn modern_stats(b: &Bridge) -> Value {
     let r = last(
         b.handle(post(&stateless(tool(900, "stats", json!({}))), None))
@@ -1788,6 +1800,35 @@ async fn a_late_probe_answer_upgrades_the_verdict() {
 }
 
 #[tokio::test]
+async fn a_late_v1_probe_answer_settles_v1_and_logs_the_verdict() {
+    let mut t = Scripted::raw(quick());
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
+    let probe = t.read().await;
+    let w = wire(task.await.unwrap()).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+
+    t.write(&discover_error(&probe["id"], -32601)).await;
+    for _ in 0..500 {
+        if is_settled_legacy(&t.b) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(is_settled_legacy(&t.b));
+    let w = wire(t.b.handle(post(&modern_call(2, "y"), None)).await).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
+    assert!(nothing_more(&mut t).await, "no second probe");
+    assert_eq!(
+        notes(&t.events),
+        [
+            "No answer from the server within 0.5 s; serving it as MCP v1 until it answers.",
+            "The server speaks MCP v1 (protocol 2025-11-25 and earlier).",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_late_upgrade_does_not_replay_requests_refused_while_legacy() {
     let mut t = Scripted::raw(quick());
     let refused: Vec<_> = (1..=2)
@@ -1879,11 +1920,14 @@ async fn a_late_modern_answer_after_a_successful_handshake_does_not_flip_the_ver
     let w = wire(t.b.handle(post(&modern_call(3, "z"), None)).await).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(3));
     assert!(nothing_more(&mut t).await, "no second probe");
-    let stays: Vec<_> = notes(&t.events)
-        .into_iter()
-        .filter(|n| n.contains("stays MCP v1"))
-        .collect();
-    assert_eq!(stays.len(), 1, "{stays:?}");
+    assert_eq!(
+        notes(&t.events),
+        [
+            "No answer from the server within 0.5 s; serving it as MCP v1 until it answers.",
+            "The server speaks MCP v1 (protocol 2025-11-25 and earlier).",
+            "The server said it speaks MCP v2 (protocol 2026-07-28) after an MCP v1 client had connected; it stays MCP v1 until it restarts.",
+        ]
+    );
 }
 
 #[tokio::test]
@@ -3500,11 +3544,14 @@ async fn a_held_answer_and_a_successful_initialize_stay_legacy_and_note_once() {
     // The answer came again: nothing more is said.
     t.write(&discover_result(&first, &["2026-07-28"])).await;
     barrier(&mut t).await;
-    let stays: Vec<_> = notes(&t.events)
-        .into_iter()
-        .filter(|n| n.contains("stays MCP v1"))
-        .collect();
-    assert_eq!(stays.len(), 1, "{stays:?}");
+    assert_eq!(
+        notes(&t.events),
+        [
+            "No answer from the server within 0.4 s; serving it as MCP v1 until it answers.",
+            "The server speaks MCP v1 (protocol 2025-11-25 and earlier).",
+            "The server said it speaks MCP v2 (protocol 2026-07-28) after an MCP v1 client had connected; it stays MCP v1 until it restarts.",
+        ]
+    );
 }
 
 #[tokio::test]
@@ -3921,12 +3968,7 @@ async fn a_v1_bridge_writes_no_2026_traffic_and_asks_nothing_more() {
     let note = json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed",
         "params":{"_meta":envelope()}});
     let w = post_wire(&t.b, &note).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_legacy(Value::Null),
-    );
+    expect_refused_legacy_notification(&w);
     assert!(nothing_more(&mut t).await, "nothing reached the child");
 
     let b = t.b.clone();
@@ -3957,12 +3999,7 @@ async fn a_v1_bridge_refuses_a_2026_notification() {
     let note = json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed",
         "params":{"_meta":envelope()}});
     let w = post_wire(&b, &note).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_legacy(Value::Null),
-    );
+    expect_refused_legacy_notification(&w);
     let sid = init(&b, "legacy-client").await;
     let s = stats(&b, &sid).await;
     assert_eq!(
@@ -3974,6 +4011,19 @@ async fn a_v1_bridge_refuses_a_2026_notification() {
             "tools/call"
         ]
     );
+}
+
+#[tokio::test]
+async fn a_v1_bridge_answers_an_enveloped_message_with_a_null_id_as_an_invalid_request() {
+    let mut t = Scripted::v1(patient()).await;
+    let w = post_wire(&t.b, &stateless(rpc(Value::Null, "tools/list", json!({})))).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}),
+    );
+    assert!(nothing_more(&mut t).await, "nothing reached the child");
 }
 
 #[tokio::test]
@@ -4418,12 +4468,7 @@ async fn a_2026_notification_waits_for_the_probe() {
 async fn a_2026_notification_after_a_legacy_verdict_is_refused_and_not_written() {
     let mut t = Scripted::v1(patient()).await;
     let w = post_wire(&t.b, &modern_note("notifications/roots/list_changed")).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_legacy(Value::Null),
-    );
+    expect_refused_legacy_notification(&w);
     assert!(nothing_more(&mut t).await, "nothing reached the child");
 }
 
@@ -4437,12 +4482,7 @@ async fn a_2026_notification_is_refused_when_the_probe_times_out() {
     });
     assert_eq!(t.read().await["method"], "server/discover");
     let w = wire(task.await.unwrap()).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_legacy(Value::Null),
-    );
+    expect_refused_legacy_notification(&w);
     assert!(
         nothing_more(&mut t).await,
         "the notification was not written"

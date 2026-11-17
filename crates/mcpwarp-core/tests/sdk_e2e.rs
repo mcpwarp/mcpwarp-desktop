@@ -1132,7 +1132,7 @@ fn check(case: &Case) -> Vec<String> {
                 "No answer from the server within {} s; serving it as MCP v1 until it answers.",
                 LATE_PROBE_TIMEOUT.as_secs_f64()
             );
-            let then = if case.server == Server::Ts2 {
+            let tails: &[&[&str]] = if case.server == Server::Ts2 {
                 // TS v2 answers the probe and serves the `initialize` as 2025.
                 c.that(
                     first.worked() && first.version().is_some_and(|v| v.starts_with("2025")),
@@ -1142,9 +1142,12 @@ fn check(case: &Case) -> Vec<String> {
                 c.that(case.client_discovers() == 0, || {
                     "a client discover reached a 2025 child".into()
                 });
-                &[
+                // Whichever of the two replies it writes first, the
+                // `initialize` settles MCP v1 and the probe's answer stays.
+                &[&[
+                    "The server speaks MCP v1 (protocol 2025-11-25 and earlier).",
                     "The server said it speaks MCP v2 (protocol 2026-07-28) after an MCP v1 client had connected; it stays MCP v1 until it restarts.",
-                ][..]
+                ]]
             } else {
                 // Python 2.x was pinned by the probe and refuses the `initialize`
                 // itself; the bridge passes that on.
@@ -1164,17 +1167,16 @@ fn check(case: &Case) -> Vec<String> {
                 // Which of the probe's answer and the `initialize` error Python
                 // writes first is its own; either gives MCP v2, noted differently.
                 &[
-                    "The server answered late; it speaks MCP v2 (protocol 2026-07-28).",
-                    "The server speaks MCP v2 (protocol 2026-07-28).",
-                ][..]
+                    &["The server answered late; it speaks MCP v2 (protocol 2026-07-28)."],
+                    &["The server speaks MCP v2 (protocol 2026-07-28)."],
+                ]
             };
             c.that(case.bridge_probes() == 1, || {
                 format!("bridge probes {}", case.bridge_probes())
             });
             c.that(
-                case.notes.len() == 2
-                    && case.notes[0] == timed_out
-                    && then.contains(&case.notes[1].as_str()),
+                case.notes.first() == Some(&timed_out)
+                    && tails.iter().any(|tail| case.notes[1..] == **tail),
                 || format!("notes {:?}", case.notes),
             );
         }

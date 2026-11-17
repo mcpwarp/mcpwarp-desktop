@@ -579,14 +579,14 @@ fn section_responses() -> Vec<Entry> {
             "a_child_that_answers_the_probe_twice_modern_then_legacy_while_initialize_is_in_flight",
             held(M26),
             resp(PROBE_ID, Verdict::Legacy),
-            vec![],
+            vec![said(Verdict::Legacy)],
             legacy(),
         ),
         init_row(
             "silent_probe_answered_legacy_while_initialize_is_in_flight",
             silent(),
             resp(PROBE_ID, Verdict::Legacy),
-            vec![],
+            vec![said(Verdict::Legacy)],
             legacy(),
         ),
         row(
@@ -607,7 +607,7 @@ fn section_responses() -> Vec<Entry> {
             "silent_probe_answered_legacy_late_settles_legacy",
             silent(),
             resp(PROBE_ID, Verdict::Legacy),
-            vec![],
+            vec![said(Verdict::Legacy)],
             legacy(),
         ),
         init_row(
@@ -635,7 +635,7 @@ fn section_responses() -> Vec<Entry> {
             "closed_a_child_that_answers_the_probe_twice_modern_then_legacy_settles_legacy",
             held(M26),
             resp(PROBE_ID, Verdict::Legacy),
-            vec![],
+            vec![said(Verdict::Legacy)],
             legacy(),
         ),
         row(
@@ -751,14 +751,14 @@ fn section_init() -> Vec<Entry> {
             "success_settles_a_silent_child_legacy_and_remembers_the_probe",
             silent(),
             accepted(),
-            vec![],
+            vec![said(Verdict::Legacy)],
             legacy_unanswered(),
         ),
         row(
             "reply_with_both_settles_a_silent_child_legacy",
             silent(),
             error_and_result(rej_modern()),
-            vec![],
+            vec![said(Verdict::Legacy)],
             legacy_unanswered(),
         ),
         // ... a rejection naming only 2026 versions shows it speaks MCP v2.
@@ -835,17 +835,17 @@ fn section_init() -> Vec<Entry> {
         ),
         // A held modern answer.
         row(
-            "success_after_a_held_answer_stays_legacy_with_one_note",
+            "success_after_a_held_answer_stays_legacy_noting_the_verdict_then_the_answer",
             held(M26),
             accepted(),
-            vec![stays_legacy(M26)],
+            vec![said(Verdict::Legacy), stays_legacy(M26)],
             legacy(),
         ),
         row(
             "reply_with_both_after_a_held_answer_stays_legacy",
             held(M26),
             error_and_result(rej_bare()),
-            vec![stays_legacy(M26)],
+            vec![said(Verdict::Legacy), stays_legacy(M26)],
             legacy(),
         ),
         row(
@@ -985,13 +985,13 @@ fn section_traces() -> Vec<Entry> {
     );
 
     let held_then_success = trace(
-        "held_answer_then_successful_initialize_stays_legacy_and_notes_once",
+        "held_answer_then_successful_initialize_stays_legacy_noting_the_verdict_then_the_answer",
         asking(),
         vec![
             go(deadline(), timeout_fx()),
             go_init(resp(PROBE_ID, modern_v(M26)), vec![]),
             go_init(NeedVerdict, vec![Answer(Verdict::Legacy)]),
-            go(accepted(), vec![stays_legacy(M26)]),
+            go(accepted(), vec![said(Verdict::Legacy), stays_legacy(M26)]),
             go(resp(PROBE_ID, modern_v(M26)), vec![EraEffect::NotAProbe]),
             go(NeedVerdict, vec![Answer(Verdict::Legacy)]),
         ],
@@ -1011,11 +1011,11 @@ fn section_traces() -> Vec<Entry> {
     );
 
     let success_then_late = trace(
-        "successful_initialize_then_late_modern_answer_notes_once",
+        "successful_initialize_then_late_modern_answer_notes_the_verdict_then_the_answer",
         asking(),
         vec![
             go(deadline(), timeout_fx()),
-            go(accepted(), vec![]),
+            go(accepted(), vec![said(Verdict::Legacy)]),
             go(resp(PROBE_ID, modern_v(M26)), vec![stays_legacy(M26)]),
             go(resp(PROBE_ID, modern_v(M26)), vec![EraEffect::NotAProbe]),
             go(NeedVerdict, vec![Answer(Verdict::Legacy)]),

@@ -276,7 +276,7 @@ fn response(probe: &mut Probe, id: u64, verdict: Verdict, ctx: &EraCtx) -> Vec<E
             }
             Verdict::Legacy => {
                 settle(probe, Verdict::Legacy, false);
-                Vec::new()
+                vec![EraEffect::Note(EraNote::Verdict(Verdict::Legacy))]
             }
         },
         Probe::Settled {
@@ -320,20 +320,16 @@ fn init_reply(probe: &mut Probe, error: Option<&Value>, ok: bool) -> Vec<EraEffe
     let Probe::Silent { held } = probe.clone() else {
         return Vec::new();
     };
-    if ok {
-        return match held {
-            Some(supported) => {
-                settle(probe, Verdict::Legacy, false);
-                vec![EraEffect::Note(EraNote::StaysLegacy { supported })]
-            }
-            None => {
-                settle(probe, Verdict::Legacy, true);
-                Vec::new()
-            }
-        };
-    }
     // Without a held answer the probe has not answered, late or not.
     let answered = held.is_some();
+    if ok {
+        let mut fx = vec![EraEffect::Note(EraNote::Verdict(Verdict::Legacy))];
+        if let Some(supported) = held {
+            fx.push(EraEffect::Note(EraNote::StaysLegacy { supported }));
+        }
+        settle(probe, Verdict::Legacy, !answered);
+        return fx;
+    }
     let supported = match (error.and_then(rejection_versions), held) {
         (Some(named), _) => named,
         (None, Some(held)) => held,
