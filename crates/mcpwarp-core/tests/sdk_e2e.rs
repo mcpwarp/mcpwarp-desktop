@@ -404,6 +404,7 @@ struct Tapped {
     at_ms: u64,
     method: String,
     bridge: bool,
+    enveloped: bool,
 }
 
 struct Case {
@@ -455,6 +456,20 @@ impl Case {
             .count()
     }
 
+    /// `notifications/cancelled` lines on the child's stdin as
+    /// (from the bridge with its 2026 metadata, without any metadata).
+    fn cancellations(&self) -> (usize, usize) {
+        let cancelled = || {
+            self.tapped
+                .iter()
+                .filter(|t| t.method == "notifications/cancelled")
+        };
+        (
+            cancelled().filter(|t| t.bridge).count(),
+            cancelled().filter(|t| !t.enveloped).count(),
+        )
+    }
+
     fn child_saw(&self, method: &str) -> bool {
         self.tapped.iter().any(|t| t.method == method)
     }
@@ -475,6 +490,7 @@ fn parse_tap(path: &Path) -> Result<Vec<Tapped>, String> {
                 at_ms: at.parse().ok()?,
                 method: v["method"].as_str()?.to_owned(),
                 bridge: name == Some(BRIDGE_PROBE_NAME),
+                enveloped: name.is_some(),
             })
         })
         .collect();
@@ -907,7 +923,19 @@ fn check(case: &Case) -> Vec<String> {
                         .all(|h| h["body"].as_str().is_some_and(|t| t.contains("-32022"))),
                 || "400 body is not the child's -32022".into(),
             );
+            c.that(case.cancellations() == (1, 0), || {
+                format!(
+                    "(bridge-enveloped, bare) cancellations at the child: {:?}",
+                    case.cancellations()
+                )
+            });
         }
+        "P6" => c.that(case.cancellations() == (1, 0), || {
+            format!(
+                "(bridge-enveloped, bare) cancellations at the child: {:?}",
+                case.cancellations()
+            )
+        }),
         "P8" => {
             let r = clients[0];
             c.that(r.worked(), || format!("cpy: {:?} {}", r.error(), r.stderr));

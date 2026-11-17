@@ -114,10 +114,9 @@ enum EventKind {
     InitReplyBoth,
     InitRejectionRelayed,
     Abandoned,
-    ModernNotification,
 }
 
-const EVENT_KINDS: [EventKind; 12] = [
+const EVENT_KINDS: [EventKind; 11] = [
     EventKind::ModernRequest,
     EventKind::Traffic2025,
     EventKind::ResponseToProbe,
@@ -129,16 +128,14 @@ const EVENT_KINDS: [EventKind; 12] = [
     EventKind::InitReplyBoth,
     EventKind::InitRejectionRelayed,
     EventKind::Abandoned,
-    EventKind::ModernNotification,
 ];
 
 /// The events whose handling reads the bridge's role.
-const ROLE_EVENT_KINDS: [EventKind; 5] = [
+const ROLE_EVENT_KINDS: [EventKind; 4] = [
     EventKind::ModernRequest,
     EventKind::Traffic2025,
     EventKind::InitRejectionRelayed,
     EventKind::Abandoned,
-    EventKind::ModernNotification,
 ];
 
 /// `close()` drains `pending` under the lock, so a reply to the forwarded
@@ -204,7 +201,6 @@ fn event_kind(probe: &Probe, event: &EraEvent) -> EventKind {
         },
         EraEvent::InitRejectionRelayed { .. } => EventKind::InitRejectionRelayed,
         EraEvent::Abandoned { .. } => EventKind::Abandoned,
-        EraEvent::ModernNotification => EventKind::ModernNotification,
     }
 }
 
@@ -361,6 +357,11 @@ fn rej_modern() -> Value {
 fn rej_dual() -> Value {
     json!({"code": -32601, "message": "Method not found",
         "data": {"supported": ["2025-06-18", "2026-07-28"]}})
+}
+
+fn rej_legacy_list() -> Value {
+    json!({"code": -32022, "message": "Unsupported version",
+        "data": {"supported": ["2025-06-18"]}})
 }
 
 fn rej_other() -> Value {
@@ -960,6 +961,14 @@ fn section_e() -> Vec<Entry> {
             snap(soft(0, &[100], 0, None), Some(rej_bare()), NEXT),
         ),
         row(
+            "rejection_listing_a_2025_version_keeps_a_soft_verdict_soft",
+            s(soft(0, &[100], 0, None)),
+            9,
+            rejected(rej_legacy_list()),
+            vec![],
+            snap(soft(0, &[100], 0, None), Some(rej_legacy_list()), NEXT),
+        ),
+        row(
             "rejection_naming_both_eras_keeps_a_soft_verdict_soft",
             s(soft(0, &[100], 0, None)),
             9,
@@ -1251,6 +1260,14 @@ fn section_f() -> Vec<Entry> {
             vec![],
             after_rejection(ns(), rej_bare()),
         ),
+        row(
+            "rejection_listing_a_2025_version_over_a_soft_verdict_starts_no_probe",
+            after_rejection(soft(0, &[100], 0, None), rej_legacy_list()),
+            0,
+            relayed(rej_legacy_list()),
+            vec![],
+            after_rejection(soft(0, &[100], 0, None), rej_legacy_list()),
+        ),
         closed_row(
             "closed_soft_does_not_probe",
             after_rejection(soft(0, &[100], 0, None), rej_bare()),
@@ -1321,6 +1338,12 @@ fn section_b() -> Vec<Entry> {
             "bare_rejection_dual_probe_passes",
             modern(dual, 1),
             Some(rej_bare()),
+            vec![],
+        ),
+        gate(
+            "rejection_listing_a_2025_version_with_a_2026_only_probe_passes",
+            modern(M26, 1),
+            Some(rej_legacy_list()),
             vec![],
         ),
         gate(
@@ -1661,7 +1684,7 @@ fn in_every_state(
 }
 
 fn section_roles() -> Vec<Entry> {
-    use EraEffect::{Answer, Cancel, Discard, Forward};
+    use EraEffect::{Answer, Cancel};
     use Role::{Both, Legacy, Modern};
     let abandoned = |discover| EraEvent::Abandoned { discover };
     let mut entries = Vec::new();
@@ -1942,16 +1965,16 @@ fn section_roles() -> Vec<Entry> {
     // A stateless request whose client left: cancelled the way the child's
     // era wants it, and a forwarded `server/discover` is let finish.
     entries.extend(in_every_state(
-        "shared_cancels_bare",
+        "shared_cancels_enveloped",
         Both,
         abandoned(false),
-        vec![Cancel { enveloped: false }],
+        vec![Cancel { enveloped: true }],
     ));
     entries.extend(in_every_state(
-        "shared_cancels_a_discover_too",
+        "shared_lets_a_discover_finish",
         Both,
         abandoned(true),
-        vec![Cancel { enveloped: false }],
+        vec![],
     ));
     entries.extend(in_every_state(
         "modern_role_cancels_enveloped",
@@ -1972,56 +1995,6 @@ fn section_roles() -> Vec<Entry> {
         vec![Cancel { enveloped: false }],
     ));
 
-    // A 2026 notification is dropped by a 2025-only process.
-    entries.extend(in_every_state(
-        "shared_forwards_a_2026_notification",
-        Both,
-        EraEvent::ModernNotification,
-        vec![Forward],
-    ));
-    entries.extend(in_every_state(
-        "modern_role_forwards_a_2026_notification",
-        Modern,
-        EraEvent::ModernNotification,
-        vec![Forward],
-    ));
-    entries.extend(in_every_state(
-        "legacy_role_discards_a_2026_notification",
-        Legacy,
-        EraEvent::ModernNotification,
-        vec![Discard],
-    ));
-    let start = s(ns());
-    entries.push(closed_row(
-        "closed_still_forwards_a_2026_notification",
-        start.clone(),
-        3,
-        EraEvent::ModernNotification,
-        vec![Forward],
-        start.clone(),
-    ));
-    entries.push(in_role(
-        Modern,
-        closed_row(
-            "modern_role_closed_still_forwards_a_2026_notification",
-            start.clone(),
-            3,
-            EraEvent::ModernNotification,
-            vec![Forward],
-            start.clone(),
-        ),
-    ));
-    entries.push(in_role(
-        Legacy,
-        closed_row(
-            "legacy_role_closed_still_discards_a_2026_notification",
-            start.clone(),
-            3,
-            EraEvent::ModernNotification,
-            vec![Discard],
-            start,
-        ),
-    ));
     entries.extend(in_every_state(
         "legacy_role_cancels_a_discover_bare_too",
         Legacy,
@@ -2305,9 +2278,19 @@ fn rejections_are_told_from_ordinary_errors() {
         (
             "versions named under another code",
             json!({"code": -32602, "data": {"supported": []}}),
-            true,
+            false,
         ),
         ("internal error", json!({"code": -32603}), false),
+        (
+            "2026 versions named under another code",
+            json!({"code": -32602, "data": {"supported": ["2026-07-28"]}}),
+            true,
+        ),
+        (
+            "a 2025 version named under another code",
+            json!({"code": -32602, "data": {"supported": ["2025-06-18"]}}),
+            false,
+        ),
     ];
     for (name, error, want) in cases {
         assert_eq!(looks_modern(&error), want, "{name}");

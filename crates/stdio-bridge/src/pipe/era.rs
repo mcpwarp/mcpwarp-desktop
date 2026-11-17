@@ -144,12 +144,12 @@ pub(super) fn modern_versions(v: Option<&Value>) -> Option<Vec<String>> {
 }
 
 /// An `initialize` error that says "there is no `initialize` here": method
-/// not found, an unsupported version, or a list of supported versions.
+/// not found, an unsupported version, or a list naming only 2026 versions.
 pub(super) fn looks_modern(error: &Value) -> bool {
     matches!(
         error.get("code").and_then(error_code),
         Some(-32601 | -32022)
-    ) || error.pointer("/data/supported").is_some()
+    ) || modern_versions(error.pointer("/data/supported")).is_some()
 }
 
 /// A JSON-RPC error code: an integer, or a float with exactly that integer
@@ -175,7 +175,7 @@ pub(crate) enum Role {
     /// 2025 only (`initialize`, sessions). The first line the child sees is a
     /// client's own `initialize`; the bridge never writes a `server/discover`
     /// of its own, and nothing enveloped is forwarded: 2026 requests are
-    /// refused, 2026 notifications dropped, and an `initialize` carrying the
+    /// refused as are 2026 notifications, and an `initialize` carrying the
     /// 2026 envelope is refused with a 400, since a server that locks its era
     /// on the first claim would take it for a 2026 one.
     Legacy,
@@ -296,7 +296,7 @@ impl ProbeReply {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum EraEvent {
-    /// A 2026 request needs the verdict.
+    /// A 2026 request or notification needs the verdict.
     ModernRequest,
     /// 2025 traffic about to be handled: `initialize`, any non-2026 POST,
     /// GET, DELETE.
@@ -314,8 +314,6 @@ pub(super) enum EraEvent {
     /// The client of a forwarded 2026 request stopped reading it; `discover`:
     /// it was a `server/discover`.
     Abandoned { discover: bool },
-    /// A 2026 notification from a client.
-    ModernNotification,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -342,10 +340,6 @@ pub(super) enum EraEffect {
     /// Abandoned: send the child a `notifications/cancelled`, with the 2026
     /// envelope if `enveloped`.
     Cancel { enveloped: bool },
-    /// ModernNotification: pass it on.
-    Forward,
-    /// ModernNotification for a child that is not 2026's: drop it.
-    Discard,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -395,13 +389,9 @@ pub(super) fn step(
             // A discover costs the child nothing worth cancelling, and a
             // cancellation sent before the child has committed to an era is
             // a message it does not need.
-            (Role::Modern, true) => Vec::new(),
-            (Role::Modern, false) => vec![EraEffect::Cancel { enveloped: true }],
-            (Role::Both | Role::Legacy, _) => vec![EraEffect::Cancel { enveloped: false }],
-        },
-        EraEvent::ModernNotification => match ctx.role {
-            Role::Legacy => vec![EraEffect::Discard],
-            Role::Both | Role::Modern => vec![EraEffect::Forward],
+            (Role::Both | Role::Modern, true) => Vec::new(),
+            (Role::Both | Role::Modern, false) => vec![EraEffect::Cancel { enveloped: true }],
+            (Role::Legacy, _) => vec![EraEffect::Cancel { enveloped: false }],
         },
         EraEvent::Response { id, reply } => response(st, id, reply, now),
         EraEvent::ProbeDeadline { id, sent } => probe_deadline(st, id, sent, now, ctx),

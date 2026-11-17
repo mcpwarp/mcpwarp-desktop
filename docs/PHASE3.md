@@ -62,8 +62,8 @@ evidence: the child's own error to `initialize`, or its answer to the probe.
 A bridge can also be made for a process that serves one era (`Role`, crate
 internal: `Bridge::with_role`, which only the crate's tests call so far; the
 app's bridges are `Role::Both` and behave as above). `Role::Legacy` never
-writes a probe: a 2026 request is refused at once as for a 2025-only child, a
-2026 notification is dropped, and the first line the child sees is a client's
+writes a probe: a 2026 request or notification is refused at once as for a
+2025-only child (400), and the first line the child sees is a client's
 `initialize`. An `initialize` that carries the 2026 envelope is refused too
 (400, -32600) and not forwarded, because a stdio server that locks its era on
 the first message that makes a claim would take it for a 2026 client; the
@@ -126,9 +126,10 @@ database server is surprising).
 | `initialize`, SSE form, no reply within 20 s | Commit 200 with a provisional session; it is removed if the reply turns out to be an error. |
 | `GET` / `DELETE` on a modern-only child | 405 `Allow: POST`. |
 | First request of a 2026 client to a child with no verdict yet | The bridge sends its own `server/discover` (15 s timeout, `DEFAULT_PROBE_TIMEOUT`) and the request waits behind it. The answer has three outcomes. **Modern:** a `DiscoverResult` (a result with a `supportedVersions` array) or -32020/-32021/-32022. **Explicit legacy:** -32601, or a result without `supportedVersions`; permanent, the child is never asked again. **Soft legacy:** no answer in time, or any other error (-32603, -32602, -32600, implementation codes, ...), since a booting modern server may answer one of those once; the verdict is legacy at once (a request waiting behind the probe gets its 400 without waiting out the timeout), but it is asked again as below. The probe is never cancelled; a late modern answer upgrades the verdict (a probe that never left the bridge is simply sent again by the next request). After the first successful `initialize` it is asked again, unless the earlier verdict was an explicit legacy answer. |
-| 2026 request to a child with a soft legacy verdict (its probe timed out or was answered with a soft error) | Answered at once from the cached verdict, never held. Each such request also asks again in the background, at most one probe in flight and one per probe timeout (counted from when the last one timed out or was answered softly, so a child that keeps answering soft errors is probed about once per interval). The interval is the probe timeout after silence and after the first soft answer, and doubles with each consecutive soft answer (a late answer to an older id counts too) up to 10 minutes, which keeps a legacy child that answers every unknown method with -32602, as the Python SDK does, from being probed and logging a warning every 15 s; a probe timeout, an upgrade to modern and a successful `initialize` start it again at the base. A modern-looking `initialize` rejection (-32601, -32022, or `data.supported`) asks at once after silence, but follows the current interval once the child has answered softly, so repeated rejected `initialize` calls cannot turn into a probe each. Error codes sent as floats with an integer value (`-32601.0`) count as that integer. Every unanswered probe stays valid for a late answer (the newest 4 ids are kept): a modern one upgrades the verdict, an explicit legacy one makes it permanent, and after either the other ids are ignored; a soft answer only uses up the id it answers, the others stay valid. A soft verdict is overwritten by modern-only evidence from an `initialize` rejection and reset by a successful `initialize`, like one from silence. A background probe takes no in-flight slot, one that could not be written does not count as sent, and nothing is sent after the bridge closes. After an explicit legacy answer the child is never asked again. |
+| 2026 request to a child with a soft legacy verdict (its probe timed out or was answered with a soft error) | Answered at once from the cached verdict, never held. Each such request also asks again in the background, at most one probe in flight and one per probe timeout (counted from when the last one timed out or was answered softly, so a child that keeps answering soft errors is probed about once per interval). The interval is the probe timeout after silence and after the first soft answer, and doubles with each consecutive soft answer (a late answer to an older id counts too) up to 10 minutes, which keeps a legacy child that answers every unknown method with -32602, as the Python SDK does, from being probed and logging a warning every 15 s; a probe timeout, an upgrade to modern and a successful `initialize` start it again at the base. A modern-looking `initialize` rejection (error -32601, -32022, or a `data.supported` list naming only 2026 versions) never starts a probe by itself when it carries a `data.supported` list (the list is evidence, see below); one without `data.supported` asks at once after silence but follows the current interval once the child has answered softly, so repeated rejected `initialize` calls cannot turn into a probe each. Error codes sent as floats with an integer value (`-32601.0`) count as that integer. Every unanswered probe stays valid for a late answer (the newest 4 ids are kept): a modern one upgrades the verdict, an explicit legacy one makes it permanent, and after either the other ids are ignored; a soft answer only uses up the id it answers, the others stay valid. A soft verdict is overwritten by modern-only evidence from an `initialize` rejection and reset by a successful `initialize`, like one from silence. A background probe takes no in-flight slot, one that could not be written does not count as sent, and nothing is sent after the bridge closes. After an explicit legacy answer the child is never asked again. |
 | 2026 request to a legacy child | Not forwarded: 400, JSON-RPC -32600 (not a modern error), so a dual-era client falls back to `initialize`. |
 | `notifications/initialized` from a 2nd+ session | Swallow, 202. |
+| 2026 notification from a client (no `id`, a string protocol version in `_meta`) | Gated by the child's era like a 2026 request, but with no header or capabilities check and no in-flight slot: no verdict yet, it waits behind the probe (starting one if none is out) and is never written ahead of it; a legacy verdict (explicit, soft, by timeout, or `Role::Legacy`) gets the same 400 as a 2026 request, with `id: null`, and nothing is written; a modern verdict forwards it, 202; a closed bridge gives 503. An enveloped `notifications/cancelled` or `notifications/initialized` is given 202 and not written only once the era gate has passed (a modern verdict); with a legacy verdict it gets the 400 above like any other 2026 notification. The first cannot name a stateless request and the second is of no use to a 2026 child, and the latter never uses up the one-time `notifications/initialized` of a 2025 handshake. |
 | Request with a known session id | Forward; touch the session. |
 | Request with an unknown session id | 404 (spec: client must re-initialize). |
 | Request with `_meta["io.modelcontextprotocol/protocolVersion"]` (2026 stateless), whatever its `Mcp-Session-Id` | The session header is ignored. After the era check (legacy child: 400 -32600) and the header and `clientCapabilities` checks (below), forward as the anonymous session. |
@@ -187,7 +188,8 @@ written to stdin; the final response ends the stream. Clients must support
 SSE, and SSE-always means (a) progress and server requests can interleave,
 (b) the relay's 30 s response-header timeout never fires on slow tools. If
 the client's `Accept` lacks `text/event-stream`, the bridge waits and answers
-`application/json`. Notifications and responses from clients → 202.
+`application/json`. Notifications and responses from clients → 202 (a 2026
+notification may instead get the era gate's 400 or 503, above).
 
 SSE events are `event: message\ndata: <compact json>\n\n`. A `: ping`
 comment goes out every 15 s on idle streams (public proxies drop idle
@@ -226,18 +228,21 @@ never reach the child (stdio has none) and `Mcp-Param-*` is ignored.
   forwarded, pending entry dropped, the SSE stream ended.
 - Client drops the POST SSE stream: for a 2026 request (version in `_meta`),
   that is the cancellation signal by spec, so the bridge sends
-  `notifications/cancelled` to the child. For a 2025 session, disconnect is
-  not a cancellation by spec: the request keeps running and its response is
-  discarded.
-- Client closes a listen stream: `notifications/cancelled` to the child with
-  the listen's bridge id, as for any 2026 request.
-- A bridge with `Role::Modern` (opt-in; the app's bridges are `Role::Both`)
-  puts the 2026 envelope (`_meta` with the protocol version, empty
-  capabilities and the bridge's `clientInfo`) on every `notifications/cancelled`
-  it writes and never cancels a forwarded `server/discover`: it lets it finish
-  and drops the answer. A message without the envelope is the first claim a
-  TS `serveStdio` process sees if nothing else has claimed it, and it locks
-  the process to 2025.
+  `notifications/cancelled` to the child, with the 2026 envelope (`_meta`
+  with the protocol version, empty capabilities and the bridge's
+  `clientInfo`). For a 2025 session, disconnect is not a cancellation by
+  spec: the request keeps running and its response is discarded.
+- Client closes a listen stream: the same enveloped `notifications/cancelled`
+  to the child with the listen's bridge id, as for any 2026 request; the
+  same goes when the bridge cuts a stream itself (byte budget).
+- A forwarded `server/discover` is never cancelled: the bridge lets it
+  finish and drops the answer.
+- The cancellation of a 2025 request is the client's own, forwarded without
+  an envelope. A message without the envelope is the first claim a TS
+  `serveStdio` process sees if nothing else has claimed it, and it locks the
+  process to 2025, which is why the bridge's own cancellations of 2026
+  requests carry it. This holds for `Role::Both` (what the app uses) and
+  `Role::Modern` alike; `Role::Legacy` forwards no 2026 request.
 - The child ends a listen with a result (relayed with the client's ids, the
   stream ends) or, as stdio servers do, with `notifications/cancelled` naming
   the listen (not relayed; the stream just ends). If the child sends its

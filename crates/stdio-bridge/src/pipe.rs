@@ -349,6 +349,7 @@ impl State {
             return None;
         }
         let p = self.pending.remove(&id)?;
+        // Stateless or session is the request's own era, not the child's.
         if p.stateless {
             return self
                 .era_step(EraEvent::Abandoned {
@@ -888,15 +889,16 @@ impl Bridge {
         match kind {
             Kind::Request if modern => self.modern_request(msg, sse, req.headers()).await,
             Kind::Request => self.forward_request(owner, msg, sse, false, false).await,
-            Kind::Notification => {
-                let forward = !modern
-                    || self
-                        .state()
-                        .era_step(EraEvent::ModernNotification)
-                        .contains(&EraEffect::Forward);
-                if forward {
+            Kind::Notification if modern => match self.await_probe().await {
+                Err(r) => *r,
+                Ok(Verdict::Legacy) => self.legacy_refusal(&msg),
+                Ok(Verdict::Modern { .. }) => {
                     self.client_notification(owner, &mut msg).await;
+                    status(StatusCode::ACCEPTED)
                 }
+            },
+            Kind::Notification => {
+                self.client_notification(owner, &mut msg).await;
                 status(StatusCode::ACCEPTED)
             }
             Kind::Response => {
@@ -1518,6 +1520,9 @@ impl Bridge {
         let forward = {
             let mut st = self.state();
             match method(msg) {
+                // A 2026 child has no use for it, and it must not take the
+                // 2025 client's one-time turn.
+                "notifications/initialized" if has_meta_version(msg) => false,
                 "notifications/initialized" => {
                     let first = matches!(st.init, Init::Done(_)) && !st.initialized_sent;
                     if first {
