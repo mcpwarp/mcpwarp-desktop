@@ -1464,13 +1464,9 @@ impl Bridge {
                     let found = st
                         .pending
                         .iter()
-                        .find(|(_, p)| {
-                            // Stateless requests cancel by closing their stream.
-                            !p.init
-                                && !p.stateless
-                                && p.owner == owner
-                                && Some(&p.orig_id) == target.as_ref()
-                        })
+                        // The handshake and stateless requests are owned by
+                        // their own bridge id, which no client's cancel carries.
+                        .find(|(_, p)| p.owner == owner && Some(&p.orig_id) == target.as_ref())
                         .map(|(id, _)| *id);
                     let abandoned = || {
                         st.abandoned
