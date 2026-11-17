@@ -4633,6 +4633,67 @@ async fn an_initialize_waiting_for_a_v2_verdict_is_refused_and_never_written() {
     assert!(nothing_more(&mut t).await, "nothing reached the child");
 }
 
+/// A 2025 `initialize` (id 1) and a 2026 `tools/call` (id 2) both waiting for
+/// the verdict on one child that has read the probe and not answered it yet.
+/// Returns the probe and the two handlers' tasks.
+async fn an_initialize_and_a_2026_request_waiting() -> (
+    Scripted,
+    Value,
+    tokio::task::JoinHandle<Response<Body>>,
+    tokio::task::JoinHandle<Response<Body>>,
+) {
+    let mut t = Scripted::raw(patient());
+    let b = t.b.clone();
+    let init = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
+    let b = t.b.clone();
+    let call = tokio::spawn(async move { b.handle(post(&modern_call(2, "b"), None)).await });
+    let probe = t.read_probe().await;
+    let mut waiting = false;
+    for _ in 0..500 {
+        if t.b.shared.probe_tx.receiver_count() >= 2 {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(waiting, "both handlers wait for the verdict");
+    assert!(nothing_more(&mut t).await, "both are held back");
+    (t, probe, init, call)
+}
+
+#[tokio::test]
+async fn on_a_v2_verdict_the_waiting_initialize_is_refused_and_only_the_waiting_2026_request_reaches_the_child()
+ {
+    let (mut t, probe, init, call) = an_initialize_and_a_2026_request_waiting().await;
+    t.write(&discover_result(&probe["id"], V2)).await;
+    let w = wire(init.await.unwrap()).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_initialize(1),
+    );
+    answer_echo(&mut t).await;
+    let r = last(call.await.unwrap()).await;
+    assert_eq!((r["id"].clone(), text(&r)), (json!(2), "b"));
+    assert!(nothing_more(&mut t).await, "nothing more reached the child");
+}
+
+#[tokio::test]
+async fn on_a_v1_verdict_the_waiting_2026_request_is_refused_and_only_the_waiting_initialize_reaches_the_child()
+ {
+    let (mut t, probe, init, call) = an_initialize_and_a_2026_request_waiting().await;
+    t.write(&discover_error(&probe["id"], -32601)).await;
+    let w = wire(call.await.unwrap()).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    t.write(format!("{}\n", init_ok(fwd["id"].clone())).as_bytes())
+        .await;
+    assert_eq!(init.await.unwrap().status(), StatusCode::OK);
+    assert!(is_settled_legacy(&t.b));
+}
+
 #[tokio::test]
 async fn an_enveloped_initialize_waits_for_the_verdict_and_is_refused_on_v1() {
     let mut t = Scripted::raw(patient());
@@ -4673,6 +4734,45 @@ async fn an_initialize_to_a_silent_child_is_forwarded_when_the_probe_times_out()
     // The success settles the silent child as v1, and a late probe answer
     // can only be noted.
     assert!(is_settled_legacy(&t.b));
+}
+
+/// A child that never answered the probe, once the probe's deadline, counted
+/// from the bridge's start, has passed on the paused clock. The timeout is
+/// the generous 30 s: a request that waited a deadline of its own would take
+/// another 30 s of that clock, well past the bounds the callers assert.
+async fn past_a_silent_deadline() -> Scripted {
+    let cfg = patient();
+    let deadline = cfg.probe_timeout;
+    let mut t = Scripted::raw(cfg);
+    t.read_probe().await;
+    tokio::time::sleep(deadline + Duration::from_millis(1)).await;
+    assert_eq!(t.b.state().probe, Probe::Silent { held: None });
+    t
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_initialize_after_the_deadline_of_a_silent_child_is_forwarded_at_once() {
+    let mut t = past_a_silent_deadline().await;
+    let b = t.b.clone();
+    let started = tokio::time::Instant::now();
+    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    t.write(format!("{}\n", init_ok(fwd["id"].clone())).as_bytes())
+        .await;
+    assert_eq!(task.await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_2026_request_after_the_deadline_of_a_silent_child_gets_the_v1_400_at_once() {
+    let mut t = past_a_silent_deadline().await;
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), refused(&t.b, 1))
+        .await
+        .expect("the 400 within 5 s");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
 }
 
 #[tokio::test(start_paused = true)]

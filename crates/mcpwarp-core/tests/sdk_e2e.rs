@@ -18,7 +18,9 @@
 //! it, and runs its steps in order. Cases run side by side. What follows
 //! from our bridge and probe is asserted: the bridge's own `server/discover`
 //! is the child's first line, and its answer decides one MCP version for the
-//! whole process, whichever client arrives first.
+//! whole process, whichever client arrives first. The `M-` cases run both
+//! orders of every client pair; the `S-` cases hold the child's stdin past
+//! the probe's deadline.
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -50,6 +52,8 @@ const STDERR_TAIL: usize = 20;
 const STOP_EOF_GRACE: Duration = Duration::from_secs(8);
 const BRIDGE_PROBE_NAME: &str = "mcpwarp-stdio-bridge";
 const MODERN: &str = "2026-07-28";
+/// The bridge's probe deadline in a [`Start::Late`] case.
+const LATE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn stage() -> PathBuf {
     if let Some(d) = std::env::var_os("MCPWARP_RUNTIMES_DIR").filter(|v| !v.is_empty()) {
@@ -214,6 +218,16 @@ enum Server {
 }
 
 impl Server {
+    fn name(self) -> &'static str {
+        match self {
+            Server::Ts1 => "ts1",
+            Server::Ts2 => "ts2",
+            Server::Ts2x => "ts2x",
+            Server::Py1 => "py1",
+            Server::Py2 => "py2",
+        }
+    }
+
     fn command(self, env: &Env) -> Vec<String> {
         let f = fixtures();
         let node = path_arg(&env.node);
@@ -247,7 +261,7 @@ impl Server {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Client {
     /// TypeScript SDK 1.x: 2025 only.
     C1,
@@ -380,6 +394,64 @@ impl ClientRun {
     }
 }
 
+/// What a client gets from a server. It depends on the server's MCP version
+/// and the kind of client only; the matrix checks every order of every pair
+/// against it.
+#[derive(Clone, Copy)]
+enum Outcome {
+    /// c1 on MCP v1.
+    Works,
+    /// c2a on MCP v1: its `server/discover` refused, then a 2025 session.
+    FallsBack,
+    /// c2p on MCP v1: it has no fallback.
+    PinFails,
+    /// c1 on MCP v2.
+    RefusedByTheBridge,
+    /// c2a or c2p on MCP v2.
+    Modern,
+}
+
+/// The MCP version the bridge serves a matrix server as.
+#[derive(Clone, Copy)]
+enum Era {
+    V1,
+    V2,
+}
+
+/// The matrix's clients and what each gets from a server served as `era`.
+fn expected(era: Era) -> [(Client, Outcome); 3] {
+    match era {
+        Era::V1 => [
+            (Client::C1, Outcome::Works),
+            (Client::C2a, Outcome::FallsBack),
+            (Client::C2p, Outcome::PinFails),
+        ],
+        Era::V2 => [
+            (Client::C1, Outcome::RefusedByTheBridge),
+            (Client::C2a, Outcome::Modern),
+            (Client::C2p, Outcome::Modern),
+        ],
+    }
+}
+
+/// An arrival-order case: its server's MCP version and what its two clients
+/// get, in the order they run.
+struct Matrix {
+    era: Era,
+    outcomes: [Outcome; 2],
+}
+
+/// How a case's child gets its stdin.
+#[derive(PartialEq)]
+enum Start {
+    /// As the bridge writes it.
+    Prompt,
+    /// Held by the tap until the first `initialize`, which the bridge sends
+    /// no earlier than its probe's deadline, so the deadline passes before
+    /// the child has read anything.
+    Late,
+}
+
 enum Step {
     Client(Client),
     /// `probe_http` then `probe_tools` on the bridge's URL.
@@ -406,8 +478,9 @@ struct Tapped {
 }
 
 struct Case {
-    id: &'static str,
+    id: String,
     server: Server,
+    matrix: Option<Matrix>,
     done: Vec<Done>,
     tapped: Vec<Tapped>,
     tap_error: Option<String>,
@@ -533,13 +606,34 @@ async fn run_probe(url: &str) -> ProbeRun {
     }
 }
 
-async fn run_case(env: Arc<Env>, id: &'static str, server: Server, steps: Vec<Step>) -> Case {
+/// A case to run.
+struct Plan {
+    id: String,
+    server: Server,
+    start: Start,
+    matrix: Option<Matrix>,
+    steps: Vec<Step>,
+}
+
+async fn run_case(env: Arc<Env>, plan: Plan) -> Case {
+    let Plan {
+        id,
+        server,
+        start,
+        matrix,
+        steps,
+    } = plan;
     let tap_log = env.tmp.join(format!("{id}.tap.log"));
     let mut command = vec![
         path_arg(&fixtures().join("stdin-tap.mjs")),
         path_arg(&tap_log),
-        "--".into(),
     ];
+    let mut config = BridgeConfig::default();
+    if start == Start::Late {
+        command.extend(["--hold-until".into(), "initialize".into()]);
+        config.probe_timeout = LATE_PROBE_TIMEOUT;
+    }
+    command.push("--".into());
     command.extend(server.command(&env));
     let spec = LaunchSpec {
         program: path_arg(&env.node),
@@ -591,7 +685,7 @@ async fn run_case(env: Arc<Env>, id: &'static str, server: Server, steps: Vec<St
         let tail: &VecDeque<String> = &stderr_tail.lock().unwrap();
         tail.iter().cloned().collect::<Vec<_>>().join("\n")
     };
-    let endpoint = Endpoint::bind(BridgeConfig::default()).await.unwrap();
+    let endpoint = Endpoint::bind(config).await.unwrap();
     let timings = StopTimings {
         eof_grace: STOP_EOF_GRACE,
         ..StopTimings::default()
@@ -637,6 +731,7 @@ async fn run_case(env: Arc<Env>, id: &'static str, server: Server, steps: Vec<St
     Case {
         id,
         server,
+        matrix,
         done,
         tapped,
         tap_error,
@@ -748,12 +843,12 @@ fn clip(s: &str, n: usize) -> String {
     }
 }
 
-struct Checks {
-    id: &'static str,
+struct Checks<'a> {
+    id: &'a str,
     failed: Vec<String>,
 }
 
-impl Checks {
+impl Checks<'_> {
     fn that(&mut self, ok: bool, what: impl FnOnce() -> String) {
         if !ok {
             self.failed.push(format!("{}: {}", self.id, what()));
@@ -782,7 +877,7 @@ fn probed(p: &ProbeRun, name: &str, tools: &[&str]) -> Result<Option<String>, St
 
 fn check(case: &Case) -> Vec<String> {
     let mut c = Checks {
-        id: case.id,
+        id: &case.id,
         failed: Vec::new(),
     };
     let clients = case.clients();
@@ -880,29 +975,57 @@ fn check(case: &Case) -> Vec<String> {
         });
     };
 
-    match case.id {
-        "P1" => {
-            let (a, b) = (clients[0], clients[1]);
-            c.that(a.worked() && a.fell_back(), || {
-                format!("c2a: {}", a.statuses())
-            });
-            c.that(
-                a.http()
-                    .first()
-                    .is_some_and(|h| h["rpc"] == "server/discover" && h["status"] == 400),
-                || format!("discover answer: {}", a.statuses()),
-            );
-            c.that(a.version().is_some_and(|v| v.starts_with("2025")), || {
-                format!("negotiated {:?}", a.version())
-            });
-            c.that(b.worked(), || format!("c1: {:?}", b.error()));
-            c.that(case.bridge_probes() == 1, || {
-                format!("bridge probes {}", case.bridge_probes())
-            });
+    // A dual-era client on an MCP v1 server: its first exchange is a
+    // `server/discover` refused with 400, then a 2025 session that works.
+    let falls_back = |c: &mut Checks, run: &ClientRun| {
+        c.that(run.worked() && run.fell_back(), || {
+            format!("{}: {}", run.client.name(), run.statuses())
+        });
+        c.that(
+            run.http()
+                .first()
+                .is_some_and(|h| h["rpc"] == "server/discover" && h["status"] == 400),
+            || format!("discover answer: {}", run.statuses()),
+        );
+        c.that(run.version().is_some_and(|v| v.starts_with("2025")), || {
+            format!("negotiated {:?}", run.version())
+        });
+    };
+
+    if let Some(m) = &case.matrix {
+        c.that(clients.len() == m.outcomes.len(), || {
+            format!("{} clients ran", clients.len())
+        });
+        for (run, outcome) in clients.iter().zip(m.outcomes) {
+            match outcome {
+                Outcome::Works => c.that(run.worked(), || {
+                    format!("{}: {:?}", run.client.name(), run.error())
+                }),
+                Outcome::FallsBack => falls_back(&mut c, run),
+                Outcome::PinFails => {
+                    c.that(
+                        run.code != Some(0) && run.error().is_some_and(|e| e.contains(MODERN)),
+                        || format!("c2p on a 2025 server: {:?}", run.error()),
+                    );
+                    c.that(run.posts("initialize").is_empty(), || {
+                        "pinned client sent initialize".into()
+                    });
+                }
+                Outcome::RefusedByTheBridge => refused_by_the_bridge(&mut c, run),
+                Outcome::Modern => modern_stateless(&mut c, run),
+            }
+        }
+        c.that(case.bridge_probes() == 1, || {
+            format!("bridge probes {}", case.bridge_probes())
+        });
+        if let Era::V1 = m.era {
             c.that(case.client_discovers() == 0, || {
                 "a client discover reached a 2025 child".into()
             });
         }
+        return c.failed;
+    }
+    match case.id.as_str() {
         "P2" => {
             c.that(clients.iter().all(|r| r.worked()), || {
                 "a client failed".into()
@@ -951,11 +1074,6 @@ fn check(case: &Case) -> Vec<String> {
                 )
             });
         }
-        "P4" => {
-            let (a, b) = (clients[0], clients[1]);
-            modern_stateless(&mut c, a);
-            refused_by_the_bridge(&mut c, b);
-        }
         "P6" => {
             let (a, b) = (clients[0], clients[1]);
             modern_stateless(&mut c, a);
@@ -989,19 +1107,6 @@ fn check(case: &Case) -> Vec<String> {
             });
         }
         "P10" => modern_stateless(&mut c, clients[0]),
-        "P11" => {
-            let r = clients[0];
-            c.that(
-                r.code != Some(0) && r.error().is_some_and(|e| e.contains(MODERN)),
-                || format!("c2p on a 2025 server: {:?}", r.error()),
-            );
-            c.that(r.posts("initialize").is_empty(), || {
-                "pinned client sent initialize".into()
-            });
-            c.that(case.client_discovers() == 0, || {
-                "a client discover reached a 2025 child".into()
-            });
-        }
         "P12" => {
             refused_by_the_bridge(&mut c, clients[0]);
         }
@@ -1018,16 +1123,60 @@ fn check(case: &Case) -> Vec<String> {
                 format!("bridge probes {}", case.bridge_probes())
             });
         }
-        // The bridge refuses c1 whatever the order: a 2025-only client never
-        // reaches a dual-era server, so both c2a get 2026-07-28.
-        "P5" | "P7" => {
-            refused_by_the_bridge(&mut c, clients[0]);
-            for run in &clients[1..] {
-                modern_stateless(&mut c, run);
-            }
+        // The probe's deadline passes, c1's `initialize` is forwarded, and the
+        // child reads the probe and the `initialize` together: what it does
+        // with the second decides.
+        "S-ts2" | "S-py2" => {
+            let (first, second) = (clients[0], clients[1]);
+            let timed_out = format!(
+                "No answer from the server within {} s; serving it as MCP v1 until it answers.",
+                LATE_PROBE_TIMEOUT.as_secs_f64()
+            );
+            let then = if case.server == Server::Ts2 {
+                // TS v2 answers the probe and serves the `initialize` as 2025.
+                c.that(
+                    first.worked() && first.version().is_some_and(|v| v.starts_with("2025")),
+                    || format!("c1: {:?} {}", first.error(), first.statuses()),
+                );
+                falls_back(&mut c, second);
+                c.that(case.client_discovers() == 0, || {
+                    "a client discover reached a 2025 child".into()
+                });
+                &[
+                    "The server said it speaks MCP v2 (protocol 2026-07-28) after an MCP v1 client had connected; it stays MCP v1 until it restarts.",
+                ][..]
+            } else {
+                // Python 2.x was pinned by the probe and refuses the `initialize`
+                // itself; the bridge passes that on.
+                let inits = first.posts("initialize");
+                c.that(
+                    first.code != Some(0)
+                        && !inits.is_empty()
+                        && inits.iter().all(|h| {
+                            h["status"] == 400
+                                && h["body"].as_str().is_some_and(|t| {
+                                    t.contains("-32022") && !t.contains("This server speaks")
+                                })
+                        }),
+                    || format!("c1 did not get the child's -32022: {}", first.statuses()),
+                );
+                modern_stateless(&mut c, second);
+                // Which of the probe's answer and the `initialize` error Python
+                // writes first is its own; either gives MCP v2, noted differently.
+                &[
+                    "The server answered late; it speaks MCP v2 (protocol 2026-07-28).",
+                    "The server speaks MCP v2 (protocol 2026-07-28).",
+                ][..]
+            };
             c.that(case.bridge_probes() == 1, || {
                 format!("bridge probes {}", case.bridge_probes())
             });
+            c.that(
+                case.notes.len() == 2
+                    && case.notes[0] == timed_out
+                    && then.contains(&case.notes[1].as_str()),
+                || format!("notes {:?}", case.notes),
+            );
         }
         "Q-ts1" => {
             let p = case.probes()[0];
@@ -1178,18 +1327,13 @@ async fn real_sdk_servers_and_clients_through_the_bridge_and_the_probe() {
         .flat_map(|_| [c(C2a), Step::Wait(Duration::from_secs(2))])
         .collect();
     soak.pop();
-    let cases: Vec<(&'static str, Server, Vec<Step>)> = vec![
-        ("P1", Ts1, vec![c(C2a), c(C1)]),
+    let mut cases: Vec<Plan> = [
         ("P2", Py1, vec![c(C2a), c(C2a), c(C1)]),
         ("P3", Ts2x, vec![c(C2aListen), c(C1)]),
-        ("P4", Ts2, vec![c(C2a), c(C1)]),
-        ("P5", Ts2, vec![c(C1), c(C2a), c(C2a)]),
         ("P6", Py2, vec![c(C2aListen), c(C1)]),
-        ("P7", Py2, vec![c(C1), c(C2a), c(C2a)]),
         ("P8", Ts1, vec![c(Cpy)]),
         ("P9", Ts2x, vec![c(Cpy)]),
         ("P10", Ts2x, vec![c(C2p)]),
-        ("P11", Ts1, vec![c(C2p)]),
         ("P12", Ts2x, vec![c(C2l)]),
         ("P13", Py1, soak),
         ("Q-ts1", Ts1, vec![Step::Probe]),
@@ -1199,12 +1343,54 @@ async fn real_sdk_servers_and_clients_through_the_bridge_and_the_probe() {
         ("Q-py2", Py2, vec![Step::Probe]),
         ("Q-ts2-after-c1", Ts2, vec![c(C1), Step::Probe]),
         ("Q-py2-after-c1", Py2, vec![c(C1), Step::Probe]),
-    ];
+    ]
+    .into_iter()
+    .map(|(id, server, steps)| Plan {
+        id: id.to_owned(),
+        server,
+        start: Start::Prompt,
+        matrix: None,
+        steps,
+    })
+    .collect();
+    // Which client arrives first: both orders of every pair, each on a fresh child.
+    for (server, era) in [
+        (Ts1, Era::V1),
+        (Py1, Era::V1),
+        (Ts2, Era::V2),
+        (Py2, Era::V2),
+    ] {
+        let clients = expected(era);
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            for (first, second) in [(clients[a], clients[b]), (clients[b], clients[a])] {
+                cases.push(Plan {
+                    id: format!("M-{}-{}-{}", server.name(), first.0.name(), second.0.name()),
+                    server,
+                    start: Start::Prompt,
+                    matrix: Some(Matrix {
+                        era,
+                        outcomes: [first.1, second.1],
+                    }),
+                    steps: vec![c(first.0), c(second.0)],
+                });
+            }
+        }
+    }
+    for server in [Ts2, Py2] {
+        cases.push(Plan {
+            id: format!("S-{}", server.name()),
+            server,
+            start: Start::Late,
+            matrix: None,
+            steps: vec![c(C1), c(C2a)],
+        });
+    }
     let mut set = JoinSet::new();
-    for (id, server, steps) in cases {
+    for plan in cases {
         let env = env.clone();
+        let id = plan.id.clone();
         set.spawn(async move {
-            tokio::time::timeout(CASE_LIMIT, run_case(env, id, server, steps))
+            tokio::time::timeout(CASE_LIMIT, run_case(env, plan))
                 .await
                 .unwrap_or_else(|_| panic!("{id} timed out"))
         });
@@ -1214,8 +1400,9 @@ async fn real_sdk_servers_and_clients_through_the_bridge_and_the_probe() {
         finished.push(case.unwrap());
     }
     finished.sort_by_key(|c| {
-        let n = c.id.trim_start_matches('P').parse::<u32>().unwrap_or(0);
-        (c.id.starts_with('Q'), n, c.id)
+        let group = "PMSQ".find(&c.id[..1]);
+        let n = c.id[1..].parse::<u32>().unwrap_or(0);
+        (group, n, c.id.clone())
     });
 
     let mut failures = Vec::new();

@@ -25,8 +25,8 @@ warns if one is set; the client processes get `NO_PROXY=127.0.0.1,localhost`
 so their loopback traffic never goes through one). Everything installs into
 a temp dir; the install steps download from npm and PyPI, and `uv venv
 --managed-python` downloads CPython from python-build-standalone on GitHub.
-One run on one macOS machine took 50 s in all, 38 s of it installing (the
-run before it: 56 s, 45 s of it installing). CI runs it nightly and on a manual
+One run on one macOS machine took 19.5 s in all, 7.5 s of it installing (the
+run before it: 20.5 s, 8.1 s of it installing). CI runs it nightly and on a manual
 run with `sdk_e2e: true`, next to the packages test, on all three OSes, with
 a 15 minute step timeout. Its `if:` also needs the
 runtimes staging step to have succeeded and, on Windows, the spaced-profile
@@ -49,7 +49,11 @@ How it works: each case binds its own `Endpoint` and starts a
 `StdioServer` whose program is `node stdin-tap.mjs LOG -- <server>`. The tap
 copies stdin to the server and appends every line to `LOG`; stdout and stderr
 pass straight through. The tap exits 0 when the child exits 0 and non-zero when the
-child dies by a signal. Before its first step a case waits (up to 60 s, a clear
+child dies by a signal. With `--hold-until initialize` (the S cases) the
+server gets nothing until a line arrives that parses as a JSON-RPC message
+whose `method` is `initialize`; then everything held, in order (that
+`initialize` and, if it came, stdin's end included), and the rest as it comes.
+`LOG` still records each line as it arrives. Before its first step a case waits (up to 60 s, a clear
 failure on timeout) for the `e2e-... ready` line that every fixture server
 prints on stderr: the core probe gives `server/discover` only 3 s, so a slow
 cold start would make it fall back to `initialize` and measure the cold start
@@ -123,7 +127,8 @@ ts2x and py2; v1 for ts1 and py1) whatever order clients arrive in: a
 the bridge itself on v2, and a 2026 client falls back on v1. "Probes" is the
 number of `server/discover` lines from the bridge the child received, from the
 tap (always 1). Statuses are what the client saw. Identical in the two runs
-except timings.
+except timings and, for c1, whether its GET stream or `tools/list` goes out
+first.
 
 Asserted by the test in every case: the child exits with code 0 on stop, the
 tap log exists and is not empty and its first line is the bridge's
@@ -133,19 +138,74 @@ probe); anything else in a row is observed and not asserted.
 
 | # | Server | Clients | Observed |
 |---|---|---|---|
-| P1 | ts1 | c2a, c1 | c2a: `discover` 400 (json, -32600 "This server speaks MCP v1 (protocol 2025-11-25 and earlier) and does not accept MCP v2 requests.", written by the bridge, not forwarded) then `initialize` 200 and a 2025-11-25 session, progress 3/3: fell back. c1 works. Asserted: c2a worked and fell back; its first HTTP exchange is `server/discover` answered 400; it negotiated a 2025 version; c1 worked; exactly 1 bridge probe; 0 client discovers. Observed, not asserted: the -32600 text and that it is written by the bridge, the 2025-11-25 session, progress 3/3 as such, the note "The server speaks MCP v1 (protocol 2025-11-25 and earlier)." |
-| P2 | py1 | c2a, c2a, c1 | Same statuses as P1, both c2a fell back (each: `discover` 400 from the bridge, then `initialize` 200, 2025-11-25, progress 3/3), c1 works. Asserted: all three clients worked, both c2a fell back, exactly 1 bridge probe, 0 client discovers. Observed, not asserted: the child's stdin shows one `server/discover` (the bridge's) and no other, so the second c2a's discover was refused by the bridge and written nowhere; the note "The server speaks MCP v1 (protocol 2025-11-25 and earlier)." |
+| P2 | py1 | c2a, c2a, c1 | Both c2a fell back (each: `discover` 400 from the bridge, then `initialize` 200, 2025-11-25, progress 3/3), c1 works. Asserted: all three clients worked, both c2a fell back, exactly 1 bridge probe, 0 client discovers. Observed, not asserted: the child's stdin shows one `server/discover` (the bridge's) and no other, so the second c2a's discover was refused by the bridge and written nowhere, and one `initialize` for the three clients; the note "The server speaks MCP v1 (protocol 2025-11-25 and earlier)." |
 | P3 | ts2x | c2a + listen, c1 | c2a: `discover` 200, `tools/list`, `tools/call` (progress 3/3), `subscriptions/listen` 200, honored `{toolsListChanged: true}`, `list_changed` arrived after `poke`, closed `local` with `notifications/cancelled` 202; no session header on any request; `Mcp-Method`, `Mcp-Name` and `MCP-Protocol-Version: 2026-07-28` on the `tools/call` requests; no `initialize`. c1: `initialize` 400, the bridge's own -32022 "This server speaks MCP v2 (protocol 2026-07-28) and does not accept the older MCP v1 initialize handshake." with `data` `{"supported":["2026-07-28"],"requested":"2025-11-25"}`, v1 error text "Streamable HTTP error: Error POSTing to endpoint: {...}" with that body in it, no session; the child never saw it. Asserted: c2a (`modern_stateless`) worked, negotiated 2026-07-28, sent no `initialize`, got 200 on at least one `server/discover` and on all of them, and no request carried a session; the `tools/call` requests carried `Mcp-Method: tools/call`, an `Mcp-Name` and `MCP-Protocol-Version: 2026-07-28`; listen honored `toolsListChanged`, `list_changed` arrived, and the `subscriptions/listen` POST got 200; c1 failed with an error naming 2026-07-28 and sent at least one `initialize` POST and all of them got 400 (`readable`), each with the bridge's -32022 text in the body, and the child's stdin shows no `initialize`; the child's stdin shows exactly one `notifications/cancelled` from the bridge (carrying its clientInfo, so enveloped) and none without metadata. Observed, not asserted: `tools/list`, the `notifications/cancelled` 202, the exact error texts, 1 probe plus the client's own discover forwarded, the notes "The server speaks MCP v2 (protocol 2026-07-28)." and `The client "e2e-client-v1" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28).` |
-| P4 | ts2 | c2a, c1 | c2a works on 2026-07-28 (`server/discover` 200, `tools/list`, `tools/call`, progress 3/3). c1: `initialize` 400 from the bridge, as in P3. Child log: `factory era=modern`; its stdin shows no `initialize`. Asserted: c2a `modern_stateless`; c1 refused by the bridge (`readable`, the bridge's -32022 text, no `initialize` at the child). Observed, not asserted: 1 probe plus c2a's own discover forwarded. |
-| P5 | ts2 | c1, c2a, c2a | c1 refused by the bridge as in P3, whichever order: c1 comes first here and the child is not pinned to 2025. Both c2a: `server/discover` 200, `tools/list`, `tools/call`, negotiated 2026-07-28, progress 3/3. The child's stdin: the bridge's `server/discover`, then the two c2a discovers, `tools/list` and `tools/call` twice each, no `initialize`. Asserted: c1 refused by the bridge, both c2a `modern_stateless`, exactly 1 bridge probe. |
 | P6 | py2 | c2a + listen, c1 | c2a works on 2026-07-28 including listen. c1 refused by the bridge as in P3. Asserted: c2a `modern_stateless`, c1 refused by the bridge, and the child's stdin shows exactly one `notifications/cancelled` from the bridge (carrying its clientInfo, so enveloped) and none without metadata. |
-| P7 | py2 | c1, c2a, c2a | As P5 on Python 2.x: c1 refused by the bridge, both c2a negotiate 2026-07-28; the child's stdin shows the bridge's `server/discover`, the two c2a discovers, no `initialize`. Asserted: as P5. |
 | P8 | ts1 | cpy | Works, progress 3/3. The Python client has no HTTP log, so the tap stands in. Asserted: cpy worked, the child saw `initialize` (it fell back), exactly 1 bridge probe, 0 client discovers. |
 | P9 | ts2x | cpy | Works on 2026, progress 3/3. Asserted: cpy worked and the child saw no `initialize`. Observed, not asserted: it saw the client's own discover. |
 | P10 | ts2x | c2p | Works on 2026-07-28, no fallback. Asserted: `modern_stateless`, as for c2a in P3 (worked, negotiated 2026-07-28, no `initialize`, `server/discover` 200 at least once and always, no session). |
-| P11 | ts1 | c2p | Fails at connect, exit 1: `Version negotiation failed: the server did not offer pinned protocol version 2026-07-28 via server/discover (no fallback in pin mode)`. `discover` 400 from the bridge; no `initialize` sent. Asserted: a non-zero exit with an error naming 2026-07-28, no `initialize`, 0 client discovers. |
 | P12 | ts2x | c2l | `initialize` 400, the bridge's -32022 naming `2026-07-28`; error text "Error POSTing to endpoint: {...}" includes it. The child's stdin shows only the bridge's probe. Asserted: refused by the bridge (`readable`: non-zero exit, error text names 2026-07-28, at least one `initialize` POST and all of them 400; the bridge's -32022 text in the body; no `initialize` at the child). |
 | P13 | py1 | c2a, then 2 s of rest, 5 times | Every client works (fell back each time: `discover` 400 from the bridge, then `initialize` 200, 2025-11-25, progress 3/3). Soak of the final verdict: the child's stdin shows one `server/discover` (the bridge's), one `initialize`, and `tools/list` and `tools/call` five times each; the bridge logged the note "The server speaks MCP v1 (protocol 2025-11-25 and earlier)." once. Asserted: every client works, 0 client discovers, exactly 1 bridge probe (a bridge that kept asking would show more). |
+
+### Arrival order
+
+Cases `M-<server>-<first>-<second>`: on each of ts1, py1, ts2 and py2, both
+orders of (c1, c2a), (c1, c2p) and (c2a, c2p), each on a fresh child, 24 in
+all. The test derives each client's expected outcome from the MCP version
+its server is served as and the client kind alone (`expected`) and checks
+the client against it in both orders, so a client whose outcome depended on
+who came first would fail one of the two. Cases run their clients one after
+another, so the matrix covers sequential arrival; several requests in flight
+before the verdict are covered by the bridge's unit tests
+(`on_a_v2_verdict_the_waiting_initialize_is_refused_and_only_the_waiting_2026_request_reaches_the_child`
+and
+`on_a_v1_verdict_the_waiting_2026_request_is_refused_and_only_the_waiting_initialize_reaches_the_child`
+in `pipe/tests.rs`, a 2025 `initialize` and a 2026 request both waiting for
+the probe's answer).
+In every cell of both runs each client got the outcome below, first or
+second:
+
+| Server | c1 | c2a | c2p |
+|---|---|---|---|
+| ts1, py1 (MCP v1) | Works: `initialize` 200, `notifications/initialized` 202, GET 200, `tools/list` 200, `tools/call` 200, 2025-11-25, progress 3/3. | Falls back: `server/discover` 400 (json, -32600 "This server speaks MCP v1 (protocol 2025-11-25 and earlier) and does not accept MCP v2 requests.", written by the bridge), then the same as c1, 2025-11-25, progress 3/3. | Fails, exit 1: `server/discover` 400 from the bridge, then `Version negotiation failed: the server did not offer pinned protocol version 2026-07-28 via server/discover (no fallback in pin mode)`; no `initialize`. |
+| ts2, py2 (MCP v2) | Refused by the bridge, exit 1: `initialize` 400, the bridge's -32022 "This server speaks MCP v2 (protocol 2026-07-28) and does not accept the older MCP v1 initialize handshake." with `data` `{"supported":["2026-07-28"],"requested":"2025-11-25"}`. | `server/discover` 200, `tools/list` 200, `tools/call` 200, 2026-07-28, progress 3/3, no session. | The same as c2a. |
+
+The child's stdin in every cell: the bridge's `server/discover` first. On MCP
+v1, one `initialize` and one `notifications/initialized` however many clients
+connected, then `tools/list` and `tools/call` once per client that works, and
+no client discover. On MCP v2, one forwarded `server/discover`, `tools/list`
+and `tools/call` per 2026 client, and no `initialize`. Notes: "The server
+speaks MCP v1 (protocol 2025-11-25 and earlier)." on ts1 and py1; "The server
+speaks MCP v2 (protocol 2026-07-28)." on ts2 and py2, followed by `The client
+"e2e-client-v1" uses MCP v1 and was refused: this server speaks MCP v2
+(protocol 2026-07-28).` in the cells with c1. ts2 logs `factory era=modern`
+once.
+
+Asserted per client, by its expected outcome: works (c1 worked); falls back
+(worked and fell back, its first HTTP exchange is `server/discover` answered
+400, it negotiated a 2025 version); fails (non-zero exit with an error naming
+2026-07-28, no `initialize` sent); refused by the bridge (as c1 in P3:
+`readable`, the bridge's -32022 text, no `initialize` at the child);
+2026-07-28 (`modern_stateless`, as c2a in P3). Per case: exactly 1 bridge
+probe, and on ts1 and py1 0 client discovers. Observed, not asserted: the
+error and note texts, the child's stdin beyond these counts.
+
+### Slow start
+
+The tap holds the child's stdin until c1's `initialize` arrives
+(`--hold-until initialize`) and the bridge's `probe_timeout` is 1 s. The
+bridge writes no `initialize` before its probe's deadline, so the deadline
+always passes before the child has read anything, however fast or slow the
+runner; c1 connects first, then c2a. That a request arriving after the
+deadline is forwarded (or, for a 2026 one, refused) at once, without waiting
+again, is pinned by the unit tests
+`an_initialize_after_the_deadline_of_a_silent_child_is_forwarded_at_once` and
+`a_2026_request_after_the_deadline_of_a_silent_child_gets_the_v1_400_at_once`.
+
+| # | Server | Clients | Observed |
+|---|---|---|---|
+| S-ts2 | ts2 | c1, c2a | The note "No answer from the server within 1 s; serving it as MCP v1 until it answers." c1's `initialize` is forwarded and the tap releases it right behind the probe (the child's stdin: the bridge's `server/discover`, then `initialize`). The child answers the probe as 2026 and serves the `initialize` as 2025 (child log: `factory era=modern`, then `factory era=legacy`): c1 works on 2025-11-25 (`initialize` 200, `notifications/initialized` 202, GET 200, `tools/list` 200, `tools/call` 200, progress 3/3), the server stays MCP v1, and the bridge logs the one note "The server said it speaks MCP v2 (protocol 2026-07-28) after an MCP v1 client had connected; it stays MCP v1 until it restarts." The run does not show whether the late answer reached the bridge before or after the `initialize`'s reply; both give that note. c2a then falls back: `server/discover` 400 from the bridge (-32600 as in the arrival-order matrix), `initialize` 200, 2025-11-25, progress 3/3. The child's stdin: the bridge's `server/discover`, one `initialize`, one `notifications/initialized`, `tools/list` and `tools/call` twice each, no client discover. Asserted: c1 worked on a 2025 version; c2a fell back (as on ts1 in the matrix); exactly 1 bridge probe, 0 client discovers; the notes are exactly the timeout note and the stays-MCP-v1 note, in that order. Observed, not asserted: the factory lines. |
+| S-py2 | py2 | c1, c2a | The same timeout note. c1's `initialize` is forwarded; Python 2.x, pinned to 2026-07-28 by the probe it read first, refuses it, and c1 gets the child's own -32022 as a 400: `{"jsonrpc":"2.0","id":0,"error":{"code":-32022,"message":"connection is serving the 2026-07-28 protocol; the initialize handshake is not accepted","data":{"supported":["2026-07-28"],"requested":"2025-11-25"}}}`, exit 1. The bridge turns MCP v2 with the note "The server answered late; it speaks MCP v2 (protocol 2026-07-28)." Which of the probe's answer and the `initialize` error the child writes first is its own; with the error first the note is "The server speaks MCP v2 (protocol 2026-07-28).", and either gives MCP v2. c2a then works on 2026-07-28 (`server/discover` 200, `tools/list` 200, `tools/call` 200, progress 3/3, no session). The child's stdin: the bridge's `server/discover`, the `initialize`, then c2a's `server/discover`, `tools/list`, `tools/call`. Asserted: c1 failed and each of its `initialize` POSTs got a 400 whose body has -32022 and not the bridge's "This server speaks" text (so it came from the child); c2a `modern_stateless`; exactly 1 bridge probe; exactly two notes, the timeout note first and then the answered-late note or the speaks-MCP-v2 note. Observed, not asserted: the child's error text. |
 
 Never in any run: a -32020 or "Missing ... clientCapabilities" response, a 5xx,
 or a child that needed a signal to stop. The TS v2 client turns a -32020 on
@@ -160,14 +220,18 @@ Order does not decide. The ts2 and py2 children serve whichever era sends
 their first claim for the whole life of the process, and through the bridge
 every claim they see is a 2026 one: the bridge's own `server/discover` comes
 first (it pins py2), and only enveloped requests follow it (the first pins
-ts2). So they are MCP v2 and a 2025-only client is refused by the bridge in P3
-to P7 and P12 whether it comes before or after a 2026 client. Raw stdio checks made while this harness
-was written (not through the bridge, not re-run since) show why a
-child cannot be left to decide for itself:
+ts2). So they are MCP v2 and a 2025-only client is refused by the bridge in P3,
+P6, P12 and the ts2 and py2 cells of the arrival-order matrix, whether it comes
+before or after a 2026 client. Only a child that answers after the probe's
+deadline can be sent an `initialize`, and then the child decides (S-ts2,
+S-py2). Raw stdio checks made while this harness was written (not through the
+bridge, not re-run since unless a case is named) show why a child cannot be
+left to decide for itself:
 
 - py2 first request `server/discover` (what the bridge's probe sends) gets a
   2026 result; a later `initialize` gets -32022 "connection is serving the
-  2026-07-28 protocol; the initialize handshake is not accepted".
+  2026-07-28 protocol; the initialize handshake is not accepted" (also through
+  the bridge, in S-py2).
 - py2 after `initialize`: a `server/discover` gets **-32600** "this connection
   serves the handshake protocol era; requests carrying the 2026-07-28 envelope
   are not accepted on it".
@@ -193,7 +257,7 @@ Through a fresh bridge each, then the same after a 2025 client:
 
 Asserted: all of these are Ok with the right name, the right tools, a 2025
 protocol for the 2025-only servers and 2026-07-28 for the 2026-capable ones
-(also after c1) and the direct servers. Probe calls took from 1 ms to 99 ms in
+(also after c1) and the direct servers. Probe calls took from 3 ms to 141 ms in
 the latest run, with the harness waiting for the child's ready line first; the
 first call to a fresh child is the slowest. Runs on one macOS machine; figures
 elsewhere will differ.
@@ -212,27 +276,36 @@ endpoint and child (`Endpoint::bind`, line 334).
   `pipe/tests.rs` and `tests/process.rs` run the bridge against it as a 2026
   child. Observed per SDK:
   - TS v2 `serveStdio`: `server/discover` does not pin; the first other request
-    does (an enveloped request: 2026, `initialize`: 2025). Behind the bridge
-    nothing but enveloped requests ever follows the probe, so it serves 2026
-    (`factory era=modern` in P3 to P5, P9, P10, P12).
+    does (an enveloped request: 2026, `initialize`: 2025). Behind the bridge,
+    once the probe is answered, nothing but enveloped requests follows it, so
+    it serves 2026 (`factory era=modern` in P3, P9, P10, P12 and the ts2
+    cells of the arrival-order matrix). A child that answers after the
+    deadline gets c1's `initialize` right behind the probe and serves 2025
+    (S-ts2: `factory era=modern`, then `factory era=legacy`).
   - Python 2.x: the first request of any kind pins, including the bridge's
     own probe, which is always first.
 - A 2025 client on a child that answered the probe as MCP v2 gets the
-  bridge's own -32022 as a 400, readable and naming `2026-07-28` (P3 to P7,
-  P12), never the child's.
+  bridge's own -32022 as a 400, readable and naming `2026-07-28` (P3, P6,
+  P12, the ts2 and py2 cells of the arrival-order matrix), never the child's.
+  Only a child still unanswered at the deadline is sent an `initialize`, and
+  a 2026 child's own -32022 then reaches the client (S-py2).
 - Python 2.x pinned to 2025 answers the bridge's probe with -32600. TS v2
   pinned to 2025 answers -32601, TS v1 -32601 and py1 -32602. The two v1
-  servers and their notes are seen here (P1, P2, P8, P11, P13); the pinned v2
+  servers and their notes are seen here (P2, P8, P13, the ts1 and py1 cells
+  of the arrival-order matrix); the pinned v2
   answers were seen in raw stdio and cannot occur behind the bridge, which
   asks first. The bridge settles any non-modern answer as MCP v1
   for good, whatever the error code.
 - The 400 that an MCP v1 child produces for a 2026 client's `server/discover`
   is written by the bridge (the child never sees the client's discover; the
-  tap shows 0 client discovers in P1, P2, P8, P11, P13, all asserted). For
-  2026 children the client's discover is forwarded (1 in P3, P4,
-  P6, P9, P10, 2 in P5, P7, not asserted).
+  tap shows 0 client discovers in P2, P8, P13, S-ts2 and the ts1 and py1
+  cells of the arrival-order matrix, all asserted). For 2026 children the
+  client's discover is forwarded (one per 2026 client: 1 in P3, P6, P9, P10,
+  S-py2 and the c1 cells on ts2 and py2, 2 in their (c2a, c2p) cells; not
+  asserted).
 - The TS v2 client in `auto` mode falls back to `initialize` on the bridge's
-  400 with -32600 (P1, P2, P13). From its source it does so for any
+  400 with -32600 (P2, P13, S-ts2, c2a on ts1 and py1 in the arrival-order
+  matrix). From its source it does so for any
   4xx except auth ones and -32022 with a mutual modern version (not re-run
   beyond the -32600 case).
 - Python 2.x `MCPServer` has an empty `serverInfo.version` when the fixture
