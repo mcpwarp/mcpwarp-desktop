@@ -57,14 +57,36 @@ enum Probe {
         stale: bool,
     },
     /// `by_timeout`: the verdict is [`Verdict::Legacy`] only because no
-    /// answer came in time, not because the child said so. `late_id`: that
-    /// probe is still outstanding, and its answer may upgrade the verdict.
+    /// answer came in time, not because the child said so. Only then are
+    /// the rest set: `late` holds the ids of the probes still outstanding
+    /// (oldest first, at most [`PROBE_IDS`]), any of whose answers may
+    /// upgrade the verdict or make it explicit; `since` is when the newest
+    /// probe that was written timed out; `reprobe` is the id of a
+    /// background probe in flight, if any.
     Done {
         verdict: Verdict,
         by_timeout: bool,
-        late_id: Option<u64>,
+        late: Vec<u64>,
+        since: Instant,
+        reprobe: Option<u64>,
     },
 }
+
+impl Probe {
+    /// A verdict the child gave, not one taken from its silence.
+    fn settled(verdict: Verdict) -> Self {
+        Probe::Done {
+            verdict,
+            by_timeout: false,
+            late: Vec::new(),
+            since: Instant::now(),
+            reprobe: None,
+        }
+    }
+}
+
+/// Outstanding probe ids kept for late answers.
+const PROBE_IDS: usize = 4;
 
 fn strings(v: &Value) -> Vec<String> {
     v.as_array()
@@ -333,12 +355,36 @@ impl State {
                 ..
             }
         ) {
-            self.probe = Probe::Done {
-                verdict: Verdict::Modern { supported },
-                by_timeout: false,
-                late_id: None,
-            };
+            self.probe = Probe::settled(Verdict::Modern { supported });
         }
+    }
+
+    /// Starts a background probe for a verdict that is only silence, if none
+    /// is in flight and the last one timed out at least `wait` ago. Returns
+    /// its id, to be handed to [`Bridge::start_probe`] outside the lock.
+    fn start_reprobe(&mut self, wait: Duration) -> Option<u64> {
+        let due = matches!(
+            &self.probe,
+            Probe::Done {
+                verdict: Verdict::Legacy,
+                by_timeout: true,
+                reprobe: None,
+                since,
+                ..
+            } if since.elapsed() >= wait
+        );
+        if !due || self.closed {
+            return None;
+        }
+        let id = self.next_id();
+        if let Probe::Done { late, reprobe, .. } = &mut self.probe {
+            if late.len() >= PROBE_IDS {
+                late.remove(0);
+            }
+            late.push(id);
+            *reprobe = Some(id);
+        }
+        Some(id)
     }
 
     /// Forgets a request nobody reads any more, so it doesn't hold an
@@ -936,7 +982,17 @@ impl Bridge {
                 return Err(not_running());
             }
             match &st.probe {
-                Probe::Done { verdict, .. } => return Ok(verdict.clone()),
+                // A verdict that is only silence is answered from the cache,
+                // never waited for; it may start a probe in the background.
+                Probe::Done { verdict, .. } => {
+                    let verdict = verdict.clone();
+                    let again = st.start_reprobe(self.cfg().probe_timeout);
+                    drop(st);
+                    if let Some(id) = again {
+                        self.start_probe(id);
+                    }
+                    return Ok(verdict);
+                }
                 Probe::InFlight { id, .. } => {
                     let id = *id;
                     (id, self.shared.probe_tx.subscribe(), false)
@@ -1003,6 +1059,23 @@ impl Bridge {
         }
         let stale = match st.probe {
             Probe::InFlight { id: pid, stale } if pid == id => stale,
+            Probe::Done {
+                ref mut late,
+                ref mut since,
+                ref mut reprobe,
+                ..
+            } if *reprobe == Some(id) => {
+                // A background probe went unanswered: the verdict stays as
+                // it was, and a later request may probe again. One that
+                // never left the bridge does not count as sent.
+                *reprobe = None;
+                if sent {
+                    *since = Instant::now();
+                } else {
+                    late.retain(|l| *l != id);
+                }
+                return;
+            }
             _ => return,
         };
         // A probe that never left the bridge can never be answered late: the
@@ -1013,7 +1086,9 @@ impl Bridge {
             Probe::Done {
                 verdict: Verdict::Legacy,
                 by_timeout: true,
-                late_id: Some(id),
+                late: vec![id],
+                since: Instant::now(),
+                reprobe: None,
             }
         };
         drop(st);
@@ -1026,11 +1101,7 @@ impl Bridge {
 
     #[cfg(test)]
     fn assume(&self, verdict: Verdict) {
-        self.state().probe = Probe::Done {
-            verdict,
-            by_timeout: false,
-            late_id: None,
-        };
+        self.state().probe = Probe::settled(verdict);
     }
 
     async fn write(&self, msg: &Value) -> bool {
@@ -1319,15 +1390,19 @@ impl Bridge {
         let probe = {
             let mut st = self.state();
             let wanted = !st.closed
-                && matches!(st.probe, Probe::NotSent)
                 && st.modern_only().is_none()
                 && error.pointer("/data/supported").is_none()
                 && looks_modern(error);
-            wanted.then(|| {
+            if !wanted {
+                None
+            } else if matches!(st.probe, Probe::NotSent) {
                 let id = st.next_id();
                 st.probe = Probe::InFlight { id, stale: false };
-                id
-            })
+                Some(id)
+            } else {
+                // A verdict that is only silence is asked again.
+                st.start_reprobe(Duration::ZERO)
+            }
         };
         if let Some(id) = probe {
             self.start_probe(id);
@@ -1538,7 +1613,7 @@ impl Bridge {
     }
 
     async fn client_response(&self, owner: &Owner, mut msg: Value) {
-        let found = msg.get("id").and_then(Value::as_u64).and_then(|cid| {
+        let found = msg.get("id").and_then(as_bridge_id).and_then(|cid| {
             let mut st = self.state();
             // Only the client the request went to may answer it.
             match st.child_requests.get(&cid) {
@@ -1708,7 +1783,7 @@ impl Bridge {
     }
 
     fn child_response(&self, mut msg: Value) {
-        let Some(id) = msg.get("id").and_then(Value::as_u64) else {
+        let Some(id) = msg.get("id").and_then(as_bridge_id) else {
             tracing::debug!("response with an id the bridge never sent");
             return;
         };
@@ -1862,7 +1937,7 @@ impl Bridge {
                 if let Some(r) = cid.and_then(|cid| st.child_requests.remove(&cid)) {
                     msg["params"]["requestId"] = json!(cid);
                     r.sink.send(&msg);
-                } else if let Some(id) = target.as_ref().and_then(Value::as_u64)
+                } else if let Some(id) = target.as_ref().and_then(as_bridge_id)
                     && st.pending.get(&id).is_some_and(|p| p.listen)
                     && let Some(p) = st.pending.remove(&id)
                 {
@@ -1941,37 +2016,21 @@ fn take_probe_answer(
             st.probe = if stale {
                 Probe::NotSent
             } else {
-                Probe::Done {
-                    verdict: verdict.clone(),
-                    by_timeout: false,
-                    late_id: None,
-                }
+                Probe::settled(verdict.clone())
             };
             Some((Some(verdict), Some(note)))
         }
-        Probe::Done {
-            late_id: Some(lid), ..
-        } if lid == id => {
+        // Any outstanding probe's answer settles the verdict once; the
+        // others' are then no probe's answers at all.
+        Probe::Done { ref late, .. } if late.contains(&id) => {
             let verdict = classify(msg);
             if matches!(verdict, Verdict::Modern { .. }) {
-                st.probe = Probe::Done {
-                    verdict,
-                    by_timeout: false,
-                    late_id: None,
-                };
+                st.probe = Probe::settled(verdict);
                 let note =
                     format!("The server answered server/discover late; it speaks MCP {MODERN}.");
                 Some((None, Some(note)))
             } else {
-                if let Probe::Done {
-                    late_id,
-                    by_timeout,
-                    ..
-                } = &mut st.probe
-                {
-                    *late_id = None;
-                    *by_timeout = false;
-                }
+                st.probe = Probe::settled(Verdict::Legacy);
                 Some((None, None))
             }
         }
