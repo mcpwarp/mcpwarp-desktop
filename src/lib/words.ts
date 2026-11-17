@@ -1,4 +1,5 @@
-// Plain words for states. No protocol jargon reaches the screen.
+// Plain words for states. No protocol jargon reaches the screen except the
+// two names users know: "MCP v1" and "MCP v2".
 
 import type { AuthStatus, Exit, Platform, ProcessState, ServerView, Transport, TunnelState } from "./api";
 
@@ -148,6 +149,20 @@ export function runsAs(t: Transport | undefined): string | null {
   if (!t || t.mode === "stdio") return null;
   const where = t.port !== undefined ? `on port ${t.port}` : "on a port mcpwarp picks";
   return `Runs as: web server ${where}${t.path ? `, at ${t.path}` : ""}`;
+}
+
+const MCP_VERSION = {
+  v1: { label: "MCP v1", dated: "MCP v1 (2025-11-25 and earlier)" },
+  v2: { label: "MCP v2", dated: "MCP v2 (2026-07-28)" },
+} as const;
+
+/**
+ * The MCP version a server's process speaks: `label` for its row, `dated`
+ * where there is room. `null` unless the process runs and the version is known.
+ */
+export function mcpVersion(s: ServerView): { label: string; dated: string } | null {
+  if (s.process?.state !== "running" || !s.mcp_version) return null;
+  return MCP_VERSION[s.mcp_version];
 }
 
 const REJECTION: Record<string, string> = {

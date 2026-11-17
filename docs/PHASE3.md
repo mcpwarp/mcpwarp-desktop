@@ -1278,6 +1278,20 @@ replace" fields, since values never come back to the UI) and saves through
 process word wins; otherwise the existing tunnel words apply. With traffic
 stopped, local process failures still show (like `failed` today).
 
+MCP version: right after the local label, a stdio server's row names the
+MCP version its process speaks, `MCP v1` or `MCP v2` (muted, mono), while
+the process is running and the version is known. It is known once the
+bridge's probe is answered, or at its 15 s deadline, from which a silent
+server shows `MCP v1`; that may turn into `MCP v2` once without a restart
+(§1). Nothing shows while it is unknown, nor for a web server or an HTTP
+server. The label's tooltip and a line in the server's Settings sheet give
+the dated form: `MCP v2 (2026-07-28)`, `MCP v1 (2025-11-25 and earlier)`.
+The bridge reports `BridgeEvent::McpVersion` when the version first becomes
+known and again only if it changes, never once the bridge is closed; the
+process manager forgets it when the child respawns, exits, stops or is
+replaced by a config edit, and the snapshot carries it as
+`ServerView.mcp_version` (`"v1"`, `"v2"` or `null`).
+
 | Process state | Word (tone) | Detail line | Actions |
 |---|---|---|---|
 | installing | Installing… (busy) | "Downloading the package. The first time can take a minute." | Logs |
@@ -1631,7 +1645,9 @@ to it; the Settings sheet uses the same name.
 
 Settings sheet: a web server shows "Runs as: web server on port 3000"
 (or "on a port mcpwarp picks", plus ", at /path" when a path is saved)
-above the env rows; a direct server shows nothing extra. The mode, port
+above the env rows; a direct server shows its MCP version in the dated form
+there instead while its process runs and the version is known (§6, Server
+row), and nothing else. The mode, port
 and path are editable under More options. Save is one call,
 `server_set_env(name, env, renames?, transport?)`, so env changes and a
 mode change together restart the child once. The server row is unchanged

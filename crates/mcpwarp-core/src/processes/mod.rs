@@ -27,7 +27,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use stdio_bridge::{
-    BridgeConfig, BridgeEvent, Endpoint, EventSink, LaunchSpec, StdioServer, StopTimings,
+    BridgeConfig, BridgeEvent, Endpoint, EventSink, LaunchSpec, McpVersion, StdioServer,
+    StopTimings,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
@@ -389,6 +390,9 @@ struct Inner {
     tests_running: watch::Sender<usize>,
     gc_lock: tokio::sync::Mutex<()>,
     states: watch::Sender<BTreeMap<String, ProcessState>>,
+    /// The MCP version each bridged child is served as, once its bridge
+    /// knows; written under the processes lock.
+    versions: watch::Sender<BTreeMap<String, McpVersion>>,
     /// How each child is reached (`Proc::reach`), for the relay's routes.
     targets: watch::Sender<BTreeMap<String, Reach>>,
     procs: Mutex<HashMap<String, Proc>>,
@@ -472,6 +476,7 @@ impl ProcessManager {
                 tests_running: watch::Sender::new(0),
                 gc_lock: tokio::sync::Mutex::new(()),
                 states: watch::Sender::new(BTreeMap::new()),
+                versions: watch::Sender::new(BTreeMap::new()),
                 targets: watch::Sender::new(BTreeMap::new()),
                 procs: Mutex::new(HashMap::new()),
                 stopping: Mutex::new(Vec::new()),
@@ -706,6 +711,13 @@ impl ProcessManager {
         self.inner.states.borrow().clone()
     }
 
+    /// Notified whenever the MCP version a bridged child is served as
+    /// changes. A child is absent until its bridge knows, and again from
+    /// its exit (so through a respawn), stop or replacement on.
+    pub fn subscribe_versions(&self) -> watch::Receiver<BTreeMap<String, McpVersion>> {
+        self.inner.versions.subscribe()
+    }
+
     /// Notified whenever how a child is reached changes. A bridged child is
     /// always `Up` at the URL `ensure` gave (its bridge answers 503 while
     /// it restarts). A web server child is `Down` until it listens and its
@@ -803,10 +815,13 @@ impl ProcessManager {
                 },
             );
             // Under the processes lock (always taken first), so an old
-            // supervisor's `set_reach` can't land after this.
+            // supervisor's `set_reach` or `set_version` can't land after this.
             self.inner.targets.send_modify(|m| {
                 m.insert(name.to_owned(), reach);
             });
+            self.inner
+                .versions
+                .send_if_modified(|m| m.remove(name).is_some());
             old
         };
         self.inner.states.send_modify(|m| {
@@ -861,6 +876,9 @@ impl ProcessManager {
             self.inner
                 .targets
                 .send_if_modified(|m| m.remove(name).is_some());
+            self.inner
+                .versions
+                .send_if_modified(|m| m.remove(name).is_some());
             removed
         };
         let done = removed.map(|p| {
@@ -902,6 +920,11 @@ impl ProcessManager {
             let mut procs = self.procs();
             let all = procs.drain().map(|(_, p)| p).collect();
             self.inner.targets.send_if_modified(|m| {
+                let had = !m.is_empty();
+                m.clear();
+                had
+            });
+            self.inner.versions.send_if_modified(|m| {
                 let had = !m.is_empty();
                 m.clear();
                 had
@@ -1021,10 +1044,41 @@ impl Inner {
         }
     }
 
-    /// The child's output to the log book, and to `tail` when given.
-    fn events(&self, name: &str, tail: Option<Arc<Tail>>) -> EventSink {
+    /// Sets (`Some`) or clears the MCP version `name`'s child is served as,
+    /// unless this supervisor was replaced or stopped; under the processes
+    /// lock, as in [`set_reach`](Self::set_reach). A clear marks the run
+    /// `ended`: its bridge may still report a version after its exit, and
+    /// that one is dropped.
+    fn set_version(
+        &self,
+        name: &str,
+        generation: u64,
+        version: Option<McpVersion>,
+        ended: &AtomicBool,
+    ) {
+        let procs = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+        match version {
+            None => ended.store(true, Ordering::Relaxed),
+            Some(_) if ended.load(Ordering::Relaxed) => return,
+            Some(_) => {}
+        }
+        if procs.get(name).is_some_and(|p| p.generation == generation) {
+            self.versions.send_if_modified(|m| match version {
+                Some(v) => m.insert(name.to_owned(), v) != Some(v),
+                None => m.remove(name).is_some(),
+            });
+        }
+    }
+
+    /// One run's events: the child's output to the log book, and to `tail`
+    /// when given; the MCP version its bridge reports, until its exit
+    /// clears it. Called once per launch, so what a run's bridge reports
+    /// after that exit is dropped, and a respawn starts unknown.
+    fn events(self: &Arc<Self>, name: &str, generation: u64, tail: Option<Arc<Tail>>) -> EventSink {
+        let inner = self.clone();
         let logs = self.logs.clone();
         let name = name.to_owned();
+        let ended = AtomicBool::new(false);
         Arc::new(move |e| {
             if let (
                 Some(t),
@@ -1039,7 +1093,9 @@ impl Inner {
                     logs.push_from(&name, LogSource::Stdout, l)
                 }
                 BridgeEvent::Note(l) => logs.push(&name, l),
-                BridgeEvent::Spawned { .. } | BridgeEvent::Exited(_) => {}
+                BridgeEvent::McpVersion(v) => inner.set_version(&name, generation, Some(v), &ended),
+                BridgeEvent::Exited(_) => inner.set_version(&name, generation, None, &ended),
+                BridgeEvent::Spawned { .. } => {}
             }
         })
     }
@@ -1607,10 +1663,14 @@ async fn supervise(
                 .await
             {
                 Ok(ls) => match &wire {
-                    Wire::Bridge(ep) => inner.launcher.launch(ls, ep, inner.events(&name, None)),
+                    Wire::Bridge(ep) => {
+                        inner
+                            .launcher
+                            .launch(ls, ep, inner.events(&name, generation, None))
+                    }
                     Wire::Web(_) => inner
                         .launcher
-                        .launch_web(ls, inner.events(&name, tail.clone())),
+                        .launch_web(ls, inner.events(&name, generation, tail.clone())),
                 }
                 .map_err(|e| spawn_error(&spec.command, &e)),
                 Err(m) => Err(m),

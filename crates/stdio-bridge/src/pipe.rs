@@ -993,6 +993,7 @@ impl Bridge {
             match effect {
                 EraEffect::Publish { verdict } => self.publish_probe(verdict),
                 EraEffect::Note(n) => self.event(BridgeEvent::Note(n.text())),
+                EraEffect::Version(v) => self.event(BridgeEvent::McpVersion(v)),
                 _ => {}
             }
         }
@@ -1679,14 +1680,9 @@ impl Bridge {
             return;
         };
         let mut st = self.state();
-        if let Some((publish, note)) = take_probe_answer(&mut st, id, &msg) {
+        if let Some(effects) = take_probe_answer(&mut st, id, &msg) {
             drop(st);
-            if let Some(v) = publish {
-                self.publish_probe(v);
-            }
-            if let Some(n) = note {
-                self.event(BridgeEvent::Note(n));
-            }
+            self.after_era(effects);
             return;
         }
         let Some(p) = st.pending.remove(&id) else {
@@ -1879,25 +1875,11 @@ impl Bridge {
 }
 
 /// Applies the child's answer to the bridge's own probe, if `id` is it.
-/// `Some((publish, note))`: it was; `publish` is the verdict for whoever
-/// waits, `note` a line for the log.
-fn take_probe_answer(
-    st: &mut State,
-    id: u64,
-    msg: &Value,
-) -> Option<(Option<Verdict>, Option<String>)> {
-    let mut publish = None;
-    let mut note = None;
+/// `Some(effects)`: it was; they are for [`Bridge::after_era`].
+fn take_probe_answer(st: &mut State, id: u64, msg: &Value) -> Option<Vec<EraEffect>> {
     let verdict = era::classify(msg);
-    for effect in st.era_step(EraEvent::Response { id, verdict }) {
-        match effect {
-            EraEffect::NotAProbe => return None,
-            EraEffect::Publish { verdict } => publish = Some(verdict),
-            EraEffect::Note(n) => note = Some(n.text()),
-            _ => {}
-        }
-    }
-    Some((publish, note))
+    let effects = st.era_step(EraEvent::Response { id, verdict });
+    (!effects.contains(&EraEffect::NotAProbe)).then_some(effects)
 }
 
 enum SseOrJson {

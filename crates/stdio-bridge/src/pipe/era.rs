@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::McpVersion;
+
 #[cfg(test)]
 mod tests;
 
@@ -23,6 +25,15 @@ pub(super) enum Verdict {
     Modern { supported: Vec<String> },
     /// MCP v1: any other answer, or no answer in time.
     Legacy,
+}
+
+impl Verdict {
+    fn version(&self) -> McpVersion {
+        match self {
+            Verdict::Modern { .. } => McpVersion::V2,
+            Verdict::Legacy => McpVersion::V1,
+        }
+    }
 }
 
 /// The id of the bridge's own `server/discover`: the first id the bridge
@@ -170,6 +181,9 @@ pub(super) enum EraEffect {
     Refuse2025 { supported: Vec<String> },
     /// Response: the id is not a probe's; route it through `pending`.
     NotAProbe,
+    /// The version the child is served as changed (from none, or from the
+    /// silent child's MCP v1); never while closed.
+    Version(McpVersion),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -213,7 +227,7 @@ impl EraNote {
 /// Applies one event to the probe and says what the shell must do about it,
 /// in order. Reads no clock and takes no locks.
 pub(super) fn step(probe: &mut Probe, ev: EraEvent, ctx: &EraCtx) -> Vec<EraEffect> {
-    match ev {
+    let mut fx = match ev {
         EraEvent::NeedVerdict => need_verdict(probe, ctx),
         EraEvent::Traffic2025 => match probe {
             Probe::Settled {
@@ -228,15 +242,33 @@ pub(super) fn step(probe: &mut Probe, ev: EraEvent, ctx: &EraCtx) -> Vec<EraEffe
         EraEvent::ProbeDeadline => probe_deadline(probe, ctx),
         EraEvent::InitReply { error, ok } => init_reply(probe, error.as_ref(), ok),
         EraEvent::InitUnsent => init_unsent(probe),
+    };
+    // A closed bridge's child is gone or going: no version is reported for it.
+    if ctx.closed {
+        fx.retain(|e| !matches!(e, EraEffect::Version(_)));
+    }
+    fx
+}
+
+/// The version the child is served as in `probe`; none while it is asking.
+fn served(probe: &Probe) -> Option<McpVersion> {
+    match probe {
+        Probe::Asking => None,
+        Probe::Silent { .. } => Some(McpVersion::V1),
+        Probe::Settled { verdict, .. } => Some(verdict.version()),
     }
 }
 
-/// Where every verdict becomes final.
-fn settle(probe: &mut Probe, verdict: Verdict, unanswered: bool) {
+/// Where every verdict becomes final; the [`EraEffect::Version`] to report
+/// if the version served changes with it.
+fn settle(probe: &mut Probe, verdict: Verdict, unanswered: bool) -> Option<EraEffect> {
+    let before = served(probe);
+    let now = verdict.version();
     *probe = Probe::Settled {
         verdict,
         unanswered,
     };
+    (before != Some(now)).then_some(EraEffect::Version(now))
 }
 
 fn need_verdict(probe: &Probe, ctx: &EraCtx) -> Vec<EraEffect> {
@@ -257,8 +289,12 @@ fn response(probe: &mut Probe, id: u64, verdict: Verdict, ctx: &EraCtx) -> Vec<E
     match probe.clone() {
         Probe::Asking => {
             let note = EraNote::Verdict(verdict.clone());
-            settle(probe, verdict.clone(), false);
-            vec![EraEffect::Publish { verdict }, EraEffect::Note(note)]
+            let mut fx = vec![EraEffect::Publish {
+                verdict: verdict.clone(),
+            }];
+            fx.extend(settle(probe, verdict, false));
+            fx.push(EraEffect::Note(note));
+            fx
         }
         Probe::Silent { .. } => match verdict {
             Verdict::Modern { supported } if ctx.init_in_flight => {
@@ -271,26 +307,30 @@ fn response(probe: &mut Probe, id: u64, verdict: Verdict, ctx: &EraCtx) -> Vec<E
                 let note = EraNote::Late {
                     supported: supported.clone(),
                 };
-                settle(probe, Verdict::Modern { supported }, false);
-                vec![EraEffect::Note(note)]
+                settle(probe, Verdict::Modern { supported }, false)
+                    .into_iter()
+                    .chain([EraEffect::Note(note)])
+                    .collect()
             }
-            Verdict::Legacy => {
-                settle(probe, Verdict::Legacy, false);
-                vec![EraEffect::Note(EraNote::Verdict(Verdict::Legacy))]
-            }
+            Verdict::Legacy => settle(probe, Verdict::Legacy, false)
+                .into_iter()
+                .chain([EraEffect::Note(EraNote::Verdict(Verdict::Legacy))])
+                .collect(),
         },
         Probe::Settled {
             verdict: settled,
             unanswered: true,
         } => {
-            let fx = match (&settled, verdict) {
+            let note = match (&settled, verdict) {
                 (Verdict::Legacy, Verdict::Modern { supported }) => {
-                    vec![EraEffect::Note(EraNote::StaysLegacy { supported })]
+                    Some(EraEffect::Note(EraNote::StaysLegacy { supported }))
                 }
-                _ => Vec::new(),
+                _ => None,
             };
-            settle(probe, settled, false);
-            fx
+            settle(probe, settled, false)
+                .into_iter()
+                .chain(note)
+                .collect()
         }
         Probe::Settled {
             unanswered: false, ..
@@ -307,6 +347,7 @@ fn probe_deadline(probe: &mut Probe, ctx: &EraCtx) -> Vec<EraEffect> {
         EraEffect::Publish {
             verdict: Verdict::Legacy,
         },
+        EraEffect::Version(McpVersion::V1),
         EraEffect::Note(EraNote::Timeout {
             after: ctx.probe_timeout,
         }),
@@ -323,11 +364,13 @@ fn init_reply(probe: &mut Probe, error: Option<&Value>, ok: bool) -> Vec<EraEffe
     // Without a held answer the probe has not answered, late or not.
     let answered = held.is_some();
     if ok {
-        let mut fx = vec![EraEffect::Note(EraNote::Verdict(Verdict::Legacy))];
+        let mut fx: Vec<EraEffect> = settle(probe, Verdict::Legacy, !answered)
+            .into_iter()
+            .collect();
+        fx.push(EraEffect::Note(EraNote::Verdict(Verdict::Legacy)));
         if let Some(supported) = held {
             fx.push(EraEffect::Note(EraNote::StaysLegacy { supported }));
         }
-        settle(probe, Verdict::Legacy, !answered);
         return fx;
     }
     let supported = match (error.and_then(rejection_versions), held) {
@@ -343,8 +386,10 @@ fn init_reply(probe: &mut Probe, error: Option<&Value>, ok: bool) -> Vec<EraEffe
     } else {
         EraNote::Verdict(verdict.clone())
     };
-    settle(probe, verdict, !answered);
-    vec![EraEffect::Note(note)]
+    settle(probe, verdict, !answered)
+        .into_iter()
+        .chain([EraEffect::Note(note)])
+        .collect()
 }
 
 /// The in-flight `initialize` never reached the child, so no reply will
@@ -354,14 +399,17 @@ fn init_unsent(probe: &mut Probe) -> Vec<EraEffect> {
         Probe::Silent {
             held: Some(supported),
         } => {
-            settle(
+            let version = settle(
                 probe,
                 Verdict::Modern {
                     supported: supported.clone(),
                 },
                 false,
             );
-            vec![EraEffect::Note(EraNote::Late { supported })]
+            version
+                .into_iter()
+                .chain([EraEffect::Note(EraNote::Late { supported })])
+                .collect()
         }
         _ => Vec::new(),
     }

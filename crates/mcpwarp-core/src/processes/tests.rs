@@ -37,6 +37,8 @@ pub(crate) struct FakeLauncher {
     /// Children started and not yet exited or stopped.
     pub(crate) live: Arc<AtomicUsize>,
     pub(crate) specs: Mutex<Vec<LaunchSpec>>,
+    /// Each stdio launch's event sink, to report what its bridge would.
+    pub(crate) sinks: Mutex<Vec<EventSink>>,
     next_pid: AtomicU32,
 }
 
@@ -48,6 +50,7 @@ impl FakeLauncher {
             launches: AtomicUsize::new(0),
             live: Arc::new(AtomicUsize::new(0)),
             specs: Mutex::new(Vec::new()),
+            sinks: Mutex::new(Vec::new()),
             // Pids no OS hands out, so no pidfile is written for them.
             next_pid: AtomicU32::new(3_000_000_000),
         })
@@ -239,6 +242,7 @@ impl Launcher for FakeLauncher {
         events: EventSink,
     ) -> io::Result<Box<dyn RunningChild>> {
         let act = self.next_act(spec);
+        self.sinks.lock().unwrap().push(events.clone());
         match act {
             Act::Fail(kind) => Err(io::Error::from(kind)),
             Act::Mcp => {
@@ -422,6 +426,148 @@ async fn ensure_with_the_same_spec_is_a_no_op() {
     );
     pm.shutdown().await;
     assert_eq!(l.live(), 0);
+}
+
+fn version(pm: &ProcessManager, name: &str) -> Option<McpVersion> {
+    pm.subscribe_versions().borrow().get(name).copied()
+}
+
+#[tokio::test]
+async fn a_bridged_childs_mcp_version_is_known_once_its_bridge_says_until_it_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = manager(
+        FakeLauncher::new(Act::Mcp),
+        dir.path(),
+        RestartPolicy::default(),
+    );
+    pm.ensure("echo", spec("srv")).await.unwrap();
+    // The fake child answers the bridge's probe as MCP v1 does.
+    assert!(
+        until(Duration::from_secs(5), || version(&pm, "echo")
+            == Some(McpVersion::V1))
+        .await
+    );
+    drop(pm.stop("echo"));
+    assert_eq!(version(&pm, "echo"), None);
+    pm.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_config_edit_forgets_the_old_childs_mcp_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = manager(
+        FakeLauncher::new(Act::Mcp),
+        dir.path(),
+        RestartPolicy::default(),
+    );
+    pm.ensure("echo", spec("srv")).await.unwrap();
+    assert!(until(Duration::from_secs(5), || version(&pm, "echo").is_some()).await);
+    pm.ensure("echo", spec("srv2")).await.unwrap();
+    assert_eq!(version(&pm, "echo"), None);
+    // The new child's bridge says it again.
+    assert!(
+        until(Duration::from_secs(5), || version(&pm, "echo")
+            == Some(McpVersion::V1))
+        .await
+    );
+    pm.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_forgets_every_mcp_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = manager(
+        FakeLauncher::new(Act::Mcp),
+        dir.path(),
+        RestartPolicy::default(),
+    );
+    pm.ensure("a", spec("srv")).await.unwrap();
+    pm.ensure("b", spec("srv")).await.unwrap();
+    let versions = pm.subscribe_versions();
+    assert!(until(Duration::from_secs(5), || versions.borrow().len() == 2).await);
+    pm.shutdown().await;
+    assert!(pm.subscribe_versions().borrow().is_empty());
+}
+
+#[tokio::test]
+async fn an_exit_forgets_the_mcp_version_and_a_stale_launch_writes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = manager(
+        FakeLauncher::new(Act::Forever),
+        dir.path(),
+        RestartPolicy::default(),
+    );
+    pm.ensure("echo", spec("srv")).await.unwrap();
+    let current = generation(&pm, "echo");
+    let run1 = pm.inner.events("echo", current, None);
+
+    run1(BridgeEvent::Spawned { pid: 1 });
+    run1(BridgeEvent::McpVersion(McpVersion::V1));
+    assert_eq!(version(&pm, "echo"), Some(McpVersion::V1));
+    run1(BridgeEvent::McpVersion(McpVersion::V2));
+    assert_eq!(version(&pm, "echo"), Some(McpVersion::V2), "a late flip");
+    run1(exited());
+    assert_eq!(version(&pm, "echo"), None, "an exit forgets it");
+
+    let run2 = pm.inner.events("echo", current, None);
+    run2(BridgeEvent::Spawned { pid: 2 });
+    assert_eq!(version(&pm, "echo"), None, "a respawn starts unknown");
+
+    // A replaced launch's bridge, still talking, writes nothing.
+    let stale = pm.inner.events("echo", current - 1, None);
+    stale(BridgeEvent::McpVersion(McpVersion::V2));
+    assert_eq!(version(&pm, "echo"), None);
+    run2(BridgeEvent::McpVersion(McpVersion::V1));
+    stale(exited());
+    assert_eq!(version(&pm, "echo"), Some(McpVersion::V1), "nor clears");
+
+    // Nor does a stopped one bring it back.
+    drop(pm.stop("echo"));
+    run2(BridgeEvent::McpVersion(McpVersion::V2));
+    assert_eq!(version(&pm, "echo"), None);
+    pm.shutdown().await;
+}
+
+fn exited() -> BridgeEvent {
+    BridgeEvent::Exited(stdio_bridge::Exit {
+        code: Some(0),
+        signal: None,
+        uptime: Duration::ZERO,
+    })
+}
+
+#[tokio::test]
+async fn a_version_reported_after_its_runs_exit_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = manager(
+        FakeLauncher::new(Act::Forever),
+        dir.path(),
+        RestartPolicy::default(),
+    );
+    pm.ensure("echo", spec("srv")).await.unwrap();
+    let g = generation(&pm, "echo");
+
+    let run1 = pm.inner.events("echo", g, None);
+    run1(BridgeEvent::Spawned { pid: 1 });
+    run1(BridgeEvent::McpVersion(McpVersion::V2));
+    run1(exited());
+    run1(BridgeEvent::McpVersion(McpVersion::V2));
+    assert_eq!(version(&pm, "echo"), None, "late, before the next run");
+
+    let run2 = pm.inner.events("echo", g, None);
+    run2(BridgeEvent::Spawned { pid: 2 });
+    run1(BridgeEvent::McpVersion(McpVersion::V2));
+    assert_eq!(version(&pm, "echo"), None, "late, after the next spawn");
+
+    run2(BridgeEvent::McpVersion(McpVersion::V1));
+    assert_eq!(
+        version(&pm, "echo"),
+        Some(McpVersion::V1),
+        "the new run's own"
+    );
+    run1(BridgeEvent::McpVersion(McpVersion::V2));
+    assert_eq!(version(&pm, "echo"), Some(McpVersion::V1), "never over it");
+    pm.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]

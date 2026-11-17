@@ -7,7 +7,7 @@
   import { envProblem } from "$lib/command";
   import { envChanges, type SettingsRow } from "$lib/packages";
   import { fieldsOf, fieldsProblem, sameTransport, toTransport } from "$lib/transport";
-  import { runsAs } from "$lib/words";
+  import { mcpVersion, runsAs } from "$lib/words";
   import EnvRows from "./EnvRows.svelte";
   import ModeFields from "./ModeFields.svelte";
   import Sheet from "./Sheet.svelte";
@@ -31,6 +31,7 @@
   const modeError = $derived(fieldsProblem(mode));
   const modeChanged = $derived(modeError === null && !sameTransport(savedTransport, toTransport(mode)));
   const runs = $derived(runsAs(savedTransport));
+  const version = $derived(mcpVersion(server));
   const canSave = $derived(
     !saving && envProblem(rows) === null && modeError === null && (envChanged || modeChanged),
   );
@@ -68,6 +69,7 @@
 <Sheet title="Settings for {server.name}" width={540} {footer} {onclose}>
   <form id="server-settings" class="form" onsubmit={save}>
     {#if runs}<p class="runs">{runs}</p>{/if}
+    {#if version}<p class="version">{version.dated}</p>{/if}
     <EnvRows
       bind:rows
       kept={saved}
@@ -93,7 +95,8 @@
     display: grid;
     gap: 14px;
   }
-  .runs {
+  .runs,
+  .version {
     font-size: 13px;
     color: var(--ink-2);
   }

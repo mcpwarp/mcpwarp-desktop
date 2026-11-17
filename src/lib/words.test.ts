@@ -6,6 +6,7 @@ import {
   clock,
   exitWords,
   formatCode,
+  mcpVersion,
   presenceLabels,
   runsAs,
   serverStatus,
@@ -21,11 +22,12 @@ function server(state: ServerView["state"], enabled = true): ServerView {
     enabled,
     state,
     process: null,
+    mcp_version: null,
   };
 }
 
 function command(process: ProcessState, state: ServerView["state"] = { state: "pending" }, enabled = true): ServerView {
-  return { name: "cmd", target: { type: "stdio", command: "npx" }, enabled, state, process };
+  return { name: "cmd", target: { type: "stdio", command: "npx" }, enabled, state, process, mcp_version: null };
 }
 
 const active: ServerView["state"] = { state: "active", id: "1", url: "u" };
@@ -132,8 +134,27 @@ describe("process words", () => {
   });
 
   it("a target from a newer app", () => {
-    const s: ServerView = { name: "pkg", target: { type: "unknown" }, enabled: true, state: { state: "failed", message: "" }, process: null };
+    const s: ServerView = { name: "pkg", target: { type: "unknown" }, enabled: true, state: { state: "failed", message: "" }, process: null, mcp_version: null };
     expect(serverStatus(s, connected).word).toBe("Needs a newer version of mcpwarp");
+  });
+
+  it("names the MCP version only while the process runs and it is known", () => {
+    const running: ProcessState = { state: "running", pid: 7, since_ms: 0 };
+    expect(mcpVersion({ ...command(running), mcp_version: "v1" })).toEqual({
+      label: "MCP v1",
+      dated: "MCP v1 (2025-11-25 and earlier)",
+    });
+    expect(mcpVersion({ ...command(running), mcp_version: "v2" })).toEqual({
+      label: "MCP v2",
+      dated: "MCP v2 (2026-07-28)",
+    });
+    expect(mcpVersion(command(running))).toBeNull();
+    // A fast verdict comes while the process is still starting.
+    expect(mcpVersion({ ...command({ state: "starting" }), mcp_version: "v1" })).toBeNull();
+    const restarting: ProcessState = { state: "restarting", in_ms: 1000, attempt: 1, last_exit: exit1, message: null };
+    expect(mcpVersion({ ...command(restarting), mcp_version: "v2" })).toBeNull();
+    expect(mcpVersion({ ...command({ state: "stopped" }), mcp_version: "v1" })).toBeNull();
+    expect(mcpVersion({ ...server(active), mcp_version: "v1" })).toBeNull();
   });
 });
 

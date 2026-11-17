@@ -3,7 +3,7 @@
   import { shortLocal } from "$lib/normalize";
   import { packageLabel } from "$lib/packages";
   import { app } from "$lib/state.svelte";
-  import { LABELS, serverStatus } from "$lib/words";
+  import { LABELS, mcpVersion, serverStatus } from "$lib/words";
   import CopyButton from "./CopyButton.svelte";
   import ConnectPopover from "./ConnectPopover.svelte";
   import Tooltip from "./Tooltip.svelte";
@@ -36,6 +36,7 @@
   $effect(() => () => clearTimeout(blurTimer));
 
   const status = $derived(serverStatus(server, app.tunnel));
+  const version = $derived(mcpVersion(server));
   const publicUrl = $derived(server.state.state === "active" ? server.state.url : null);
   const local = $derived(
     server.target.type === "http"
@@ -275,6 +276,7 @@
 
   <div class="route">
     <span class="local mono" title={localTitle}>{local}</span>
+    {#if version}<span class="version mono" title={version.dated}>{version.label}</span>{/if}
     <span class="warp" class:on={online} aria-hidden="true"><i></i></span>
     {#if publicUrl}
       <div class="pill">
@@ -376,6 +378,18 @@
     max-width: 30%;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  /* Short and fixed, so it never truncates; the public address gives way first.
+     A hairline chip, so it never reads as part of the command beside it. */
+  .version {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    flex: none;
+    margin-left: 8px;
+    padding: 1px 7px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
   }
   .warp {
     position: relative;

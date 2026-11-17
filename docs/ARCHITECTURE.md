@@ -301,7 +301,8 @@ at any time.
 - Server row: name, status dot, public URL, Copy button, a "?" that opens
   client setup help, and inline buttons (Pause or Resume / Logs / Settings
   for servers that run here / Remove). Remove asks first with an
-  inline confirmation in the same spot. Plain words, no protocol jargon.
+  inline confirmation in the same spot. Plain words; the only protocol
+  names on screen are MCP v1 and MCP v2 (a stdio server's version).
 - Tray icon with connection state (a hollow red ring while traffic is
   stopped), Open, Pause all servers, Stop all traffic / Resume traffic and
   Quit. Closing the window hides to tray; the tunnel keeps running.

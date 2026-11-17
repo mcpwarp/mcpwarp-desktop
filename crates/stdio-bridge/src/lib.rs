@@ -85,7 +85,7 @@ impl Default for BridgeConfig {
     }
 }
 
-/// What a bridge and its child report, for logs and supervision.
+/// What a bridge and its child report, for logs, supervision and the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BridgeEvent {
     Spawned {
@@ -100,6 +100,18 @@ pub enum BridgeEvent {
     ServerLog(String),
     /// Something the bridge itself wants in the log.
     Note(String),
+    /// The MCP version the child is served as now: once the probe answers
+    /// or its deadline passes, and again only if that changes.
+    McpVersion(McpVersion),
+}
+
+/// The MCP version one child process speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpVersion {
+    /// 2025-11-25 and earlier.
+    V1,
+    /// 2026-07-28 and later.
+    V2,
 }
 
 /// Receives [`BridgeEvent`]s. Called from I/O tasks: must not block.

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
+use stdio_bridge::McpVersion;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -155,6 +156,10 @@ impl EngineHandle {
             logs: opts.logs.clone(),
             shut_down: false,
             proc_states: opts.processes.as_ref().map(ProcessManager::subscribe),
+            proc_versions: opts
+                .processes
+                .as_ref()
+                .map(ProcessManager::subscribe_versions),
             proc_targets: opts
                 .processes
                 .as_ref()
@@ -452,6 +457,7 @@ struct Engine {
     shut_down: bool,
     processes: Option<ProcessManager>,
     proc_states: Option<watch::Receiver<BTreeMap<String, ProcessState>>>,
+    proc_versions: Option<watch::Receiver<BTreeMap<String, McpVersion>>>,
     /// Where each child is reached now; routes follow it.
     proc_targets: Option<watch::Receiver<BTreeMap<String, Reach>>>,
     snapshot: watch::Sender<EngineSnapshot>,
@@ -515,6 +521,7 @@ impl Engine {
             let next_timer = self.next_timer();
             tokio::select! {
                 alive = proc_changed(&mut self.proc_states) => if !alive { self.proc_states = None },
+                alive = proc_changed(&mut self.proc_versions) => if !alive { self.proc_versions = None },
                 alive = proc_changed(&mut self.proc_targets) => {
                     if alive {
                         self.follow_targets();
@@ -1711,6 +1718,7 @@ impl Engine {
 
     fn publish(&self) {
         let procs = self.proc_states.as_ref().map(|r| r.borrow().clone());
+        let versions = self.proc_versions.as_ref().map(|r| r.borrow().clone());
         let snap = EngineSnapshot {
             tunnel: self.tunnel.clone(),
             servers: self
@@ -1733,6 +1741,10 @@ impl Engine {
                                 },
                             )
                     }),
+                    mcp_version: versions
+                        .as_ref()
+                        .filter(|_| s.cfg.target.is_process())
+                        .and_then(|v| v.get(&s.cfg.name).copied()),
                 })
                 .collect(),
         };

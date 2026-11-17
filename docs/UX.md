@@ -64,6 +64,10 @@ server to an AI app" (Claude, ChatGPT, Other). Opening it with Enter or Space
 moves focus to its first control; a mouse open leaves focus on the button.
 Esc (layer stack) or a click outside closes it, and focus goes back to the
 button if it was inside. Only one row's popover is open at a time.
+A running stdio server's address line names its MCP version after the
+local label, `MCP v1` or `MCP v2`, once it is known; these are the only
+protocol names on screen. The label's tooltip and the server's Settings give
+the dated form (`MCP v2 (2026-07-28)`, `MCP v1 (2025-11-25 and earlier)`).
 Strings live in `LABELS` and the status functions in `src/lib/words.ts`.
 
 The window uses standard OS decorations, so the bar has no drag region.

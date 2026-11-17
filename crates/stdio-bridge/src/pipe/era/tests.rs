@@ -408,6 +408,14 @@ fn stays_legacy(versions: &[&str]) -> EraEffect {
     })
 }
 
+fn v1() -> EraEffect {
+    EraEffect::Version(McpVersion::V1)
+}
+
+fn v2() -> EraEffect {
+    EraEffect::Version(McpVersion::V2)
+}
+
 fn refuse(versions: &[&str]) -> EraEffect {
     EraEffect::Refuse2025 {
         supported: strs(versions),
@@ -421,6 +429,7 @@ fn deadline() -> EraEvent {
 fn timeout_fx() -> Vec<EraEffect> {
     vec![
         publish(Verdict::Legacy),
+        v1(),
         note(EraNote::Timeout {
             after: PROBE_TIMEOUT,
         }),
@@ -558,21 +567,21 @@ fn section_responses() -> Vec<Entry> {
             "probe_answered_modern",
             asking(),
             resp(PROBE_ID, modern_v(M26)),
-            vec![publish(modern_v(M26)), said(modern_v(M26))],
+            vec![publish(modern_v(M26)), v2(), said(modern_v(M26))],
             modern(M26),
         ),
         row(
             "probe_answered_modern_with_several_versions",
             asking(),
             resp(PROBE_ID, dual.clone()),
-            vec![publish(dual.clone()), said(dual)],
+            vec![publish(dual.clone()), v2(), said(dual)],
             modern(M27),
         ),
         row(
             "probe_answered_legacy",
             asking(),
             resp(PROBE_ID, Verdict::Legacy),
-            vec![publish(Verdict::Legacy), said(Verdict::Legacy)],
+            vec![publish(Verdict::Legacy), v1(), said(Verdict::Legacy)],
             legacy(),
         ),
         init_row(
@@ -593,14 +602,14 @@ fn section_responses() -> Vec<Entry> {
             "silent_probe_answered_modern_late_upgrades",
             silent(),
             resp(PROBE_ID, modern_v(M26)),
-            vec![late_note(M26)],
+            vec![v2(), late_note(M26)],
             modern(M26),
         ),
         row(
             "silent_probe_answered_modern_late_with_several_versions",
             silent(),
             resp(PROBE_ID, modern_v(M27)),
-            vec![late_note(M27)],
+            vec![v2(), late_note(M27)],
             modern(M27),
         ),
         row(
@@ -666,6 +675,7 @@ fn section_responses() -> Vec<Entry> {
             vec![],
             modern(M26),
         ),
+        // ... and reports no version for a child that is gone or going.
         closed_row(
             "closed_bridge_still_takes_a_probe_answer",
             asking(),
@@ -766,14 +776,14 @@ fn section_init() -> Vec<Entry> {
             "rejection_naming_2026_settles_a_silent_child_modern",
             silent(),
             rejected(rej_modern()),
-            vec![said(modern_v(M26))],
+            vec![v2(), said(modern_v(M26))],
             modern_unanswered(M26),
         ),
         row(
             "rejection_naming_several_2026_versions_settles_a_silent_child_modern",
             silent(),
             rejected(rej_modern_several()),
-            vec![said(modern_v(M27))],
+            vec![v2(), said(modern_v(M27))],
             modern_unanswered(M27),
         ),
         // ... any other rejection shows nothing.
@@ -852,28 +862,28 @@ fn section_init() -> Vec<Entry> {
             "bare_rejection_after_a_held_answer_settles_modern",
             held(M27),
             rejected(rej_bare()),
-            vec![late_note(M27)],
+            vec![v2(), late_note(M27)],
             modern(M27),
         ),
         row(
             "other_rejection_after_a_held_answer_settles_modern",
             held(M26),
             rejected(rej_other()),
-            vec![late_note(M26)],
+            vec![v2(), late_note(M26)],
             modern(M26),
         ),
         row(
             "rejection_naming_both_eras_after_a_held_answer_settles_modern",
             held(M26),
             rejected(rej_dual()),
-            vec![late_note(M26)],
+            vec![v2(), late_note(M26)],
             modern(M26),
         ),
         row(
             "rejection_naming_2026_after_a_held_answer_settles_modern_on_its_list",
             held(M26),
             rejected(rej_modern_several()),
-            vec![late_note(M27)],
+            vec![v2(), late_note(M27)],
             modern(M27),
         ),
         // An `initialize` that never reached the child settles a held answer
@@ -882,7 +892,7 @@ fn section_init() -> Vec<Entry> {
             "initialize_unsent_settles_a_held_answer",
             held(M26),
             EraEvent::InitUnsent,
-            vec![late_note(M26)],
+            vec![v2(), late_note(M26)],
             modern(M26),
         ),
         row(
@@ -952,7 +962,7 @@ fn section_traces() -> Vec<Entry> {
             go(Traffic2025, vec![]),
             go(
                 resp(PROBE_ID, modern_v(M26)),
-                vec![publish(modern_v(M26)), said(modern_v(M26))],
+                vec![publish(modern_v(M26)), v2(), said(modern_v(M26))],
             ),
             go(NeedVerdict, vec![Answer(modern_v(M26))]),
             go(
@@ -972,7 +982,7 @@ fn section_traces() -> Vec<Entry> {
             go(NeedVerdict, vec![Wait]),
             go(deadline(), timeout_fx()),
             go(NeedVerdict, vec![Answer(Verdict::Legacy)]),
-            go(resp(PROBE_ID, modern_v(M26)), vec![late_note(M26)]),
+            go(resp(PROBE_ID, modern_v(M26)), vec![v2(), late_note(M26)]),
             go(NeedVerdict, vec![Answer(modern_v(M26))]),
             go(
                 Traffic2025,
@@ -1004,7 +1014,7 @@ fn section_traces() -> Vec<Entry> {
         vec![
             go(deadline(), timeout_fx()),
             go_init(resp(PROBE_ID, modern_v(M26)), vec![]),
-            go(rejected(rej_bare()), vec![late_note(M26)]),
+            go(rejected(rej_bare()), vec![v2(), late_note(M26)]),
             go(NeedVerdict, vec![Answer(modern_v(M26))]),
         ],
         modern(M26),
@@ -1028,7 +1038,7 @@ fn section_traces() -> Vec<Entry> {
         asking(),
         vec![
             go(deadline(), timeout_fx()),
-            go(rejected(rej_modern()), vec![said(modern_v(M26))]),
+            go(rejected(rej_modern()), vec![v2(), said(modern_v(M26))]),
             go(NeedVerdict, vec![Answer(modern_v(M26))]),
             go(resp(PROBE_ID, modern_v(M26)), vec![]),
             go(resp(PROBE_ID, modern_v(M26)), vec![EraEffect::NotAProbe]),
@@ -1042,7 +1052,7 @@ fn section_traces() -> Vec<Entry> {
         vec![
             go(deadline(), timeout_fx()),
             go_init(resp(PROBE_ID, modern_v(M26)), vec![]),
-            go(EraEvent::InitUnsent, vec![late_note(M26)]),
+            go(EraEvent::InitUnsent, vec![v2(), late_note(M26)]),
             go(NeedVerdict, vec![Answer(modern_v(M26))]),
             go(resp(PROBE_ID, modern_v(M26)), vec![EraEffect::NotAProbe]),
         ],
@@ -1168,6 +1178,29 @@ fn the_table() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Along every trace the version reported changes at most twice (MCP v1 at
+/// the deadline, then MCP v2 once) and is never reported twice in a row.
+#[test]
+fn traces_report_each_version_once() {
+    for entry in table() {
+        let Entry::Trace(t) = entry else { continue };
+        let versions: Vec<McpVersion> = t
+            .steps
+            .iter()
+            .flat_map(|s| &s.effects)
+            .filter_map(|e| match e {
+                EraEffect::Version(v) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            versions.len() <= 2 && versions.windows(2).all(|w| w[0] != w[1]),
+            "{}: {versions:?}",
+            t.name
+        );
+    }
 }
 
 #[test]

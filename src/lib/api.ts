@@ -223,6 +223,8 @@ export interface ServerView {
   state: ServerState;
   /** `null` for servers mcpwarp doesn't run itself. */
   process: ProcessState | null;
+  /** The MCP version a stdio server's process speaks; `null` until known, and for every other server. */
+  mcp_version: "v1" | "v2" | null;
 }
 
 export interface EngineSnapshot {

@@ -4,6 +4,7 @@ use std::time::Duration;
 use http_body_util::BodyExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
+use crate::McpVersion;
 use crate::testing::{FakeConfig, FakeEnd, FakeEra, FakeServer};
 
 type Events = Arc<Mutex<Vec<BridgeEvent>>>;
@@ -1789,6 +1790,7 @@ async fn a_late_probe_answer_upgrades_the_verdict() {
     let task = tokio::spawn(async move { b.handle(post(&modern_call(2, "y"), None)).await });
     answer_echo(&mut t).await;
     assert_eq!(text(&last(task.await.unwrap()).await), "y");
+    assert_eq!(versions(&t.events), [McpVersion::V1, McpVersion::V2]);
     let notes = t.events.lock().unwrap();
     assert!(
         notes
@@ -1825,6 +1827,7 @@ async fn a_late_v1_probe_answer_settles_v1_and_logs_the_verdict() {
             "The server speaks MCP v1 (protocol 2025-11-25 and earlier).",
         ]
     );
+    assert_eq!(versions(&t.events), [McpVersion::V1], "reported once");
 }
 
 #[tokio::test]
@@ -1968,6 +1971,7 @@ async fn an_unsupported_version_error_to_the_probe_is_modern_and_keeps_only_the_
             supported: vec!["2026-07-28".into()]
         }
     );
+    assert_eq!(versions(&t.events), [McpVersion::V2]);
 }
 
 #[tokio::test]
@@ -3815,6 +3819,7 @@ async fn an_error_answer_is_legacy_at_once_for_everyone_waiting_and_never_asked_
     }
     assert!(is_settled_legacy(&t.b));
     assert_eq!(t.b.pending_len(), 0);
+    assert_eq!(versions(&t.events), [McpVersion::V1]);
 
     // Nothing is asked again, however much later.
     refused_at_once(&t.b, 4).await;
@@ -3972,6 +3977,18 @@ fn notes(events: &Events) -> Vec<String> {
         .iter()
         .filter_map(|e| match e {
             BridgeEvent::Note(n) => Some(n.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn versions(events: &Events) -> Vec<McpVersion> {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            BridgeEvent::McpVersion(v) => Some(*v),
             _ => None,
         })
         .collect()

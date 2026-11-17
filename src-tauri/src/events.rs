@@ -92,6 +92,7 @@ mod tests {
     use mcpwarp_core::logs::LogSource;
     use mcpwarp_core::processes::{Exit, ProcessState};
     use serde_json::json;
+    use stdio_bridge::McpVersion;
 
     fn snap(tunnel: TunnelState, states: &[(&str, ServerState)]) -> EngineSnapshot {
         EngineSnapshot {
@@ -106,6 +107,7 @@ mod tests {
                     enabled: !matches!(state, ServerState::DisabledLocal),
                     state: state.clone(),
                     process: None,
+                    mcp_version: None,
                 })
                 .collect(),
         }
@@ -173,11 +175,12 @@ mod tests {
                            "hint": {"kind": "connection_limit", "message": "3 of 3"}},
                 "servers": [
                     {"name": "off", "target": {"type": "http", "url": "http://127.0.0.1:3000/mcp"},
-                     "enabled": false, "state": {"state": "disabled_local"}, "process": null},
+                     "enabled": false, "state": {"state": "disabled_local"}, "process": null,
+                     "mcp_version": null},
                     {"name": "bad", "target": {"type": "http", "url": "http://127.0.0.1:3000/mcp"},
                      "enabled": true,
                      "state": {"state": "rejected", "code": "QUOTA_EXCEEDED", "message": "limit"},
-                     "process": null},
+                     "process": null, "mcp_version": null},
                 ]
             })
         );
@@ -202,6 +205,7 @@ mod tests {
                 gave_up: true,
                 retry_in_ms: None,
             }),
+            mcp_version: None,
         };
         assert_eq!(
             serde_json::to_value(&cmd).unwrap(),
@@ -209,8 +213,20 @@ mod tests {
                    "target": {"type": "stdio", "command": "npx", "args": ["-y"], "env_keys": ["TOKEN"]},
                    "enabled": true, "state": {"state": "pending"},
                    "process": {"state": "crashed", "message": "m", "gave_up": true, "retry_in_ms": null,
-                               "last_exit": {"code": 1, "signal": null, "uptime_ms": 200}}})
+                               "last_exit": {"code": 1, "signal": null, "uptime_ms": 200}},
+                   "mcp_version": null})
         );
+        for (version, wire) in [(McpVersion::V1, "v1"), (McpVersion::V2, "v2")] {
+            let running = ServerView {
+                process: Some(ProcessState::Running {
+                    pid: 7,
+                    since_ms: 1,
+                }),
+                mcp_version: Some(version),
+                ..cmd.clone()
+            };
+            assert_eq!(serde_json::to_value(&running).unwrap()["mcp_version"], wire);
+        }
         let pkg = ServerView {
             target: Target::Package {
                 registry: mcpwarp_core::config::Registry::Pypi,
@@ -233,7 +249,8 @@ mod tests {
                    "target": {"type": "package", "registry": "pypi", "package": "mcp-server-fetch",
                               "version": "2025.4.7"},
                    "enabled": true, "state": {"state": "pending"},
-                   "process": {"state": "installing", "phase": "downloading"}})
+                   "process": {"state": "installing", "phase": "downloading"},
+                   "mcp_version": null})
         );
         let mut web = pkg.clone();
         if let Some(t) = web.target.transport_mut() {

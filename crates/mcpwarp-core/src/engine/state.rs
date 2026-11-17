@@ -1,5 +1,6 @@
 use serde::{Serialize, Serializer};
 use std::time::Duration;
+use stdio_bridge::McpVersion;
 use ws_mixer::{DisconnectReason, ErrorCode, TokenError};
 use ws_mixer_mcpwarp::RegisterErrorCode;
 
@@ -92,6 +93,18 @@ pub struct ServerView {
     pub state: ServerState,
     /// The child process, for process-backed servers; `None` for HTTP ones.
     pub process: Option<ProcessState>,
+    /// The MCP version a stdio child is served as (`"v1"`/`"v2"`), once its
+    /// bridge knows; `None` otherwise.
+    #[serde(serialize_with = "wire_version")]
+    pub mcp_version: Option<McpVersion>,
+}
+
+fn wire_version<S: Serializer>(v: &Option<McpVersion>, s: S) -> Result<S::Ok, S::Error> {
+    v.map(|v| match v {
+        McpVersion::V1 => "v1",
+        McpVersion::V2 => "v2",
+    })
+    .serialize(s)
 }
 
 impl ServerView {
