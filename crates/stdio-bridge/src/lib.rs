@@ -29,7 +29,7 @@ pub use stderr::strip_ansi;
 
 /// How long the bridge's own `server/discover` waits for an answer by
 /// default. Long, because a cold-starting modern child that has not answered
-/// by then is taken for a legacy one.
+/// by then is served as MCP v1 until it answers.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Limits and timings of one bridge. The defaults are the documented ones.

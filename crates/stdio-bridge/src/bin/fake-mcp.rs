@@ -5,7 +5,7 @@
 //! `--stdout-noise`, `--stderr-flood`, `--slow MS`, `--notify-every MS`,
 //! `--ignore-eof`, `--ignore-sigterm`, `--grandchild`, `--echo-client-info`,
 //! `--close-stdout` (closes stdout at once and keeps running),
-//! `--era legacy|legacy-silent|modern|dual-ts|dual-py` (see `FakeEra`; default `legacy`).
+//! `--era legacy|legacy-silent|modern` (see `FakeEra`; default `legacy`).
 //! `--http` serves Streamable HTTP instead of stdio, like a package that
 //! is a web server: on `$PORT` (else any free port), at `--http-path P`
 //! (default `/mcp`); `--http-port N` listens on N whatever `$PORT` says.
@@ -15,7 +15,6 @@
 //! [`MAX_LIFE`], so a test that fails to reap leaks nothing for long.
 
 #[path = "../testing.rs"]
-#[allow(dead_code)]
 mod testing;
 
 use std::time::Duration;
@@ -94,8 +93,6 @@ fn main() {
                     Some("legacy") => FakeEra::Legacy,
                     Some("legacy-silent") => FakeEra::LegacySilent,
                     Some("modern") => FakeEra::Modern,
-                    Some("dual-ts") => FakeEra::DualTs,
-                    Some("dual-py") => FakeEra::DualPy,
                     other => {
                         eprintln!("fake-mcp: unknown --era {}", other.unwrap_or("(missing)"));
                         std::process::exit(2);

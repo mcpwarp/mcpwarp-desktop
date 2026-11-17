@@ -16,8 +16,9 @@
 //! Each case binds its own endpoint in front of a fresh child, started
 //! through `stdin-tap.mjs` so the test can count what the bridge wrote to
 //! it, and runs its steps in order. Cases run side by side. What follows
-//! from our bridge and probe is asserted; what the SDKs do depending on
-//! which era reaches a child first is printed.
+//! from our bridge and probe is asserted: the bridge's own `server/discover`
+//! is the child's first line, and its answer decides one MCP version for the
+//! whole process, whichever client arrives first.
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -399,7 +400,6 @@ enum Done {
 }
 
 struct Tapped {
-    at_ms: u64,
     method: String,
     bridge: bool,
     enveloped: bool,
@@ -438,13 +438,12 @@ impl Case {
             .collect()
     }
 
-    fn bridge_probes(&self) -> Vec<u64> {
-        let first = self.tapped.first().map_or(0, |t| t.at_ms);
+    /// `server/discover` lines the bridge wrote.
+    fn bridge_probes(&self) -> usize {
         self.tapped
             .iter()
             .filter(|t| t.bridge && t.method == "server/discover")
-            .map(|t| t.at_ms - first)
-            .collect()
+            .count()
     }
 
     fn client_discovers(&self) -> usize {
@@ -471,6 +470,13 @@ impl Case {
     fn child_saw(&self, method: &str) -> bool {
         self.tapped.iter().any(|t| t.method == method)
     }
+
+    /// The first line on the child's stdin is the bridge's own `server/discover`.
+    fn first_line_is_the_bridge_probe(&self) -> bool {
+        self.tapped
+            .first()
+            .is_some_and(|t| t.bridge && t.method == "server/discover")
+    }
 }
 
 /// Every case sends its child at least the bridge's probe, so a missing or
@@ -481,11 +487,9 @@ fn parse_tap(path: &Path) -> Result<Vec<Tapped>, String> {
     let tapped: Vec<Tapped> = text
         .lines()
         .filter_map(|l| {
-            let (at, json) = l.split_once('\t')?;
-            let v: Value = serde_json::from_str(json).ok()?;
+            let v: Value = serde_json::from_str(l).ok()?;
             let name = v["params"]["_meta"]["io.modelcontextprotocol/clientInfo"]["name"].as_str();
             Some(Tapped {
-                at_ms: at.parse().ok()?,
                 method: v["method"].as_str()?.to_owned(),
                 bridge: name == Some(BRIDGE_PROBE_NAME),
                 enveloped: name.is_some(),
@@ -717,7 +721,7 @@ fn describe(case: &Case) -> String {
             .join(", ")
     );
     s += &format!(
-        "  bridge probes at +ms {:?}, client discovers {}, stderr lines {}, stop {:?}\n",
+        "  bridge probes {}, client discovers {}, stderr lines {}, stop {:?}\n",
         case.bridge_probes(),
         case.client_discovers(),
         case.stderr_lines,
@@ -807,6 +811,12 @@ fn check(case: &Case) -> Vec<String> {
     c.that(case.tap_error.is_none(), || {
         case.tap_error.clone().unwrap_or_default()
     });
+    c.that(case.first_line_is_the_bridge_probe(), || {
+        format!(
+            "the child's first line is {:?}, not the bridge's server/discover",
+            case.tapped.first().map(|t| &t.method)
+        )
+    });
     // The tap exits non-zero when the child dies by a signal, so 0 means
     // the child saw stdin close and left on its own.
     c.that(case.exit.code == Some(0), || {
@@ -843,6 +853,33 @@ fn check(case: &Case) -> Vec<String> {
         );
     };
 
+    // A 2025 client on an MCP v2 server: the bridge's own -32022 as a 400 that
+    // names 2026-07-28, and no `initialize` ever reaches the child.
+    let refused_by_the_bridge = |c: &mut Checks, run: &ClientRun| {
+        c.that(readable(run), || {
+            format!(
+                "{}: {:?} {}",
+                run.client.name(),
+                run.error(),
+                run.statuses()
+            )
+        });
+        let inits = run.posts("initialize");
+        c.that(
+            !inits.is_empty()
+                && inits.iter().all(|h| {
+                    h["body"].as_str().is_some_and(|t| {
+                        t.contains("-32022")
+                            && t.contains("This server speaks MCP v2 (protocol 2026-07-28)")
+                    })
+                }),
+            || "400 body is not the bridge's -32022".into(),
+        );
+        c.that(!case.child_saw("initialize"), || {
+            "an initialize reached a 2026 child".into()
+        });
+    };
+
     match case.id {
         "P1" => {
             let (a, b) = (clients[0], clients[1]);
@@ -859,8 +896,8 @@ fn check(case: &Case) -> Vec<String> {
                 format!("negotiated {:?}", a.version())
             });
             c.that(b.worked(), || format!("c1: {:?}", b.error()));
-            c.that(case.bridge_probes().len() == 1, || {
-                format!("bridge probes {:?}", case.bridge_probes())
+            c.that(case.bridge_probes() == 1, || {
+                format!("bridge probes {}", case.bridge_probes())
             });
             c.that(case.client_discovers() == 0, || {
                 "a client discover reached a 2025 child".into()
@@ -875,8 +912,8 @@ fn check(case: &Case) -> Vec<String> {
             });
             // The one probe settled the verdict for every client after it;
             // c1 sends no discover.
-            c.that(case.bridge_probes().len() == 1, || {
-                format!("bridge probes {:?}", case.bridge_probes())
+            c.that(case.bridge_probes() == 1, || {
+                format!("bridge probes {}", case.bridge_probes())
             });
             c.that(case.client_discovers() == 0, || {
                 "a client discover reached a 2025 child".into()
@@ -906,17 +943,7 @@ fn check(case: &Case) -> Vec<String> {
                     }),
                 || "listen did not deliver".into(),
             );
-            c.that(readable(b), || {
-                format!("c1: {:?} {}", b.error(), b.statuses())
-            });
-            let inits = b.posts("initialize");
-            c.that(
-                !inits.is_empty()
-                    && inits
-                        .iter()
-                        .all(|h| h["body"].as_str().is_some_and(|t| t.contains("-32022"))),
-                || "400 body is not the child's -32022".into(),
-            );
+            refused_by_the_bridge(&mut c, b);
             c.that(case.cancellations() == (1, 0), || {
                 format!(
                     "(bridge-enveloped, bare) cancellations at the child: {:?}",
@@ -924,12 +951,22 @@ fn check(case: &Case) -> Vec<String> {
                 )
             });
         }
-        "P6" => c.that(case.cancellations() == (1, 0), || {
-            format!(
-                "(bridge-enveloped, bare) cancellations at the child: {:?}",
-                case.cancellations()
-            )
-        }),
+        "P4" => {
+            let (a, b) = (clients[0], clients[1]);
+            modern_stateless(&mut c, a);
+            refused_by_the_bridge(&mut c, b);
+        }
+        "P6" => {
+            let (a, b) = (clients[0], clients[1]);
+            modern_stateless(&mut c, a);
+            refused_by_the_bridge(&mut c, b);
+            c.that(case.cancellations() == (1, 0), || {
+                format!(
+                    "(bridge-enveloped, bare) cancellations at the child: {:?}",
+                    case.cancellations()
+                )
+            });
+        }
         "P8" => {
             let r = clients[0];
             c.that(r.worked(), || format!("cpy: {:?} {}", r.error(), r.stderr));
@@ -937,8 +974,8 @@ fn check(case: &Case) -> Vec<String> {
             c.that(case.child_saw("initialize"), || {
                 "cpy never reached the child's initialize".into()
             });
-            c.that(case.bridge_probes().len() == 1, || {
-                format!("bridge probes {:?}", case.bridge_probes())
+            c.that(case.bridge_probes() == 1, || {
+                format!("bridge probes {}", case.bridge_probes())
             });
             c.that(case.client_discovers() == 0, || {
                 "a client discover reached a 2025 child".into()
@@ -966,13 +1003,7 @@ fn check(case: &Case) -> Vec<String> {
             });
         }
         "P12" => {
-            let r = clients[0];
-            c.that(readable(r), || {
-                format!("c2l: {:?} {}", r.error(), r.statuses())
-            });
-            c.that(!r.posts("initialize").is_empty(), || {
-                "no initialize sent".into()
-            });
+            refused_by_the_bridge(&mut c, clients[0]);
         }
         "P13" => {
             c.that(clients.iter().all(|r| r.worked()), || {
@@ -983,13 +1014,21 @@ fn check(case: &Case) -> Vec<String> {
             });
             // The probe's -32602 settles the verdict for good: one probe for
             // all five clients.
-            c.that(case.bridge_probes().len() == 1, || {
-                format!("bridge probes {:?}", case.bridge_probes())
+            c.that(case.bridge_probes() == 1, || {
+                format!("bridge probes {}", case.bridge_probes())
             });
         }
-        "P5" => c.that(case.bridge_probes().len() == 1, || {
-            format!("bridge probes {:?}", case.bridge_probes())
-        }),
+        // The bridge refuses c1 whatever the order: a 2025-only client never
+        // reaches a dual-era server, so both c2a get 2026-07-28.
+        "P5" | "P7" => {
+            refused_by_the_bridge(&mut c, clients[0]);
+            for run in &clients[1..] {
+                modern_stateless(&mut c, run);
+            }
+            c.that(case.bridge_probes() == 1, || {
+                format!("bridge probes {}", case.bridge_probes())
+            });
+        }
         "Q-ts1" => {
             let p = case.probes()[0];
             match probed(p, "e2e-ts-v1", &["echo", "progress"]) {
@@ -1023,14 +1062,15 @@ fn check(case: &Case) -> Vec<String> {
             }
         }
         "Q-ts2-after-c1" | "Q-py2-after-c1" => {
-            c.that(clients[0].worked(), || "c1 failed".into());
+            refused_by_the_bridge(&mut c, clients[0]);
             let name = if case.server == Server::Ts2 {
                 "e2e-ts-v2"
             } else {
                 "e2e-py-v2"
             };
-            if let Err(e) = probed(case.probes()[0], name, &["echo", "poke", "progress"]) {
-                c.that(false, || e);
+            match probed(case.probes()[0], name, &["echo", "poke", "progress"]) {
+                Ok(v) => c.that(v.as_deref() == Some(MODERN), || format!("version {v:?}")),
+                Err(e) => c.that(false, || e),
             }
         }
         _ => {}

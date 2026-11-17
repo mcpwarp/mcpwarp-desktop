@@ -42,37 +42,34 @@ moved inside results (MRTR), and server notifications moved to
 Today's stdio servers (TS and Python SDKs) mostly speak the 2025 revisions;
 public clients will be mixed for a while.
 
-Decision: the bridge is a **transport bridge, not a protocol translator**. It
-implements the 2025-06-18/2025-11-25 Streamable HTTP shape on the public side
-(sessions, GET SSE) and passes stateless 2026-style requests through
-untouched, once the child's era and the request's headers have been checked.
-It never rewrites a message of the child's except for JSON-RPC `id`s, progress
-tokens and the subscription id
+Decision: the bridge is a **transport bridge, not a protocol translator**.
+It never rewrites a message of the child's except for JSON-RPC `id`s,
+progress tokens and the subscription id
 (`_meta["io.modelcontextprotocol/subscriptionId"]`) of messages for a
-`subscriptions/listen`; the errors it sends itself are its own. It does learn each
-child process's era with a lazy `server/discover` probe, whose one answer
-decides for good (a probe nobody answers leaves the child served as MCP v1
-until something shows otherwise), and answers as an HTTP server of that era:
-a 2026 client talking to a child that is not 2026-capable gets a 400 that is
-not a modern error, so it falls back to `initialize` as it would against that
-server directly. A 2025 client talking to a 2026-only child is forwarded as it
-is and gets the child's own error. Only `Role::Modern` (below) names versions
-of its own, taken from its probe.
+`subscriptions/listen`; the errors it sends itself are its own.
 
-A bridge can also be made for a process that serves one era (`Role`, crate
-internal: `Bridge::with_role`, which only the crate's tests call so far; the
-app's bridges are `Role::Both` and behave as above). `Role::Legacy` never
-writes a probe: a 2026 request or notification is refused at once as for a
-2025-only child (400), and the first line the child sees is a client's
-`initialize`. An `initialize` that carries the 2026 envelope is refused too
-(400, -32600) and not forwarded, because a stdio server that locks its era on
-the first message that makes a claim would take it for a 2026 client; the
-first one per client (by `clientInfo` name, at most 16 clients) is noted.
-Client messages are never stripped or rewritten. `Role::Modern` refuses all
-2025 traffic without forwarding it (400, -32600, 405 for GET and DELETE): it
-names the 2026 versions its probe listed (else 2026-07-28) and says it has no
-`initialize` handshake, or, once the probe settled that its server speaks no
-2026 version, says so and names none. Its first line is its own probe.
+**One MCP version per server process.** The first line a child ever receives
+is the bridge's own `server/discover`, written when the bridge is made and
+before any client can reach it, and the child's answer to it (or its silence
+for 15 s) decides which version the process is served as, for the life of the
+process:
+
+- **MCP v2** (protocol 2026-07-28): the bridge serves 2026 clients
+  (stateless, a version in `_meta` of every request, `subscriptions/listen`)
+  and passes their requests through once the headers and `_meta` check out.
+  Every 2025-shaped request is refused by the bridge and never forwarded: an
+  `initialize` with 400 and -32022, any other POST with 400 and -32600, GET
+  and DELETE with 405, each naming the 2026 versions the child listed.
+- **MCP v1** (protocol 2025-11-25 and earlier): the bridge serves 2025
+  clients (`initialize`, sessions, GET stream, DELETE) as an HTTP server of
+  that era. A 2026 request gets a 400 that is not a modern error, so a
+  dual-era client falls back to `initialize` as it would against that server
+  directly.
+
+The trade-off, accepted: a 2025-only client cannot use a dual-era or a
+2026-only server, whatever order clients arrive in. A restart gets a fresh
+probe, so the verdict can differ from the last run only if the server took
+longer than the probe timeout to start in one of them.
 
 ## 1. `crates/stdio-bridge`
 
@@ -80,7 +77,7 @@ names the 2026 versions its probe listed (else 2026-07-28) and says it has no
 
 | Layer | Type | Job |
 |---|---|---|
-| Pipe | `Bridge::new(rd: impl AsyncRead, wr: impl AsyncWrite, cfg)` | JSON-RPC framing, id mapping, sessions, HTTP endpoint. Knows nothing about processes. `Bridge::with_role(.., Role)` (crate internal) makes a bridge for a process that serves one era (above); `new` is `Role::Both`, which is what the app uses. |
+| Pipe | `Bridge::new(rd: impl AsyncRead, wr: impl AsyncWrite, cfg)` | JSON-RPC framing, id mapping, sessions, HTTP endpoint. Knows nothing about processes. Writes the probe, the child's first line, when it is made; a failed write to the child's stdin closes the bridge. |
 | Process | `ChildProcess::spawn(LaunchSpec)` | Spawn with a process group / job object, stdin/stdout/stderr pipes, graceful stop, exit status. |
 | Glue | `StdioServer::start(LaunchSpec, cfg) -> StdioServerHandle` | Pipe + Process + listener; emits `BridgeEvent`s (`Spawned{pid}`, `Exited{code, signal, uptime}`, `Stderr(line)`, `StdoutNoise(line)`). |
 
@@ -113,29 +110,40 @@ processes.
 
 ### Session model
 
-**One child process, shared by all public sessions.** Rejected: one process
+**One child process, shared by all public clients.** Rejected: one process
 per session (stateless 2026 clients have no session to key on, every new
 conversation would pay a cold start and RAM, and N copies of a browser or
 database server is surprising).
 
+Two texts below carry a parenthesis that follows the versions the child
+listed: one version reads `MCP v2 (protocol 2026-07-28)`, several read
+`MCP v2 (protocols 2026-07-28, 2027-01-15)`.
+
 | Situation | Bridge does |
 |---|---|
-| `initialize`, child not yet initialized | Forward it (id rewritten). Cache request params and result. Mint `Mcp-Session-Id` (128-bit random hex) on a successful response only. A rejected `initialize` is a 400 with the child's error and no session; it is not cached. |
-| `initialize` rejected by the child | The rejection goes out as the child sent it (400, the client's id, no session). It is not cached: the next `initialize` is forwarded again, whatever the child said before. The bridge uses it for one thing, a child whose probe went unanswered (below). |
-| `initialize`, SSE form, no reply within 20 s | Commit 200 with a provisional session; it is removed if the reply turns out to be an error. |
-| First request of a 2026 client to a child with no verdict yet | The bridge sends its own `server/discover` (15 s timeout, `DEFAULT_PROBE_TIMEOUT`) and the request waits behind it. One answer decides, and the verdict is then final. **MCP v2:** a result whose `supportedVersions` lists at least one `YYYY-MM-DD` date of 2026-07-28 or later, or a -32022 error whose `data.supported` does; the verdict keeps only those versions. **MCP v1:** anything else, at once: -32601, -32602, -32603, -32600, -32020, -32021, a bare -32022, an empty or 2025-only list, any other error or result. A request waiting behind the probe gets its 400 without waiting out the timeout. Error codes sent as floats with an integer value (`-32601.0`) count as that integer. A child is never asked twice; the exception is a probe that never left the bridge, which the next request simply sends again. A probe's answer settles the verdict even if it comes while the first `initialize` is in flight or after it succeeded. |
-| 2026 request to a child whose probe got no answer in time | Served as MCP v1 for now: answered at once with the 400 below, never held, and no second probe is sent however many requests come. The probe is never cancelled, so it can still be answered. A modern answer upgrades the child to MCP v2 ("answered late"), unless an `initialize` is in flight: then the answer is held until its reply, and a success keeps the child MCP v1 for good (one note: it stays MCP v1 until it restarts) while a failure makes it MCP v2; an `initialize` that never reached the child (its client left while it waited for stdin room) makes it MCP v2 at once. An `initialize` that succeeds settles the child as MCP v1 (a modern answer to the probe after that only adds the same note); one rejected with a `data.supported` naming only 2026-07-28-or-later versions settles it as MCP v2, with the plain "speaks MCP v2" note, since the probe has not answered. A settled verdict never flips. |
-| 2026 request to a legacy child | Not forwarded: 400, JSON-RPC -32600 "This server speaks MCP v1 (protocol 2025-11-25 and earlier) and does not accept MCP v2 requests." (not a modern error), so a dual-era client falls back to `initialize`. |
-| `notifications/initialized` from a 2nd+ session | Swallow, 202. |
-| 2026 notification from a client (no `id`, a string protocol version in `_meta`) | Gated by the child's era like a 2026 request, but with no header or capabilities check and no in-flight slot: no verdict yet, it waits behind the probe (starting one if none is out) and is never written ahead of it; a legacy verdict (answered, by timeout, or `Role::Legacy`) gets the same 400 as a 2026 request, with `id: null`, and nothing is written; a modern verdict forwards it, 202; a closed bridge gives 503. An enveloped `notifications/cancelled` or `notifications/initialized` is given 202 and not written only once the era gate has passed (a modern verdict); with a legacy verdict it gets the 400 above like any other 2026 notification. The first cannot name a stateless request and the second is of no use to a 2026 child, and the latter never uses up the one-time `notifications/initialized` of a 2025 handshake. |
-| Request with a known session id | Forward; touch the session. |
-| Request with an unknown session id | 404 (spec: client must re-initialize). |
-| Request with `_meta["io.modelcontextprotocol/protocolVersion"]` (2026 stateless), whatever its `Mcp-Session-Id` | The session header is ignored. After the era check (legacy child: 400 -32600) and the header and `clientCapabilities` checks (below), forward as the anonymous session. |
-| `subscriptions/listen` (2026) | Forwarded like any 2026 request, but only as SSE: `Accept` without `text/event-stream` → 406 with JSON-RPC -32600, not forwarded. At most 64 open (`max_listens`, 503 beyond), counted apart from the 256 in-flight requests, and counted once past the probe (on insertion into the pending table, before the write to stdin completes), so one waiting behind the probe holds no slot. Open until the client closes it, the child ends it, the stream overflows, or the child stops. |
-| Request without a session id, otherwise (non-initialize) | 400 "missing session". |
-| `DELETE` with a session id | Drop the session, 204. The child is untouched. |
-| Child exits | All sessions end. Next request with an old id → 404, so clients re-initialize against the new child, and the cache is rebuilt from the first new `initialize`. |
-| Session idle 30 min (no request, no GET stream) | Evicted (404 later). Cap 32 sessions; the least recently used is evicted beyond that. |
+| Bridge made (the child has just been spawned) | Writes its own `server/discover` (the 2026 envelope in `_meta`: protocol version, empty capabilities, `clientInfo` `mcpwarp-stdio-bridge`) as the child's first line, before any client can reach it, and arms a 15 s deadline (`DEFAULT_PROBE_TIMEOUT`, `BridgeConfig::probe_timeout`). A write to the child's stdin that fails, this one included, closes the bridge: waiters get 503, and `StdioServer` stops the child and the supervisor restarts it with backoff. No verdict is taken from a child that cannot be written to. |
+| The child answers the probe | One answer decides, and the verdict is then final. **MCP v2:** a result whose `supportedVersions` lists at least one `YYYY-MM-DD` date of 2026-07-28 or later, or a -32022 error whose `data.supported` does; the verdict keeps only those versions. **MCP v1:** anything else, at once: -32601, -32602, -32603, -32600, -32020, -32021, a bare -32022, an empty or 2025-only list, any other error or result. Error codes sent as floats with an integer value (`-32601.0`) count as that integer. A child is never asked twice. Whoever waits for the verdict (below) is released at once. |
+| The probe gets no answer in 15 s | Served as MCP v1 for now ("silent"): a 2026 request is answered at once with the 400 below and never held, an `initialize` is forwarded. The probe is never cancelled, so it can still be answered. A modern answer upgrades the child to MCP v2 ("answered late"), unless an `initialize` is in flight: then the answer is held until its reply, and a success keeps the child MCP v1 for good (one note: it stays MCP v1 until it restarts) while a failure makes it MCP v2; an `initialize` that never reached the child (its client left while it waited for stdin room) makes it MCP v2 at once. An `initialize` that succeeds settles the child as MCP v1 (a modern answer to the probe after that only adds the same note); one rejected with a `data.supported` naming only 2026-07-28-or-later versions settles it as MCP v2, with the plain "speaks MCP v2" note, since the probe has not answered. A 2025 message that passed the check just before a silent child turned out to be MCP v2 may still reach the child, which answers it with its own error. A settled verdict never flips. |
+| Waiting for the verdict | A 2026 request, a 2026 notification and a 2025 `initialize` wait until the probe is answered or its deadline passes; nothing of theirs is written to the child before. A closed bridge gives 503. GET, DELETE and every other 2025 POST do not wait: while there is no verdict they get the session rules below (no session can exist yet: 400 or 404). |
+| **MCP v1:** `initialize`, child not yet initialized | Forward it (id rewritten). Cache request params and result. Mint `Mcp-Session-Id` (128-bit random hex) on a successful response only. A rejected `initialize` is a 400 with the child's error and no session; it is not cached. |
+| **MCP v1:** `initialize` rejected by the child | The rejection goes out as the child sent it (400, the client's id, no session). It is not cached: the next `initialize` is forwarded again. The bridge uses it for one thing, a child whose probe went unanswered (above). |
+| **MCP v1:** `initialize`, SSE form, no reply within 20 s | Commit 200 with a provisional session; it is removed if the reply turns out to be an error. The 20 s count from the request's arrival, so the wait for the verdict is part of them. |
+| **MCP v1:** `initialize` carrying the 2026 request metadata | Refused after the verdict wait, not forwarded: 400, -32600 "An initialize request must not carry the 2026-07-28 request metadata.", because a stdio server that locks on the first message that makes a claim would take it for a 2026 client. The first one per client name (`params._meta` `clientInfo`) is noted, in one table of 16 (note kind, name) entries shared with the v2 note below; once it is full, no new client is noted. |
+| **MCP v1:** 2026 request | Not forwarded: 400, JSON-RPC -32600 "This server speaks MCP v1 (protocol 2025-11-25 and earlier) and does not accept MCP v2 requests." (not a modern error), so a dual-era client falls back to `initialize`. |
+| **MCP v1:** `notifications/initialized` from a 2nd+ session | Swallow, 202. |
+| **MCP v1:** request with a known session id | Forward; touch the session. |
+| **MCP v1:** request with an unknown session id | 404 (spec: client must re-initialize). |
+| **MCP v1:** request without a session id (non-initialize) | 400 "missing session". |
+| **MCP v1:** `DELETE` with a session id | Drop the session, 204. The child is untouched. |
+| **MCP v1:** child exits | All sessions end. Next request with an old id → 404, so clients re-initialize against the new child, and the cache is rebuilt from the first new `initialize`. |
+| **MCP v1:** session idle 30 min (no request, no GET stream) | Evicted (404 later). Cap 32 sessions; the least recently used is evicted beyond that. |
+| **MCP v2:** 2025 `initialize` (plain or carrying the 2026 metadata) | Refused after the verdict wait, not forwarded: 400, `{"jsonrpc":"2.0","id":<client id>,"error":{"code":-32022,"message":"This server speaks MCP v2 (protocol 2026-07-28) and does not accept the older MCP v1 initialize handshake.","data":{"supported":[...],"requested":"<params.protocolVersion, or \"\" if it is not a string>"}}}`. The first one per client name (`params.clientInfo.name`, in the table of 16 (note kind, name) entries with the v1 note above) is noted: `The client "Claude" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28).` (`A client uses MCP v1 ...` without a name). |
+| **MCP v2:** any other 2025-shaped POST (request, notification, client response) | Not forwarded: 400, `{"jsonrpc":"2.0","id":<id>,"error":{"code":-32600,"message":"This server speaks MCP v2 (protocol 2026-07-28) and does not accept older MCP v1 requests.","data":{"supported":[...]}}}`; a notification gets the error object with no `id` member. Not noted. |
+| **MCP v2:** `GET`, `DELETE` | 405, `Allow: POST`, `text/plain`: "This server speaks MCP v2 (protocol 2026-07-28), which has no sessions and no GET stream." Any other method: 405, `Allow: POST`, "Method not allowed." (`Allow: GET, POST, DELETE` on MCP v1 and while undecided). |
+| **MCP v2:** no sessions, no GET stream, no backlog | A child's notification with no subscription tag has nowhere to go and is dropped. |
+| 2026 notification from a client (no `id`, a string protocol version in `_meta`) | Gated by the verdict like a 2026 request, but with no header or capabilities check and no in-flight slot: it waits for the verdict and is never written ahead of it; on MCP v1 it gets the same 400 as a 2026 request, with `id: null`, and nothing is written; on MCP v2 it is forwarded, 202; a closed bridge gives 503. An enveloped `notifications/cancelled` or `notifications/initialized` is given 202 and not written once the verdict is MCP v2; on MCP v1 it gets the 400 above like any other 2026 notification. The first cannot name a stateless request and the second is of no use to a 2026 child. |
+| **MCP v2:** request with `_meta["io.modelcontextprotocol/protocolVersion"]` (2026 stateless), whatever its `Mcp-Session-Id` | The session header is ignored. After the verdict and the header and `clientCapabilities` checks (below), forward as the anonymous session. |
+| **MCP v2:** `subscriptions/listen` | Forwarded like any 2026 request, but only as SSE: `Accept` without `text/event-stream` → 406 with JSON-RPC -32600, not forwarded. At most 64 open (`max_listens`, 503 beyond), counted apart from the 256 in-flight requests, and counted once past the verdict (on insertion into the pending table, before the write to stdin completes), so one waiting for it holds no slot. Open until the client closes it, the child ends it, the stream overflows, or the child stops. |
 
 Known limits, documented and accepted: the child sees the first client's
 `clientInfo`/capabilities and negotiated version; later sessions get that
@@ -145,6 +153,10 @@ dropped when earlier messages on its stream (progress, logs) are still unread
 and adding it would pass the stream's byte budget (`post_budget`, 8 MiB by
 default); the client then sees the stream end without a result. A response
 larger than the whole budget still goes out when nothing is queued ahead of it.
+A server that exits on an unknown request before `initialize` is not handled:
+the probe is such a request, so the process dies and the supervisor restarts
+it, and it never serves. 2025-only clients are refused by dual-era and
+2026-only servers (above).
 
 ### Correlation and routing
 
@@ -187,7 +199,8 @@ SSE, and SSE-always means (a) progress and server requests can interleave,
 (b) the relay's 30 s response-header timeout never fires on slow tools. If
 the client's `Accept` lacks `text/event-stream`, the bridge waits and answers
 `application/json`. Notifications and responses from clients → 202 (a 2026
-notification may instead get the era gate's 400 or 503, above).
+notification may instead get the verdict's 400 or 503, above, and on an
+MCP v2 process a 2025 one gets its 400).
 
 SSE events are `event: message\ndata: <compact json>\n\n`. A `: ping`
 comment goes out every 15 s on idle streams (public proxies drop idle
@@ -212,12 +225,12 @@ request's arrival, the head goes out after at most the probe timeout (15 s,
 if the child has no verdict yet) plus the 2 s hold, unless the child has
 stopped reading its stdin (the write waits for room, as for any request).
 
-On a 2026 request to a modern child the bridge validates
+On a 2026 request to an MCP v2 child the bridge validates
 `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` against the body (400
 -32020, not forwarded; `Mcp-Name` only for `tools/call`, `prompts/get` and
 `resources/read`, base64 form `=?base64?...?=` decoded) and answers a
 missing `clientCapabilities` in `_meta` with 400 -32602 itself. A request to
-a legacy child gets the 400 -32600 refusal whatever its headers. The headers
+an MCP v1 child gets the 400 -32600 refusal whatever its headers. The headers
 never reach the child (stdio has none) and `Mcp-Param-*` is ignored.
 
 ### Cancellation
@@ -236,11 +249,9 @@ never reach the child (stdio has none) and `Mcp-Param-*` is ignored.
 - A forwarded `server/discover` is never cancelled: the bridge lets it
   finish and drops the answer.
 - The cancellation of a 2025 request is the client's own, forwarded without
-  an envelope. A message without the envelope is the first claim a TS
-  `serveStdio` process sees if nothing else has claimed it, and it locks the
-  process to 2025, which is why the bridge's own cancellations of 2026
-  requests carry it. This holds for `Role::Both` (what the app uses) and
-  `Role::Modern` alike; `Role::Legacy` forwards no 2026 request.
+  an envelope. The bridge's own cancellations are only ever of 2026
+  requests, which exist only on an MCP v2 process, and always carry the
+  envelope.
 - The child ends a listen with a result (relayed with the client's ids, the
   stream ends) or, as stdio servers do, with `notifications/cancelled` naming
   the listen (not relayed; the stream just ends). If the child sends its

@@ -2,50 +2,30 @@ use serde_json::json;
 
 use super::*;
 
-/// Every start state has handed out ids up to here, so allocations read as
-/// 101, 102, ...
-const NEXT: u64 = 100;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn ctx_for(role: Role, closed: bool, init_in_flight: bool) -> EraCtx {
+fn ctx_for(closed: bool, init_in_flight: bool) -> EraCtx {
     EraCtx {
         closed,
         probe_timeout: PROBE_TIMEOUT,
-        role,
         init_in_flight,
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct Snap {
-    probe: Probe,
-    next_id: u64,
-}
-
-impl Snap {
-    fn run(&self, ev: EraEvent, ctx: &EraCtx) -> (Snap, Vec<EraEffect>) {
-        let mut s = self.clone();
-        let fx = step(
-            &mut EraState {
-                probe: &mut s.probe,
-                next_id: &mut s.next_id,
-            },
-            ev,
-            ctx,
-        );
-        (s, fx)
-    }
+fn run(start: &Probe, ev: EraEvent, ctx: &EraCtx) -> (Probe, Vec<EraEffect>) {
+    let mut probe = start.clone();
+    let fx = step(&mut probe, ev, ctx);
+    (probe, fx)
 }
 
 struct Row {
     name: &'static str,
-    start: Snap,
-    role: Role,
+    start: Probe,
     closed: bool,
     init: bool,
     event: EraEvent,
     effects: Vec<EraEffect>,
-    end: Snap,
+    end: Probe,
 }
 
 struct Step {
@@ -57,56 +37,52 @@ struct Step {
 
 struct Trace {
     name: &'static str,
-    start: Snap,
+    start: Probe,
     steps: Vec<Step>,
-    end: Snap,
+    end: Probe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum StateKind {
-    NotSent,
-    InFlight,
+    Asking,
     /// The deadline passed, nothing held.
     Silent,
     /// The deadline passed, and a modern answer is held.
     SilentHeld,
     SettledModern,
     SettledLegacy,
-    /// Settled modern with the id of a probe whose answer may still come.
-    SettledModernLate,
-    /// Settled legacy with the id of a probe whose answer may still come.
-    SettledLegacyLate,
+    /// Settled modern without the probe's answer, which may still come.
+    SettledModernUnanswered,
+    /// Settled legacy without the probe's answer, which may still come.
+    SettledLegacyUnanswered,
 }
 
-const STATE_KINDS: [StateKind; 8] = [
-    StateKind::NotSent,
-    StateKind::InFlight,
+const STATE_KINDS: [StateKind; 7] = [
+    StateKind::Asking,
     StateKind::Silent,
     StateKind::SilentHeld,
     StateKind::SettledModern,
     StateKind::SettledLegacy,
-    StateKind::SettledModernLate,
-    StateKind::SettledLegacyLate,
+    StateKind::SettledModernUnanswered,
+    StateKind::SettledLegacyUnanswered,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum EventKind {
-    ModernRequest,
+    NeedVerdict,
     Traffic2025,
-    /// The id is the in-flight probe's, the silent one's or `late`; the
-    /// verdict is modern or legacy, and `Init`: an `initialize` is in flight.
+    /// The id is [`PROBE_ID`] and the state still takes the probe's answer;
+    /// the verdict is modern or legacy, and `Init`: an `initialize` is in
+    /// flight.
     ResponseToProbeModern,
     ResponseToProbeLegacy,
     ResponseToProbeModernInit,
     ResponseToProbeLegacyInit,
     ResponseOther,
-    /// The id is the in-flight probe's.
-    DeadlineOfProbe,
-    DeadlineOther,
+    Deadline,
     InitReplyError,
     InitReplyOk,
     InitReplyBoth,
-    Abandoned,
     InitUnsent,
 }
 
@@ -118,40 +94,43 @@ const RESPONSES_TO_PROBE: [EventKind; 4] = [
     EventKind::ResponseToProbeLegacyInit,
 ];
 
-const EVENT_KINDS: [EventKind; 14] = [
-    EventKind::ModernRequest,
+/// The kinds that exist only while an `initialize` is in flight.
+const INIT_RESPONSES_TO_PROBE: [EventKind; 2] = [
+    EventKind::ResponseToProbeModernInit,
+    EventKind::ResponseToProbeLegacyInit,
+];
+
+/// The kinds that are the reply to, or the end of, the in-flight `initialize`.
+const INIT_ENDS: [EventKind; 4] = [
+    EventKind::InitReplyError,
+    EventKind::InitReplyOk,
+    EventKind::InitReplyBoth,
+    EventKind::InitUnsent,
+];
+
+const EVENT_KINDS: [EventKind; 12] = [
+    EventKind::NeedVerdict,
     EventKind::Traffic2025,
     EventKind::ResponseToProbeModern,
     EventKind::ResponseToProbeLegacy,
     EventKind::ResponseToProbeModernInit,
     EventKind::ResponseToProbeLegacyInit,
     EventKind::ResponseOther,
-    EventKind::DeadlineOfProbe,
-    EventKind::DeadlineOther,
+    EventKind::Deadline,
     EventKind::InitReplyError,
     EventKind::InitReplyOk,
     EventKind::InitReplyBoth,
-    EventKind::Abandoned,
     EventKind::InitUnsent,
 ];
 
-/// The events whose handling reads the bridge's role.
-const ROLE_EVENT_KINDS: [EventKind; 3] = [
-    EventKind::ModernRequest,
-    EventKind::Traffic2025,
-    EventKind::Abandoned,
-];
-
 /// `close()` drains `pending` under the lock, so a reply to the forwarded
-/// `initialize` can no longer be matched to it, and a request can no longer
-/// be abandoned, nor an `initialize` found unsent; the same drain ends the
-/// handshake in flight, so no response arrives closed with one: these never
-/// arrive closed.
-const NEVER_CLOSED: [EventKind; 7] = [
+/// `initialize` can no longer be matched to it, nor an `initialize` found
+/// unsent; the same drain ends the handshake in flight, so no response
+/// arrives closed with one: these never arrive closed.
+const NEVER_CLOSED: [EventKind; 6] = [
     EventKind::InitReplyError,
     EventKind::InitReplyOk,
     EventKind::InitReplyBoth,
-    EventKind::Abandoned,
     EventKind::InitUnsent,
     EventKind::ResponseToProbeModernInit,
     EventKind::ResponseToProbeLegacyInit,
@@ -159,39 +138,38 @@ const NEVER_CLOSED: [EventKind; 7] = [
 
 fn state_kind(probe: &Probe) -> StateKind {
     match probe {
-        Probe::NotSent => StateKind::NotSent,
-        Probe::InFlight { .. } => StateKind::InFlight,
-        Probe::Silent { held: None, .. } => StateKind::Silent,
-        Probe::Silent { held: Some(_), .. } => StateKind::SilentHeld,
+        Probe::Asking => StateKind::Asking,
+        Probe::Silent { held: None } => StateKind::Silent,
+        Probe::Silent { held: Some(_) } => StateKind::SilentHeld,
         Probe::Settled {
             verdict: Verdict::Modern { .. },
-            late: None,
+            unanswered: false,
         } => StateKind::SettledModern,
         Probe::Settled {
             verdict: Verdict::Legacy,
-            late: None,
+            unanswered: false,
         } => StateKind::SettledLegacy,
         Probe::Settled {
             verdict: Verdict::Modern { .. },
-            late: Some(_),
-        } => StateKind::SettledModernLate,
+            unanswered: true,
+        } => StateKind::SettledModernUnanswered,
         Probe::Settled {
             verdict: Verdict::Legacy,
-            late: Some(_),
-        } => StateKind::SettledLegacyLate,
+            unanswered: true,
+        } => StateKind::SettledLegacyUnanswered,
     }
 }
 
 fn event_kind(probe: &Probe, event: &EraEvent, init: bool) -> EventKind {
     match event {
-        EraEvent::ModernRequest => EventKind::ModernRequest,
+        EraEvent::NeedVerdict => EventKind::NeedVerdict,
         EraEvent::Traffic2025 => EventKind::Traffic2025,
         EraEvent::Response { id, verdict } => {
-            let ours = match probe {
-                Probe::InFlight { id: pid } | Probe::Silent { id: pid, .. } => pid == id,
-                Probe::Settled { late, .. } => *late == Some(*id),
-                Probe::NotSent => false,
-            };
+            let ours = *id == PROBE_ID
+                && match probe {
+                    Probe::Settled { unanswered, .. } => *unanswered,
+                    Probe::Asking | Probe::Silent { .. } => true,
+                };
             match (ours, matches!(verdict, Verdict::Modern { .. }), init) {
                 (false, ..) => EventKind::ResponseOther,
                 (true, true, false) => EventKind::ResponseToProbeModern,
@@ -200,20 +178,13 @@ fn event_kind(probe: &Probe, event: &EraEvent, init: bool) -> EventKind {
                 (true, false, true) => EventKind::ResponseToProbeLegacyInit,
             }
         }
-        EraEvent::ProbeDeadline { id, .. } => {
-            if matches!(probe, Probe::InFlight { id: pid } if pid == id) {
-                EventKind::DeadlineOfProbe
-            } else {
-                EventKind::DeadlineOther
-            }
-        }
+        EraEvent::ProbeDeadline => EventKind::Deadline,
         EraEvent::InitReply { error, ok } => match (error.is_some(), ok) {
             (true, false) => EventKind::InitReplyError,
             (false, true) => EventKind::InitReplyOk,
             (true, true) => EventKind::InitReplyBoth,
             (false, false) => panic!("the shell never sends a reply with neither"),
         },
-        EraEvent::Abandoned { .. } => EventKind::Abandoned,
         EraEvent::InitUnsent => EventKind::InitUnsent,
     }
 }
@@ -223,20 +194,18 @@ enum Entry {
     Trace(Trace),
     /// A cell no sequence of events can reach, and why.
     Impossible {
-        role: Role,
         state: StateKind,
         event: EventKind,
         why: &'static str,
     },
 }
 
-/// Every (role, state, event, closed) a row or trace runs through.
-fn visited(entry: &Entry) -> Vec<(Role, StateKind, EventKind, bool)> {
+/// Every (state, event, closed) a row or trace runs through.
+fn visited(entry: &Entry) -> Vec<(StateKind, EventKind, bool)> {
     match entry {
         Entry::Row(r) => vec![(
-            r.role,
-            state_kind(&r.start.probe),
-            event_kind(&r.start.probe, &r.event, r.init),
+            state_kind(&r.start),
+            event_kind(&r.start, &r.event, r.init),
             r.closed,
         )],
         Entry::Trace(t) => {
@@ -244,14 +213,11 @@ fn visited(entry: &Entry) -> Vec<(Role, StateKind, EventKind, bool)> {
             let mut cells = Vec::new();
             for st in &t.steps {
                 cells.push((
-                    Role::Both,
-                    state_kind(&state.probe),
-                    event_kind(&state.probe, &st.event, st.init),
+                    state_kind(&state),
+                    event_kind(&state, &st.event, st.init),
                     st.closed,
                 ));
-                state = state
-                    .run(st.event.clone(), &ctx_for(Role::Both, st.closed, st.init))
-                    .0;
+                state = run(&state, st.event.clone(), &ctx_for(st.closed, st.init)).0;
             }
             cells
         }
@@ -263,23 +229,20 @@ fn name_of(entry: &Entry) -> String {
     match entry {
         Entry::Row(r) => r.name.to_owned(),
         Entry::Trace(t) => t.name.to_owned(),
-        Entry::Impossible {
-            role, state, event, ..
-        } => format!("{role:?} {state:?} x {event:?}"),
+        Entry::Impossible { state, event, .. } => format!("{state:?} x {event:?}"),
     }
 }
 
 fn row(
     name: &'static str,
-    start: Snap,
+    start: Probe,
     event: EraEvent,
     effects: Vec<EraEffect>,
-    end: Snap,
+    end: Probe,
 ) -> Entry {
     Entry::Row(Row {
         name,
         start,
-        role: Role::Both,
         closed: false,
         init: false,
         event,
@@ -290,10 +253,10 @@ fn row(
 
 fn closed_row(
     name: &'static str,
-    start: Snap,
+    start: Probe,
     event: EraEvent,
     effects: Vec<EraEffect>,
-    end: Snap,
+    end: Probe,
 ) -> Entry {
     let Entry::Row(r) = row(name, start, event, effects, end) else {
         unreachable!()
@@ -304,10 +267,10 @@ fn closed_row(
 /// A row whose event arrives while the first `initialize` is in flight.
 fn init_row(
     name: &'static str,
-    start: Snap,
+    start: Probe,
     event: EraEvent,
     effects: Vec<EraEffect>,
-    end: Snap,
+    end: Probe,
 ) -> Entry {
     let Entry::Row(r) = row(name, start, event, effects, end) else {
         unreachable!()
@@ -332,21 +295,19 @@ fn go_init(event: EraEvent, effects: Vec<EraEffect>) -> Step {
     }
 }
 
-fn ns() -> Probe {
-    Probe::NotSent
+/// An id that is not the probe's.
+const OTHER_ID: u64 = PROBE_ID + 1;
+
+fn asking() -> Probe {
+    Probe::Asking
 }
 
-fn fly(id: u64) -> Probe {
-    Probe::InFlight { id }
+fn silent() -> Probe {
+    Probe::Silent { held: None }
 }
 
-fn silent(id: u64) -> Probe {
-    Probe::Silent { id, held: None }
-}
-
-fn held(id: u64, versions: &[&str]) -> Probe {
+fn held(versions: &[&str]) -> Probe {
     Probe::Silent {
-        id,
         held: Some(strs(versions)),
     }
 }
@@ -364,38 +325,29 @@ fn modern_v(versions: &[&str]) -> Verdict {
 fn modern(versions: &[&str]) -> Probe {
     Probe::Settled {
         verdict: modern_v(versions),
-        late: None,
+        unanswered: false,
     }
 }
 
 fn legacy() -> Probe {
     Probe::Settled {
         verdict: Verdict::Legacy,
-        late: None,
+        unanswered: false,
     }
 }
 
-fn modern_late(versions: &[&str], late: u64) -> Probe {
+fn modern_unanswered(versions: &[&str]) -> Probe {
     Probe::Settled {
         verdict: modern_v(versions),
-        late: Some(late),
+        unanswered: true,
     }
 }
 
-fn legacy_late(late: u64) -> Probe {
+fn legacy_unanswered() -> Probe {
     Probe::Settled {
         verdict: Verdict::Legacy,
-        late: Some(late),
+        unanswered: true,
     }
-}
-
-fn snap(probe: Probe, next_id: u64) -> Snap {
-    Snap { probe, next_id }
-}
-
-/// A state with no ids handed out since the start.
-fn s(probe: Probe) -> Snap {
-    snap(probe, NEXT)
 }
 
 const M26: &[&str] = &["2026-07-28"];
@@ -432,8 +384,8 @@ fn resp(id: u64, verdict: Verdict) -> EraEvent {
     EraEvent::Response { id, verdict }
 }
 
-fn publish(id: u64, verdict: Verdict) -> EraEffect {
-    EraEffect::Publish { id, verdict }
+fn publish(verdict: Verdict) -> EraEffect {
+    EraEffect::Publish { verdict }
 }
 
 fn note(n: EraNote) -> EraEffect {
@@ -456,17 +408,19 @@ fn stays_legacy(versions: &[&str]) -> EraEffect {
     })
 }
 
-fn send(id: u64) -> EraEffect {
-    EraEffect::SendProbe { id }
+fn refuse(versions: &[&str]) -> EraEffect {
+    EraEffect::Refuse2025 {
+        supported: strs(versions),
+    }
 }
 
-fn deadline(id: u64, sent: bool) -> EraEvent {
-    EraEvent::ProbeDeadline { id, sent }
+fn deadline() -> EraEvent {
+    EraEvent::ProbeDeadline
 }
 
-fn timeout_fx(id: u64) -> Vec<EraEffect> {
+fn timeout_fx() -> Vec<EraEffect> {
     vec![
-        publish(id, Verdict::Legacy),
+        publish(Verdict::Legacy),
         note(EraNote::Timeout {
             after: PROBE_TIMEOUT,
         }),
@@ -494,328 +448,277 @@ fn error_and_result(error: Value) -> EraEvent {
     }
 }
 
-/// One probe state of each kind, named, in [`STATE_KINDS`] order. Every id in
-/// them is 100.
-fn state_samples() -> [(&'static str, Probe); 8] {
+/// One probe state of each kind, named, in [`STATE_KINDS`] order.
+fn state_samples() -> [(&'static str, Probe); 7] {
     [
-        ("not_sent", ns()),
-        ("in_flight", fly(100)),
-        ("silent", silent(100)),
-        ("silent_held", held(100, M26)),
+        ("asking", asking()),
+        ("silent", silent()),
+        ("silent_held", held(M26)),
         ("settled_modern", modern(M26)),
         ("settled_legacy", legacy()),
-        ("settled_modern_late", modern_late(M26, 100)),
-        ("settled_legacy_late", legacy_late(100)),
+        ("settled_modern_unanswered", modern_unanswered(M26)),
+        ("settled_legacy_unanswered", legacy_unanswered()),
     ]
-}
-
-/// Only a successful `initialize` makes this state, and none is in flight,
-/// replies or goes unsent after one.
-fn is_legacy_late(probe: &Probe) -> bool {
-    matches!(
-        probe,
-        Probe::Settled {
-            verdict: Verdict::Legacy,
-            late: Some(_),
-        }
-    )
 }
 
 fn named(prefix: &str, state: &str) -> &'static str {
     Box::leak(format!("{prefix}_{state}").into_boxed_str())
 }
 
-fn in_role(role: Role, entry: Entry) -> Entry {
-    let Entry::Row(r) = entry else { unreachable!() };
-    Entry::Row(Row { role, ..r })
-}
-
-/// A row for `event` in every probe state, which it never changes.
+/// A row for `event` in every probe state, which it never changes; `effects`
+/// says what the event does there.
 fn in_every_state(
     prefix: &str,
-    role: Role,
     event: EraEvent,
-    effects: Vec<EraEffect>,
+    effects: impl Fn(&Probe) -> Vec<EraEffect>,
 ) -> Vec<Entry> {
     state_samples()
         .into_iter()
         .map(|(state, probe)| {
-            let start = s(probe);
-            in_role(
-                role,
-                row(
-                    named(prefix, state),
-                    start.clone(),
-                    event.clone(),
-                    effects.clone(),
-                    start,
-                ),
+            let fx = effects(&probe);
+            row(
+                named(prefix, state),
+                probe.clone(),
+                event.clone(),
+                fx,
+                probe,
             )
         })
         .collect()
 }
 
-/// A 2026 request in every probe state, for a role that probes: only a probe
-/// not yet sent is started; everything else is joined or answered from the
-/// cache, a silent child as MCP v1.
-fn modern_request_in_every_state(prefix: &str, role: Role) -> Vec<Entry> {
-    use EraEffect::{Answer, Wait};
-    state_samples()
-        .into_iter()
-        .map(|(state, probe)| {
-            let (effects, end) = match &probe {
-                Probe::NotSent => (vec![Wait { id: 101 }, send(101)], snap(fly(101), 101)),
-                Probe::InFlight { id } => (vec![Wait { id: *id }], s(probe.clone())),
-                Probe::Silent { .. } => (vec![Answer(Verdict::Legacy)], s(probe.clone())),
-                Probe::Settled { verdict, .. } => (vec![Answer(verdict.clone())], s(probe.clone())),
-            };
-            in_role(
-                role,
-                row(
-                    named(prefix, state),
-                    s(probe),
-                    EraEvent::ModernRequest,
-                    effects,
-                    end,
-                ),
-            )
-        })
-        .collect()
-}
-
-fn section_a() -> Vec<Entry> {
-    use EraEffect::Unavailable;
-    let mut entries = modern_request_in_every_state("shared_2026_request", Role::Both);
+fn section_need_verdict() -> Vec<Entry> {
+    use EraEffect::{Answer, Unavailable, Wait};
+    // A 2026 request and a 2025 `initialize` ask the same question: only an
+    // asking probe is waited for, a silent one is MCP v1 for now, and a
+    // settled one answers from its verdict.
+    let mut entries = in_every_state(
+        "a_2026_request_or_an_initialize",
+        EraEvent::NeedVerdict,
+        |p| match p {
+            Probe::Asking => vec![Wait],
+            Probe::Silent { .. } => vec![Answer(Verdict::Legacy)],
+            Probe::Settled { verdict, .. } => vec![Answer(verdict.clone())],
+        },
+    );
     entries.extend([
-        row(
-            "silence_never_probes_again_however_late",
-            s(silent(100)),
-            EraEvent::ModernRequest,
-            vec![EraEffect::Answer(Verdict::Legacy)],
-            s(silent(100)),
-        ),
         closed_row(
-            "closed_not_sent_is_unavailable_and_allocates_nothing",
-            s(ns()),
-            EraEvent::ModernRequest,
+            "closed_asking_is_unavailable",
+            asking(),
+            EraEvent::NeedVerdict,
             vec![Unavailable],
-            s(ns()),
+            asking(),
         ),
         closed_row(
             "closed_silent_is_unavailable",
-            s(silent(100)),
-            EraEvent::ModernRequest,
+            silent(),
+            EraEvent::NeedVerdict,
             vec![Unavailable],
-            s(silent(100)),
+            silent(),
         ),
     ]);
     entries
 }
 
-fn section_c() -> Vec<Entry> {
+fn section_traffic() -> Vec<Entry> {
+    // 2025 traffic that does not wait for the verdict is refused only by a
+    // process whose verdict is MCP v2, with that verdict's versions.
+    let mut entries = in_every_state("traffic_2025", EraEvent::Traffic2025, |p| match p {
+        Probe::Settled {
+            verdict: Verdict::Modern { supported },
+            ..
+        } => vec![EraEffect::Refuse2025 {
+            supported: supported.clone(),
+        }],
+        _ => Vec::new(),
+    });
+    entries.extend([
+        row(
+            "traffic_2025_names_the_later_versions_too",
+            modern(M27),
+            EraEvent::Traffic2025,
+            vec![refuse(M27)],
+            modern(M27),
+        ),
+        closed_row(
+            "closed_does_not_change_the_gate",
+            modern(M26),
+            EraEvent::Traffic2025,
+            vec![refuse(M26)],
+            modern(M26),
+        ),
+    ]);
+    entries
+}
+
+fn section_responses() -> Vec<Entry> {
     let dual = modern_v(M27);
     vec![
         row(
             "probe_answered_modern",
-            s(fly(100)),
-            resp(100, modern_v(M26)),
-            vec![publish(100, modern_v(M26)), said(modern_v(M26))],
-            s(modern(M26)),
+            asking(),
+            resp(PROBE_ID, modern_v(M26)),
+            vec![publish(modern_v(M26)), said(modern_v(M26))],
+            modern(M26),
         ),
         row(
             "probe_answered_modern_with_several_versions",
-            s(fly(100)),
-            resp(100, dual.clone()),
-            vec![publish(100, dual.clone()), said(dual)],
-            s(modern(M27)),
+            asking(),
+            resp(PROBE_ID, dual.clone()),
+            vec![publish(dual.clone()), said(dual)],
+            modern(M27),
         ),
         row(
             "probe_answered_legacy",
-            s(fly(100)),
-            resp(100, Verdict::Legacy),
-            vec![publish(100, Verdict::Legacy), said(Verdict::Legacy)],
-            s(legacy()),
+            asking(),
+            resp(PROBE_ID, Verdict::Legacy),
+            vec![publish(Verdict::Legacy), said(Verdict::Legacy)],
+            legacy(),
         ),
         init_row(
-            "probe_answered_legacy_while_initialize_is_in_flight_is_settled_all_the_same",
-            s(fly(100)),
-            resp(100, Verdict::Legacy),
-            vec![publish(100, Verdict::Legacy), said(Verdict::Legacy)],
-            s(legacy()),
-        ),
-        init_row(
-            "held_answer_then_the_probes_legacy_answer_while_initialize_is_in_flight",
-            s(held(100, M26)),
-            resp(100, Verdict::Legacy),
+            "a_child_that_answers_the_probe_twice_modern_then_legacy_while_initialize_is_in_flight",
+            held(M26),
+            resp(PROBE_ID, Verdict::Legacy),
             vec![],
-            s(legacy()),
-        ),
-        init_row(
-            "late_legacy_after_a_modern_rejection_while_initialize_is_in_flight_is_silent",
-            s(modern_late(M26, 100)),
-            resp(100, Verdict::Legacy),
-            vec![],
-            s(modern(M26)),
-        ),
-        init_row(
-            "late_modern_after_a_modern_rejection_while_initialize_is_in_flight_is_silent",
-            s(modern_late(M26, 100)),
-            resp(100, modern_v(M26)),
-            vec![],
-            s(modern(M26)),
-        ),
-        init_row(
-            "probe_answered_while_initialize_is_in_flight_is_settled_all_the_same",
-            s(fly(100)),
-            resp(100, modern_v(M26)),
-            vec![publish(100, modern_v(M26)), said(modern_v(M26))],
-            s(modern(M26)),
+            legacy(),
         ),
         init_row(
             "silent_probe_answered_legacy_while_initialize_is_in_flight",
-            s(silent(100)),
-            resp(100, Verdict::Legacy),
+            silent(),
+            resp(PROBE_ID, Verdict::Legacy),
             vec![],
-            s(legacy()),
+            legacy(),
         ),
         row(
             "silent_probe_answered_modern_late_upgrades",
-            s(silent(100)),
-            resp(100, modern_v(M26)),
+            silent(),
+            resp(PROBE_ID, modern_v(M26)),
             vec![late_note(M26)],
-            s(modern(M26)),
+            modern(M26),
         ),
         row(
             "silent_probe_answered_modern_late_with_several_versions",
-            s(silent(100)),
-            resp(100, modern_v(M27)),
+            silent(),
+            resp(PROBE_ID, modern_v(M27)),
             vec![late_note(M27)],
-            s(modern(M27)),
+            modern(M27),
         ),
         row(
             "silent_probe_answered_legacy_late_settles_legacy",
-            s(silent(100)),
-            resp(100, Verdict::Legacy),
+            silent(),
+            resp(PROBE_ID, Verdict::Legacy),
             vec![],
-            s(legacy()),
+            legacy(),
         ),
         init_row(
             "silent_probe_answered_modern_while_initialize_is_in_flight_is_held",
-            s(silent(100)),
-            resp(100, modern_v(M26)),
+            silent(),
+            resp(PROBE_ID, modern_v(M26)),
             vec![],
-            s(held(100, M26)),
+            held(M26),
         ),
         init_row(
-            "silent_probe_answered_modern_again_replaces_the_held_list",
-            s(held(100, M26)),
-            resp(100, modern_v(M27)),
+            "a_child_that_answers_the_probe_twice_modern_again_replaces_the_held_list",
+            held(M26),
+            resp(PROBE_ID, modern_v(M27)),
             vec![],
-            s(held(100, M27)),
+            held(M27),
         ),
         closed_row(
-            "closed_held_answer_then_the_probes_modern_answer_again_upgrades",
-            s(held(100, M26)),
-            resp(100, modern_v(M27)),
+            "closed_a_child_that_answers_the_probe_twice_modern_then_modern_settles_modern",
+            held(M26),
+            resp(PROBE_ID, modern_v(M27)),
             vec![late_note(M27)],
-            s(modern(M27)),
+            modern(M27),
         ),
         closed_row(
-            "closed_held_answer_then_the_probes_legacy_answer_settles_legacy",
-            s(held(100, M26)),
-            resp(100, Verdict::Legacy),
+            "closed_a_child_that_answers_the_probe_twice_modern_then_legacy_settles_legacy",
+            held(M26),
+            resp(PROBE_ID, Verdict::Legacy),
             vec![],
-            s(legacy()),
+            legacy(),
         ),
         row(
             "late_modern_after_an_ok_initialize_stays_legacy_with_one_note",
-            s(legacy_late(100)),
-            resp(100, modern_v(M26)),
+            legacy_unanswered(),
+            resp(PROBE_ID, modern_v(M26)),
             vec![stays_legacy(M26)],
-            s(legacy()),
+            legacy(),
         ),
         row(
             "late_legacy_after_an_ok_initialize_is_silent",
-            s(legacy_late(100)),
-            resp(100, Verdict::Legacy),
+            legacy_unanswered(),
+            resp(PROBE_ID, Verdict::Legacy),
             vec![],
-            s(legacy()),
+            legacy(),
         ),
         row(
             "late_modern_after_a_modern_rejection_is_silent",
-            s(modern_late(M26, 100)),
-            resp(100, modern_v(M26)),
+            modern_unanswered(M26),
+            resp(PROBE_ID, modern_v(M26)),
             vec![],
-            s(modern(M26)),
+            modern(M26),
         ),
         row(
             "late_legacy_after_a_modern_rejection_is_silent",
-            s(modern_late(M26, 100)),
-            resp(100, Verdict::Legacy),
+            modern_unanswered(M26),
+            resp(PROBE_ID, Verdict::Legacy),
             vec![],
-            s(modern(M26)),
+            modern(M26),
         ),
         closed_row(
             "closed_bridge_still_takes_a_probe_answer",
-            s(fly(100)),
-            resp(100, modern_v(M26)),
-            vec![publish(100, modern_v(M26)), said(modern_v(M26))],
-            s(modern(M26)),
+            asking(),
+            resp(PROBE_ID, modern_v(M26)),
+            vec![publish(modern_v(M26)), said(modern_v(M26))],
+            modern(M26),
         ),
         closed_row(
             "closed_bridge_still_takes_a_legacy_probe_answer",
-            s(fly(100)),
-            resp(100, Verdict::Legacy),
-            vec![publish(100, Verdict::Legacy), said(Verdict::Legacy)],
-            s(legacy()),
+            asking(),
+            resp(PROBE_ID, Verdict::Legacy),
+            vec![publish(Verdict::Legacy), said(Verdict::Legacy)],
+            legacy(),
         ),
         closed_row(
             "closed_bridge_still_does_not_take_other_ids_for_probes",
-            s(fly(100)),
-            resp(99, modern_v(M26)),
+            asking(),
+            resp(OTHER_ID, modern_v(M26)),
             vec![EraEffect::NotAProbe],
-            s(fly(100)),
+            asking(),
         ),
     ]
     .into_iter()
     .chain(in_every_state(
         "other_id_is_not_a_probe",
-        Role::Both,
-        resp(99, modern_v(M26)),
-        vec![EraEffect::NotAProbe],
+        resp(OTHER_ID, modern_v(M26)),
+        |_| vec![EraEffect::NotAProbe],
     ))
     .collect()
 }
 
-fn section_d() -> Vec<Entry> {
+fn section_deadline() -> Vec<Entry> {
     let mut entries = vec![
         row(
-            "first_probe_silent_serves_legacy_for_now",
-            s(fly(100)),
-            deadline(100, true),
-            timeout_fx(100),
-            s(silent(100)),
-        ),
-        row(
-            "first_probe_never_written_resets",
-            s(fly(100)),
-            deadline(100, false),
-            timeout_fx(100),
-            s(ns()),
+            "probe_silent_serves_legacy_for_now",
+            asking(),
+            deadline(),
+            timeout_fx(),
+            silent(),
         ),
         closed_row(
-            "closed_first_probe_timer_does_nothing",
-            s(fly(100)),
-            deadline(100, true),
+            "closed_probe_timer_does_nothing",
+            asking(),
+            deadline(),
             vec![],
-            s(fly(100)),
+            asking(),
         ),
         closed_row(
             "closed_old_timer_does_nothing",
-            s(modern(M26)),
-            deadline(100, true),
+            modern(M26),
+            deadline(),
             vec![],
-            s(modern(M26)),
+            modern(M26),
         ),
     ];
     // An answer that came before the deadline settled the probe.
@@ -823,273 +726,198 @@ fn section_d() -> Vec<Entry> {
         ("settled_modern", modern(M26)),
         ("settled_legacy", legacy()),
     ] {
-        let start = s(probe);
         entries.push(row(
-            named("other_timer", state),
-            start.clone(),
-            deadline(99, true),
+            named("deadline_after_the_answer_changes_nothing", state),
+            probe.clone(),
+            deadline(),
             vec![],
-            start,
+            probe,
         ));
     }
     entries
 }
 
-fn section_e() -> Vec<Entry> {
+/// What an `initialize` reply or unsent end does where an `initialize` can be
+/// in flight: to a silent child, with or without a held answer, and to a
+/// child settled MCP v1 (which it never changes).
+fn section_init() -> Vec<Entry> {
     let float = || json!({"code": -32601.0, "message": "Method not found"});
     let non_string = || json!({"code": -32601, "data": {"supported": ["2026-07-28", 5]}});
     let not_a_date = || json!({"code": -32601, "data": {"supported": ["2026-07-28", "draft"]}});
     let empty = || json!({"code": -32601, "data": {"supported": []}});
     let mut entries = vec![
-        // Nothing sent, or a probe on its way: an `initialize` reply never
-        // decides anything, and a probe in flight is left to its own answer.
-        row(
-            "rejection_with_nothing_sent_changes_nothing",
-            s(ns()),
-            rejected(rej_modern()),
-            vec![],
-            s(ns()),
-        ),
-        row(
-            "success_with_nothing_sent_changes_nothing",
-            s(ns()),
-            accepted(),
-            vec![],
-            s(ns()),
-        ),
-        row(
-            "reply_with_both_with_nothing_sent_changes_nothing",
-            s(ns()),
-            error_and_result(rej_modern()),
-            vec![],
-            s(ns()),
-        ),
-        row(
-            "rejection_during_the_probe_leaves_it",
-            s(fly(100)),
-            rejected(rej_modern()),
-            vec![],
-            s(fly(100)),
-        ),
-        row(
-            "success_during_the_probe_leaves_it",
-            s(fly(100)),
-            accepted(),
-            vec![],
-            s(fly(100)),
-        ),
-        row(
-            "reply_with_both_during_the_probe_leaves_it",
-            s(fly(100)),
-            error_and_result(rej_modern()),
-            vec![],
-            s(fly(100)),
-        ),
         // A silent child: a success shows it speaks MCP v1.
         row(
             "success_settles_a_silent_child_legacy_and_remembers_the_probe",
-            s(silent(100)),
+            silent(),
             accepted(),
             vec![],
-            s(legacy_late(100)),
+            legacy_unanswered(),
         ),
         row(
             "reply_with_both_settles_a_silent_child_legacy",
-            s(silent(100)),
+            silent(),
             error_and_result(rej_modern()),
             vec![],
-            s(legacy_late(100)),
+            legacy_unanswered(),
         ),
         // ... a rejection naming only 2026 versions shows it speaks MCP v2.
         row(
             "rejection_naming_2026_settles_a_silent_child_modern",
-            s(silent(100)),
+            silent(),
             rejected(rej_modern()),
             vec![said(modern_v(M26))],
-            s(modern_late(M26, 100)),
+            modern_unanswered(M26),
         ),
         row(
             "rejection_naming_several_2026_versions_settles_a_silent_child_modern",
-            s(silent(100)),
+            silent(),
             rejected(rej_modern_several()),
             vec![said(modern_v(M27))],
-            s(modern_late(M27, 100)),
+            modern_unanswered(M27),
         ),
         // ... any other rejection shows nothing.
         row(
             "bare_rejection_leaves_a_silent_child_silent",
-            s(silent(100)),
+            silent(),
             rejected(rej_bare()),
             vec![],
-            s(silent(100)),
+            silent(),
         ),
         row(
             "float_rejection_leaves_a_silent_child_silent",
-            s(silent(100)),
+            silent(),
             rejected(float()),
             vec![],
-            s(silent(100)),
+            silent(),
         ),
         row(
             "other_rejection_leaves_a_silent_child_silent",
-            s(silent(100)),
+            silent(),
             rejected(rej_other()),
             vec![],
-            s(silent(100)),
+            silent(),
         ),
         row(
             "rejection_listing_a_2025_version_leaves_a_silent_child_silent",
-            s(silent(100)),
+            silent(),
             rejected(rej_legacy_list()),
             vec![],
-            s(silent(100)),
+            silent(),
         ),
         row(
             "rejection_naming_both_eras_leaves_a_silent_child_silent",
-            s(silent(100)),
+            silent(),
             rejected(rej_dual()),
             vec![],
-            s(silent(100)),
+            silent(),
         ),
         row(
             "rejection_with_a_non_string_version_leaves_a_silent_child_silent",
-            s(silent(100)),
+            silent(),
             rejected(non_string()),
             vec![],
-            s(silent(100)),
+            silent(),
         ),
         row(
             "rejection_with_a_non_date_version_leaves_a_silent_child_silent",
-            s(silent(100)),
+            silent(),
             rejected(not_a_date()),
             vec![],
-            s(silent(100)),
+            silent(),
         ),
         row(
             "rejection_with_an_empty_list_leaves_a_silent_child_silent",
-            s(silent(100)),
+            silent(),
             rejected(empty()),
             vec![],
-            s(silent(100)),
+            silent(),
         ),
         // A held modern answer.
         row(
             "success_after_a_held_answer_stays_legacy_with_one_note",
-            s(held(100, M26)),
+            held(M26),
             accepted(),
             vec![stays_legacy(M26)],
-            s(legacy()),
+            legacy(),
         ),
         row(
             "reply_with_both_after_a_held_answer_stays_legacy",
-            s(held(100, M26)),
+            held(M26),
             error_and_result(rej_bare()),
             vec![stays_legacy(M26)],
-            s(legacy()),
+            legacy(),
         ),
         row(
             "bare_rejection_after_a_held_answer_settles_modern",
-            s(held(100, M27)),
+            held(M27),
             rejected(rej_bare()),
             vec![late_note(M27)],
-            s(modern(M27)),
+            modern(M27),
         ),
         row(
             "other_rejection_after_a_held_answer_settles_modern",
-            s(held(100, M26)),
+            held(M26),
             rejected(rej_other()),
             vec![late_note(M26)],
-            s(modern(M26)),
+            modern(M26),
         ),
         row(
             "rejection_naming_both_eras_after_a_held_answer_settles_modern",
-            s(held(100, M26)),
+            held(M26),
             rejected(rej_dual()),
             vec![late_note(M26)],
-            s(modern(M26)),
+            modern(M26),
         ),
         row(
             "rejection_naming_2026_after_a_held_answer_settles_modern_on_its_list",
-            s(held(100, M26)),
+            held(M26),
             rejected(rej_modern_several()),
             vec![late_note(M27)],
-            s(modern(M27)),
+            modern(M27),
+        ),
+        // An `initialize` that never reached the child settles a held answer
+        // and changes nothing else.
+        row(
+            "initialize_unsent_settles_a_held_answer",
+            held(M26),
+            EraEvent::InitUnsent,
+            vec![late_note(M26)],
+            modern(M26),
+        ),
+        row(
+            "initialize_unsent_leaves_a_silent_child_silent",
+            silent(),
+            EraEvent::InitUnsent,
+            vec![],
+            silent(),
+        ),
+        row(
+            "initialize_unsent_leaves_a_legacy_verdict",
+            legacy(),
+            EraEvent::InitUnsent,
+            vec![],
+            legacy(),
         ),
     ];
-    // An `initialize` that never reached the child settles a held answer and
-    // changes nothing else.
-    for (state, probe) in state_samples() {
-        if is_legacy_late(&probe) {
-            continue;
-        }
-        let start = s(probe.clone());
-        let (effects, end) = match probe {
-            Probe::Silent { held: Some(_), .. } => (vec![late_note(M26)], s(modern(M26))),
-            _ => (vec![], start.clone()),
-        };
+    // A verdict that was answered never flips.
+    for (what, event) in [
+        ("error", rejected(rej_modern())),
+        ("ok", accepted()),
+        ("both", error_and_result(rej_modern())),
+    ] {
         entries.push(row(
-            named("initialize_unsent", state),
-            start,
-            EraEvent::InitUnsent,
-            effects,
-            end,
+            named(&format!("initialize_{what}_never_flips"), "settled_legacy"),
+            legacy(),
+            event,
+            vec![],
+            legacy(),
         ));
     }
-    // A verdict that was answered never flips.
-    for (state, probe) in state_samples() {
-        if !matches!(probe, Probe::Settled { .. }) || is_legacy_late(&probe) {
-            continue;
-        }
-        for (what, event) in [
-            ("error", rejected(rej_modern())),
-            ("ok", accepted()),
-            ("both", error_and_result(rej_modern())),
-        ] {
-            let start = s(probe.clone());
-            entries.push(row(
-                named(&format!("initialize_{what}_never_flips"), state),
-                start.clone(),
-                event,
-                vec![],
-                start,
-            ));
-        }
-    }
     entries
 }
 
-fn refuse_role(versions: Option<&[&str]>) -> Vec<EraEffect> {
-    vec![EraEffect::RefuseModernRole {
-        supported: versions.map(strs),
-    }]
-}
-
-/// 2025 traffic against `probe`: the state never changes.
-fn gate(name: &'static str, probe: Probe, effects: Vec<EraEffect>) -> Entry {
-    let state = s(probe);
-    row(name, state.clone(), EraEvent::Traffic2025, effects, state)
-}
-
-fn section_b() -> Vec<Entry> {
-    // A shared child is never refused 2025 traffic by the bridge.
-    let mut entries = in_every_state(
-        "shared_passes_2025_traffic",
-        Role::Both,
-        EraEvent::Traffic2025,
-        vec![],
-    );
-    let start = s(silent(100));
-    entries.push(closed_row(
-        "closed_does_not_change_the_gate",
-        start.clone(),
-        EraEvent::Traffic2025,
-        vec![],
-        start,
-    ));
-    entries
-}
-
-fn trace(name: &'static str, start: Snap, steps: Vec<Step>, end: Snap) -> Entry {
+fn trace(name: &'static str, start: Probe, steps: Vec<Step>, end: Probe) -> Entry {
     Entry::Trace(Trace {
         name,
         start,
@@ -1099,138 +927,133 @@ fn trace(name: &'static str, start: Snap, steps: Vec<Step>, end: Snap) -> Entry 
 }
 
 fn section_traces() -> Vec<Entry> {
-    use EraEffect::{Answer, Wait};
-    use EraEvent::ModernRequest;
+    use EraEffect::{Answer, Refuse2025, Wait};
+    use EraEvent::{NeedVerdict, Traffic2025};
 
-    let answer_after_initialize = trace(
-        "a_probe_in_flight_during_a_successful_initialize_settles_on_its_own_answer",
-        s(ns()),
+    let waiters_at_the_deadline = trace(
+        "a_2026_request_and_an_initialize_waiting_at_the_deadline_are_answered_legacy",
+        asking(),
         vec![
-            go(ModernRequest, vec![Wait { id: 101 }, send(101)]),
-            go(accepted(), vec![]),
-            go(ModernRequest, vec![Wait { id: 101 }]),
-            go(
-                resp(101, Verdict::Legacy),
-                vec![publish(101, Verdict::Legacy), said(Verdict::Legacy)],
-            ),
-            go(ModernRequest, vec![Answer(Verdict::Legacy)]),
+            go(NeedVerdict, vec![Wait]),
+            go(NeedVerdict, vec![Wait]),
+            go(deadline(), timeout_fx()),
+            go(NeedVerdict, vec![Answer(Verdict::Legacy)]),
+            go(NeedVerdict, vec![Answer(Verdict::Legacy)]),
+            go(Traffic2025, vec![]),
         ],
-        snap(legacy(), 101),
+        silent(),
+    );
+
+    let initialize_meets_v2 = trace(
+        "an_initialize_that_waited_for_a_v2_answer_finds_2025_traffic_refused",
+        asking(),
+        vec![
+            go(NeedVerdict, vec![Wait]),
+            go(Traffic2025, vec![]),
+            go(
+                resp(PROBE_ID, modern_v(M26)),
+                vec![publish(modern_v(M26)), said(modern_v(M26))],
+            ),
+            go(NeedVerdict, vec![Answer(modern_v(M26))]),
+            go(
+                Traffic2025,
+                vec![Refuse2025 {
+                    supported: strs(M26),
+                }],
+            ),
+        ],
+        modern(M26),
     );
 
     let late_modern = trace(
         "silent_probe_then_late_modern_answer_upgrades",
-        s(ns()),
+        asking(),
         vec![
-            go(ModernRequest, vec![Wait { id: 101 }, send(101)]),
-            go(deadline(101, true), timeout_fx(101)),
-            go(ModernRequest, vec![Answer(Verdict::Legacy)]),
-            go(resp(101, modern_v(M26)), vec![late_note(M26)]),
-            go(ModernRequest, vec![Answer(modern_v(M26))]),
+            go(NeedVerdict, vec![Wait]),
+            go(deadline(), timeout_fx()),
+            go(NeedVerdict, vec![Answer(Verdict::Legacy)]),
+            go(resp(PROBE_ID, modern_v(M26)), vec![late_note(M26)]),
+            go(NeedVerdict, vec![Answer(modern_v(M26))]),
+            go(
+                Traffic2025,
+                vec![Refuse2025 {
+                    supported: strs(M26),
+                }],
+            ),
         ],
-        snap(modern(M26), 101),
-    );
-
-    let no_second_probe = trace(
-        "a_second_2026_request_after_the_deadline_sends_no_second_probe",
-        s(ns()),
-        vec![
-            go(ModernRequest, vec![Wait { id: 101 }, send(101)]),
-            go(ModernRequest, vec![Wait { id: 101 }]),
-            go(deadline(101, true), timeout_fx(101)),
-            go(ModernRequest, vec![Answer(Verdict::Legacy)]),
-            go(ModernRequest, vec![Answer(Verdict::Legacy)]),
-        ],
-        snap(silent(101), 101),
-    );
-
-    let unsent = trace(
-        "a_probe_that_never_left_the_bridge_is_sent_again",
-        s(ns()),
-        vec![
-            go(ModernRequest, vec![Wait { id: 101 }, send(101)]),
-            go(deadline(101, false), timeout_fx(101)),
-            go(ModernRequest, vec![Wait { id: 102 }, send(102)]),
-        ],
-        snap(fly(102), 102),
+        modern(M26),
     );
 
     let held_then_success = trace(
         "held_answer_then_successful_initialize_stays_legacy_and_notes_once",
-        s(ns()),
+        asking(),
         vec![
-            go(ModernRequest, vec![Wait { id: 101 }, send(101)]),
-            go(deadline(101, true), timeout_fx(101)),
-            go_init(resp(101, modern_v(M26)), vec![]),
-            go_init(ModernRequest, vec![Answer(Verdict::Legacy)]),
+            go(deadline(), timeout_fx()),
+            go_init(resp(PROBE_ID, modern_v(M26)), vec![]),
+            go_init(NeedVerdict, vec![Answer(Verdict::Legacy)]),
             go(accepted(), vec![stays_legacy(M26)]),
-            go(resp(101, modern_v(M26)), vec![EraEffect::NotAProbe]),
-            go(ModernRequest, vec![Answer(Verdict::Legacy)]),
+            go(resp(PROBE_ID, modern_v(M26)), vec![EraEffect::NotAProbe]),
+            go(NeedVerdict, vec![Answer(Verdict::Legacy)]),
         ],
-        snap(legacy(), 101),
+        legacy(),
     );
 
     let held_then_failure = trace(
         "held_answer_then_failed_initialize_becomes_modern",
-        s(ns()),
+        asking(),
         vec![
-            go(ModernRequest, vec![Wait { id: 101 }, send(101)]),
-            go(deadline(101, true), timeout_fx(101)),
-            go_init(resp(101, modern_v(M26)), vec![]),
+            go(deadline(), timeout_fx()),
+            go_init(resp(PROBE_ID, modern_v(M26)), vec![]),
             go(rejected(rej_bare()), vec![late_note(M26)]),
-            go(ModernRequest, vec![Answer(modern_v(M26))]),
+            go(NeedVerdict, vec![Answer(modern_v(M26))]),
         ],
-        snap(modern(M26), 101),
+        modern(M26),
     );
 
     let success_then_late = trace(
         "successful_initialize_then_late_modern_answer_notes_once",
-        s(ns()),
+        asking(),
         vec![
-            go(ModernRequest, vec![Wait { id: 101 }, send(101)]),
-            go(deadline(101, true), timeout_fx(101)),
+            go(deadline(), timeout_fx()),
             go(accepted(), vec![]),
-            go(resp(101, modern_v(M26)), vec![stays_legacy(M26)]),
-            go(resp(101, modern_v(M26)), vec![EraEffect::NotAProbe]),
-            go(ModernRequest, vec![Answer(Verdict::Legacy)]),
+            go(resp(PROBE_ID, modern_v(M26)), vec![stays_legacy(M26)]),
+            go(resp(PROBE_ID, modern_v(M26)), vec![EraEffect::NotAProbe]),
+            go(NeedVerdict, vec![Answer(Verdict::Legacy)]),
         ],
-        snap(legacy(), 101),
+        legacy(),
     );
 
     let rejection_flips = trace(
         "a_modern_rejection_flips_a_silent_child_and_a_late_answer_is_quiet",
-        s(ns()),
+        asking(),
         vec![
-            go(ModernRequest, vec![Wait { id: 101 }, send(101)]),
-            go(deadline(101, true), timeout_fx(101)),
+            go(deadline(), timeout_fx()),
             go(rejected(rej_modern()), vec![said(modern_v(M26))]),
-            go(ModernRequest, vec![Answer(modern_v(M26))]),
-            go(resp(101, modern_v(M26)), vec![]),
-            go(resp(101, modern_v(M26)), vec![EraEffect::NotAProbe]),
+            go(NeedVerdict, vec![Answer(modern_v(M26))]),
+            go(resp(PROBE_ID, modern_v(M26)), vec![]),
+            go(resp(PROBE_ID, modern_v(M26)), vec![EraEffect::NotAProbe]),
         ],
-        snap(modern(M26), 101),
+        modern(M26),
     );
 
     let held_then_unsent = trace(
         "held_answer_then_an_initialize_that_never_reaches_the_child_becomes_modern",
-        s(ns()),
+        asking(),
         vec![
-            go(ModernRequest, vec![Wait { id: 101 }, send(101)]),
-            go(deadline(101, true), timeout_fx(101)),
-            go_init(resp(101, modern_v(M26)), vec![]),
+            go(deadline(), timeout_fx()),
+            go_init(resp(PROBE_ID, modern_v(M26)), vec![]),
             go(EraEvent::InitUnsent, vec![late_note(M26)]),
-            go(ModernRequest, vec![Answer(modern_v(M26))]),
-            go(resp(101, modern_v(M26)), vec![EraEffect::NotAProbe]),
+            go(NeedVerdict, vec![Answer(modern_v(M26))]),
+            go(resp(PROBE_ID, modern_v(M26)), vec![EraEffect::NotAProbe]),
         ],
-        snap(modern(M26), 101),
+        modern(M26),
     );
 
     vec![
-        answer_after_initialize,
+        waiters_at_the_deadline,
+        initialize_meets_v2,
         held_then_unsent,
         late_modern,
-        no_second_probe,
-        unsent,
         held_then_success,
         held_then_failure,
         success_then_late,
@@ -1241,221 +1064,60 @@ fn section_traces() -> Vec<Entry> {
 fn section_impossible() -> Vec<Entry> {
     use EventKind::*;
     use StateKind::*;
-    const NO_PROBE: &str = "no probe id to answer: a probe is sent before anything can answer it, and `late` is empty until an `initialize` succeeds on a silent child";
-    const FIRES_ONCE: &str = "each probe has exactly one deadline and no second probe exists: a deadline that finds its probe in flight is the only one that fires, and one that finds it no longer in flight fired after an answer settled it, so only in settled-modern or settled-legacy without `late`";
-    const NO_INIT_AFTER_OK: &str = "settled-legacy with `late` is made only by a successful `initialize`, after which the handshake is done for good: none is in flight, replies or goes unsent";
+    const NO_PROBE: &str = "`unanswered` is false only once the probe has answered, and a second answer to it is `ResponseOther`";
+    const FIRES_ONCE: &str = "the one deadline is armed at construction: it finds the probe still asking, or arrives after an answer settled it; silent and unanswered states exist only after it fired";
+    const NO_INIT_YET: &str = "an `initialize` is forwarded only after the verdict exists, and the probe stops asking when it does";
+    const NO_INIT_TO_V2: &str = "an `initialize` is never forwarded to an MCP v2 verdict, and the one that settled it has already been answered";
+    const NO_INIT_AFTER_OK: &str = "settled-legacy and unanswered is made only by a successful `initialize`, after which the handshake is done for good: none is in flight, replies or goes unsent";
     let mut cells = Vec::new();
     for event in RESPONSES_TO_PROBE {
-        for state in [NotSent, SettledModern, SettledLegacy] {
+        for state in [SettledModern, SettledLegacy] {
             cells.push((event, state, NO_PROBE));
         }
     }
-    for state in [
-        NotSent,
-        Silent,
-        SilentHeld,
-        SettledModern,
-        SettledLegacy,
-        SettledModernLate,
-        SettledLegacyLate,
-    ] {
-        cells.push((DeadlineOfProbe, state, FIRES_ONCE));
+    for event in INIT_RESPONSES_TO_PROBE.into_iter().chain(INIT_ENDS) {
+        cells.push((event, Asking, NO_INIT_YET));
+        cells.push((event, SettledLegacyUnanswered, NO_INIT_AFTER_OK));
+        cells.push((event, SettledModernUnanswered, NO_INIT_TO_V2));
+    }
+    for event in INIT_ENDS {
+        cells.push((event, SettledModern, NO_INIT_TO_V2));
     }
     for state in [
-        NotSent,
-        InFlight,
         Silent,
         SilentHeld,
-        SettledModernLate,
-        SettledLegacyLate,
+        SettledModernUnanswered,
+        SettledLegacyUnanswered,
     ] {
-        cells.push((DeadlineOther, state, FIRES_ONCE));
-    }
-    for event in [
-        ResponseToProbeModernInit,
-        ResponseToProbeLegacyInit,
-        InitReplyError,
-        InitReplyOk,
-        InitReplyBoth,
-        InitUnsent,
-    ] {
-        cells.push((event, SettledLegacyLate, NO_INIT_AFTER_OK));
+        cells.push((Deadline, state, FIRES_ONCE));
     }
     cells
         .into_iter()
-        .map(|(event, state, why)| Entry::Impossible {
-            role: Role::Both,
-            state,
-            event,
-            why,
-        })
+        .map(|(event, state, why)| Entry::Impossible { state, event, why })
         .collect()
-}
-
-fn section_roles() -> Vec<Entry> {
-    use EraEffect::{Answer, Cancel};
-    use Role::{Both, Legacy, Modern};
-    let abandoned = |discover| EraEvent::Abandoned { discover };
-    let mut entries = Vec::new();
-
-    // A 2025-only process is never probed: the 2026 request is refused at once.
-    entries.extend(in_every_state(
-        "legacy_role_refuses_a_2026_request",
-        Legacy,
-        EraEvent::ModernRequest,
-        vec![Answer(Verdict::Legacy)],
-    ));
-    let start = s(ns());
-    entries.push(in_role(
-        Legacy,
-        closed_row(
-            "legacy_role_closed_is_unavailable",
-            start.clone(),
-            EraEvent::ModernRequest,
-            vec![EraEffect::Unavailable],
-            start,
-        ),
-    ));
-    // A 2026 process probes first and keeps its verdict as the shared one does.
-    entries.extend(modern_request_in_every_state(
-        "modern_role_2026_request",
-        Modern,
-    ));
-    let start = s(ns());
-    entries.push(in_role(
-        Modern,
-        closed_row(
-            "modern_role_closed_is_unavailable",
-            start.clone(),
-            EraEvent::ModernRequest,
-            vec![EraEffect::Unavailable],
-            start,
-        ),
-    ));
-
-    // A 2026 process refuses all 2025 traffic, naming only 2026 versions,
-    // or none if its probe settled that it speaks none.
-    for (state, probe) in state_samples() {
-        let effects = match &probe {
-            Probe::Settled {
-                verdict: Verdict::Legacy,
-                ..
-            } => refuse_role(None),
-            _ => refuse_role(Some(M26)),
-        };
-        entries.push(in_role(
-            Modern,
-            gate(
-                named("modern_role_refuses_2025_traffic", state),
-                probe,
-                effects,
-            ),
-        ));
-    }
-    entries.push(in_role(
-        Modern,
-        gate(
-            "modern_role_names_the_later_versions_too",
-            modern(M27),
-            refuse_role(Some(M27)),
-        ),
-    ));
-    let start = s(ns());
-    entries.push(in_role(
-        Modern,
-        closed_row(
-            "modern_role_closed_does_not_change_the_gate",
-            start.clone(),
-            EraEvent::Traffic2025,
-            refuse_role(Some(M26)),
-            start,
-        ),
-    ));
-
-    // A 2025 process lets all 2025 traffic through.
-    entries.extend(in_every_state(
-        "legacy_role_passes_2025_traffic",
-        Legacy,
-        EraEvent::Traffic2025,
-        vec![],
-    ));
-    let start = s(ns());
-    entries.push(in_role(
-        Legacy,
-        closed_row(
-            "legacy_role_closed_does_not_change_the_gate",
-            start.clone(),
-            EraEvent::Traffic2025,
-            vec![],
-            start,
-        ),
-    ));
-
-    // A stateless request whose client left: cancelled the way the child's
-    // era wants it, and a forwarded `server/discover` is let finish.
-    entries.extend(in_every_state(
-        "shared_cancels_enveloped",
-        Both,
-        abandoned(false),
-        vec![Cancel { enveloped: true }],
-    ));
-    entries.extend(in_every_state(
-        "shared_lets_a_discover_finish",
-        Both,
-        abandoned(true),
-        vec![],
-    ));
-    entries.extend(in_every_state(
-        "modern_role_cancels_enveloped",
-        Modern,
-        abandoned(false),
-        vec![Cancel { enveloped: true }],
-    ));
-    entries.extend(in_every_state(
-        "modern_role_lets_a_discover_finish",
-        Modern,
-        abandoned(true),
-        vec![],
-    ));
-    entries.extend(in_every_state(
-        "legacy_role_cancels_bare",
-        Legacy,
-        abandoned(false),
-        vec![Cancel { enveloped: false }],
-    ));
-    entries.extend(in_every_state(
-        "legacy_role_cancels_a_discover_bare_too",
-        Legacy,
-        abandoned(true),
-        vec![Cancel { enveloped: false }],
-    ));
-    entries
 }
 
 fn table() -> Vec<Entry> {
     let mut all = Vec::new();
     all.extend(section_traces());
     all.extend(section_impossible());
-    all.extend(section_b());
-    all.extend(section_a());
-    all.extend(section_c());
-    all.extend(section_d());
-    all.extend(section_e());
-    all.extend(section_roles());
+    all.extend(section_need_verdict());
+    all.extend(section_traffic());
+    all.extend(section_responses());
+    all.extend(section_deadline());
+    all.extend(section_init());
     all
 }
 
 fn check_row(r: &Row) -> Option<String> {
-    let (end, fx) = r
-        .start
-        .run(r.event.clone(), &ctx_for(r.role, r.closed, r.init));
+    let (end, fx) = run(&r.start, r.event.clone(), &ctx_for(r.closed, r.init));
     mismatch(r.name, &fx, &r.effects, &end, &r.end)
 }
 
 fn check_trace(t: &Trace) -> Option<String> {
     let mut state = t.start.clone();
     for (n, st) in t.steps.iter().enumerate() {
-        let (next, fx) = state.run(st.event.clone(), &ctx_for(Role::Both, st.closed, st.init));
+        let (next, fx) = run(&state, st.event.clone(), &ctx_for(st.closed, st.init));
         let name = format!("{} (step {})", t.name, n + 1);
         if fx != st.effects {
             return Some(format!(
@@ -1477,8 +1139,8 @@ fn mismatch(
     name: &str,
     fx: &[EraEffect],
     want_fx: &[EraEffect],
-    end: &Snap,
-    want_end: &Snap,
+    end: &Probe,
+    want_end: &Probe,
 ) -> Option<String> {
     let mut out = String::new();
     if fx != want_fx {
@@ -1519,65 +1181,47 @@ fn the_table_covers_every_state_and_event() {
         assert!(names.insert(n.clone()), "two entries are named {n}");
     }
 
-    let mut run: Vec<(Role, StateKind, EventKind)> = Vec::new();
-    let mut closed: Vec<(Role, EventKind)> = Vec::new();
-    for (role, state, event, was_closed) in entries.iter().flat_map(visited) {
-        run.push((role, state, event));
+    let mut ran: Vec<(StateKind, EventKind)> = Vec::new();
+    let mut closed: Vec<EventKind> = Vec::new();
+    for (state, event, was_closed) in entries.iter().flat_map(visited) {
+        ran.push((state, event));
         if was_closed {
-            closed.push((role, event));
+            closed.push(event);
         }
     }
-    let impossible: Vec<(Role, StateKind, EventKind, &str)> = entries
+    let impossible: Vec<(StateKind, EventKind, &str)> = entries
         .iter()
         .filter_map(|e| match e {
-            Entry::Impossible {
-                role,
-                state,
-                event,
-                why,
-            } => Some((*role, *state, *event, *why)),
+            Entry::Impossible { state, event, why } => Some((*state, *event, *why)),
             _ => None,
         })
         .collect();
-    let is_impossible = |role, state, event| {
+    let is_impossible = |state, event| {
         impossible
             .iter()
-            .any(|(r, s, e, _)| (*r, *s, *e) == (role, state, event))
+            .any(|(s, e, _)| (*s, *e) == (state, event))
     };
 
     let mut problems = Vec::new();
-    // The shared role takes every event; the others the events that read it.
-    let roles: [(Role, &[EventKind]); 3] = [
-        (Role::Both, &EVENT_KINDS),
-        (Role::Legacy, &ROLE_EVENT_KINDS),
-        (Role::Modern, &ROLE_EVENT_KINDS),
-    ];
-    for (role, events) in roles {
-        for state in STATE_KINDS {
-            for &event in events {
-                match (
-                    run.contains(&(role, state, event)),
-                    is_impossible(role, state, event),
-                ) {
-                    (false, false) => {
-                        problems.push(format!("{role:?} {state:?} x {event:?} has no entry"));
-                    }
-                    (true, true) => problems.push(format!(
-                        "{role:?} {state:?} x {event:?} is both run and impossible"
-                    )),
-                    _ => {}
+    for state in STATE_KINDS {
+        for event in EVENT_KINDS {
+            match (ran.contains(&(state, event)), is_impossible(state, event)) {
+                (false, false) => problems.push(format!("{state:?} x {event:?} has no entry")),
+                (true, true) => {
+                    problems.push(format!("{state:?} x {event:?} is both run and impossible"));
                 }
-            }
-        }
-        for &event in events {
-            let unreachable = STATE_KINDS.iter().all(|&s| is_impossible(role, s, event));
-            if !NEVER_CLOSED.contains(&event) && !unreachable && !closed.contains(&(role, event)) {
-                problems.push(format!("{role:?} {event:?} has no closed entry"));
+                _ => {}
             }
         }
     }
+    for event in EVENT_KINDS {
+        let unreachable = STATE_KINDS.iter().all(|&s| is_impossible(s, event));
+        if !NEVER_CLOSED.contains(&event) && !unreachable && !closed.contains(&event) {
+            problems.push(format!("{event:?} has no closed entry"));
+        }
+    }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
-    assert!(impossible.iter().all(|(_, _, _, why)| !why.is_empty()));
+    assert!(impossible.iter().all(|(_, _, why)| !why.is_empty()));
 }
 
 #[test]

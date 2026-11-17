@@ -309,54 +309,50 @@ async fn a_respawned_child_is_probed_again() {
     tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
 }
 
-/// A dual-era child that locks one era for life, as the real SDKs do: a 2025
-/// client first, then a 2026 request, which the bridge refuses itself.
-async fn dual_child_locked_by_a_2025_client(era: &str) {
+/// A child that answers the bridge's own probe as MCP v2 (`--era modern`). A
+/// 2025 `initialize` is refused by the bridge itself with its own -32022, and
+/// a 2026 request is served.
+#[tokio::test]
+async fn a_modern_child_refuses_a_2025_initialize_and_serves_a_2026_request() {
     let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
     let (sink, _) = recorder();
-    let server = StdioServer::start(&spec(&["--era", era]), &ep, quick(), sink).unwrap();
+    let server = StdioServer::start(&spec(&["--era", "modern"]), &ep, quick(), sink).unwrap();
     let c = Client::new(&ep);
-    let sid = handshake(&c).await;
-    let m = messages(
-        c.post(&tool(1, "echo", json!({"text":"hi"})), Some(&sid))
-            .await,
-    )
-    .await;
-    assert_eq!(m[0]["result"]["content"][0]["text"], "hi");
-
-    let mut call = tool(2, "echo", json!({"text":"hi"}));
-    call["params"]["_meta"] = json!({
-        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-        "io.modelcontextprotocol/clientCapabilities": {},
-    });
-    let r = c.post_modern(&call).await;
+    let r = c
+        .post(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"it","version":"1"}}}),
+            None,
+        )
+        .await;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(!r.headers().contains_key("mcp-session-id"));
     let body = tokio::time::timeout(LIMIT, r.into_body().collect())
         .await
         .expect("the body")
         .unwrap()
         .to_bytes();
     let body: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["id"], 2);
-    assert_eq!(body["error"]["code"], -32600);
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("does not accept MCP v2 requests"),
-        "{body}"
+    assert_eq!(body["id"], 1);
+    assert_eq!(body["error"]["code"], -32022);
+    assert_eq!(
+        body["error"]["message"],
+        "This server speaks MCP v2 (protocol 2026-07-28) and does not accept the older MCP v1 initialize handshake."
     );
+    assert_eq!(body["error"]["data"]["supported"], json!(["2026-07-28"]));
+    assert_eq!(body["error"]["data"]["requested"], "2025-06-18");
+
+    let mut call = tool(2, "stats", json!({}));
+    call["params"]["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let m = messages(c.post_modern(&call).await).await;
+    let stats = &m.last().unwrap()["result"]["structuredContent"];
+    // The child never saw the `initialize`.
+    assert_eq!(stats["initialize"], 0);
+    assert_eq!(stats["order"][0], "server/discover as mcpwarp-stdio-bridge");
     tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
-}
-
-#[tokio::test]
-async fn a_ts_style_dual_child_refuses_a_2026_request_after_a_2025_handshake() {
-    dual_child_locked_by_a_2025_client("dual-ts").await;
-}
-
-#[tokio::test]
-async fn a_py_style_dual_child_refuses_a_2026_request_after_a_2025_handshake() {
-    dual_child_locked_by_a_2025_client("dual-py").await;
 }
 
 #[cfg(unix)]

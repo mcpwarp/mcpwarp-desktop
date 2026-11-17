@@ -1,8 +1,11 @@
 //! The pipe layer: one stdio MCP server over a byte pair, shared by every
-//! public session. Client ids are replaced with the bridge's own and
-//! restored on the way back; the first `initialize` is forwarded and its
-//! result replayed to later sessions. Only `id`, `method`, progress tokens,
-//! cancellation ids and subscription ids are ever looked at or rewritten.
+//! client. The server speaks one MCP version, decided by its answer to the
+//! bridge's own `server/discover`, the first line it receives: v2 (protocol
+//! 2026-07-28) serves 2026 clients only, v1 serves 2025 clients only. Client
+//! ids are replaced with the bridge's own and restored on the way back; on
+//! v1 the first `initialize` is forwarded and its result replayed to later
+//! sessions. Only `id`, `method`, progress tokens, cancellation ids and
+//! subscription ids are ever looked at or rewritten.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,7 +24,7 @@ use crate::stderr::LineGate;
 use crate::{BridgeConfig, BridgeEvent, EventSink, random_hex};
 
 mod era;
-use era::{EraCtx, EraEffect, EraEvent, EraState, MODERN, Probe, Role, Verdict, error_code};
+use era::{EraCtx, EraEffect, EraEvent, MODERN, PROBE_ID, Probe, Verdict, error_code, protocols};
 
 /// Where a 2026-07-28 request carries its protocol version.
 pub(crate) const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
@@ -33,7 +36,8 @@ const META_INFO: &str = "io.modelcontextprotocol/clientInfo";
 const META_SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
 const STOPPED: &str = "The server stopped while handling this request.";
 const LISTEN_NEEDS_SSE: &str = "subscriptions/listen is answered only as an SSE stream; Accept must include text/event-stream.";
-/// Bridge ids start here, far above the small integers a child numbers its
+/// Bridge ids start here (the probe's is the first, the next one handed out
+/// follows it), far above the small integers a child numbers its
 /// own requests with, so a child's `notifications/cancelled` can be told
 /// from a bridge id by value. Fits an `i32` and a `u32`, which some SDKs
 /// (rmcp before 0.7) use for request ids, and leaves about 10^9 ids.
@@ -46,8 +50,8 @@ fn envelope() -> Value {
         META_INFO: {"name": "mcpwarp-stdio-bridge", "version": env!("CARGO_PKG_VERSION")}})
 }
 
-fn probe_message(id: u64) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": "server/discover",
+fn probe_message() -> Value {
+    json!({"jsonrpc": "2.0", "id": PROBE_ID, "method": "server/discover",
         "params": {"_meta": envelope()}})
 }
 
@@ -66,8 +70,8 @@ struct Shared {
     events: EventSink,
     closed: watch::Sender<bool>,
     input_closed: watch::Sender<bool>,
-    /// `(probe id, verdict)` of the last probe to finish.
-    probe_tx: watch::Sender<Option<(u64, Verdict)>>,
+    /// The probe's verdict, once it has one.
+    probe_tx: watch::Sender<Option<Verdict>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -97,12 +101,6 @@ struct Pending {
     init: bool,
     /// A forwarded `server/discover`.
     discover: bool,
-}
-
-/// A cancellation for the child, for a stateless request whose client left.
-struct Cancel {
-    id: u64,
-    enveloped: bool,
 }
 
 /// A request from the child, forwarded to a client under a bridge id.
@@ -156,6 +154,8 @@ impl Provisional {
 
 struct State {
     closed: bool,
+    /// The last id handed out; starts at [`PROBE_ID`], so the next one is
+    /// the first past it.
     next_id: u64,
     sessions: HashMap<String, Session>,
     pending: HashMap<u64, Pending>,
@@ -170,75 +170,93 @@ struct State {
     probe: Probe,
     /// [`BridgeConfig::probe_timeout`], for the era core.
     probe_timeout: Duration,
-    role: Role,
-    /// Clients (by `clientInfo` name, `None` for no name) that were noted for
-    /// sending an enveloped `initialize` to a `Role::Legacy` bridge.
-    enveloped_init_noted: HashSet<Option<String>>,
+    /// Clients (by `clientInfo` name, `None` for no name) already noted for
+    /// each [`Noted`] kind of refusal.
+    noted: HashSet<(Noted, Option<String>)>,
 }
 
-/// Clients remembered by [`State::enveloped_init_noted`]; once full, no new
-/// client is noted.
-const ENVELOPED_INIT_NOTED_CAP: usize = 16;
+/// The refusals that are logged, once per client name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Noted {
+    /// An `initialize` that carried the 2026 envelope, to an MCP v1 process.
+    EnvelopedInitialize,
+    /// An `initialize` to an MCP v2 process.
+    InitializeOnV2,
+}
+
+/// Clients remembered by [`State::noted`]; once full, no new client is noted.
+const NOTED_CLIENTS_CAP: usize = 16;
 /// How much of a client's name a note keeps.
 const NOTED_NAME_MAX: usize = 64;
 const ENVELOPED_INITIALIZE: &str =
     "An initialize request must not carry the 2026-07-28 request metadata.";
-const MODERN_ROLE_NO_2026_SERVER: &str =
-    "This endpoint takes only MCP protocol version 2026-07-28, which its server does not speak.";
-const MODERN_ROLE_NO_SESSIONS: &str =
-    "This endpoint takes only MCP 2026-07-28 or later: no sessions, no GET stream.";
 const LEGACY_REFUSAL: &str = "This server speaks MCP v1 (protocol 2025-11-25 and earlier) and does not accept MCP v2 requests.";
 
-/// The bridge's own refusal of 2025 traffic.
+/// What an MCP v2 process says when a client speaks MCP v1.
+fn v2_initialize_text(supported: &[String]) -> String {
+    format!(
+        "This server speaks {} and does not accept the older MCP v1 initialize handshake.",
+        protocols(supported)
+    )
+}
+
+fn v2_request_text(supported: &[String]) -> String {
+    format!(
+        "This server speaks {} and does not accept older MCP v1 requests.",
+        protocols(supported)
+    )
+}
+
+fn v2_no_sessions_text(supported: &[String]) -> String {
+    format!(
+        "This server speaks {}, which has no sessions and no GET stream.",
+        protocols(supported)
+    )
+}
+
+fn v2_refused_client_note(supported: &[String]) -> String {
+    format!(
+        "uses MCP v1 and was refused: this server speaks {}.",
+        protocols(supported)
+    )
+}
+
+/// The bridge's own refusal of 2025 traffic on an MCP v2 process.
 enum Refusal {
-    /// The bridge serves only 2026-07-28 or later ([`Role::Modern`]);
-    /// `None`: the probe found that its server speaks no such version.
-    ModernRole(Option<Vec<String>>),
+    /// An `initialize`: `requested` is its `protocolVersion`, or `""`.
+    Initialize {
+        supported: Vec<String>,
+        requested: String,
+    },
+    /// Any other POST.
+    Other { supported: Vec<String> },
 }
 
 impl Refusal {
-    fn error(&self, id: &Value) -> Value {
-        let named = |supported: &[String], subject: &str, tail: &str| {
-            let noun = if supported.len() == 1 {
-                "version"
-            } else {
-                "versions"
-            };
-            format!(
-                "{subject} MCP protocol {noun} {}{tail}",
-                supported.join(", ")
-            )
-        };
-        let (message, data) = match self {
-            Refusal::ModernRole(None) => (MODERN_ROLE_NO_2026_SERVER.to_owned(), None),
-            Refusal::ModernRole(Some(supported)) => (
-                named(
-                    supported,
-                    "This endpoint takes only",
-                    "; it has no initialize handshake.",
-                ),
-                Some(supported),
+    /// The 400 for a message with client id `id`; a notification has none.
+    fn response(&self, id: Option<&Value>) -> Response<Body> {
+        let (code, message, data) = match self {
+            Refusal::Initialize {
+                supported,
+                requested,
+            } => (
+                -32022,
+                v2_initialize_text(supported),
+                json!({"supported": supported, "requested": requested}),
+            ),
+            Refusal::Other { supported } => (
+                -32600,
+                v2_request_text(supported),
+                json!({"supported": supported}),
             ),
         };
-        let mut error = json!({"code": -32600, "message": message});
-        if let Some(supported) = data {
-            error["data"] = json!({"supported": supported});
+        let mut body = json!({"jsonrpc": "2.0",
+            "error": {"code": code, "message": message, "data": data}});
+        if let Some(id) = id {
+            body["id"] = id.clone();
         }
-        json!({"jsonrpc": "2.0", "id": id, "error": error})
+        json_response(StatusCode::BAD_REQUEST, &body)
     }
-
-    /// What GET and DELETE are told.
-    fn no_sessions(&self) -> &'static str {
-        match self {
-            Refusal::ModernRole(_) => MODERN_ROLE_NO_SESSIONS,
-        }
-    }
-}
-
-/// 400 with the [`Refusal`], if 2025 traffic is to be refused.
-fn refusal_answer(st: &mut State, id: &Value) -> Option<Response<Body>> {
-    let refusal = st.refusal()?;
-    Some(json_response(StatusCode::BAD_REQUEST, &refusal.error(id)))
 }
 
 fn with_session(mut r: Response<Body>, sid: &str) -> Response<Body> {
@@ -249,79 +267,50 @@ fn with_session(mut r: Response<Body>, sid: &str) -> Response<Body> {
 }
 
 impl State {
-    /// The era core's view of this state, and what it reads besides.
-    fn era(&mut self) -> (EraState<'_>, EraCtx) {
-        (
-            EraState {
-                probe: &mut self.probe,
-                next_id: &mut self.next_id,
-            },
-            EraCtx {
-                closed: self.closed,
-                probe_timeout: self.probe_timeout,
-                role: self.role,
-                init_in_flight: matches!(self.init, Init::InFlight { .. }),
-            },
-        )
-    }
-
     /// Runs one era event under the caller's lock.
     fn era_step(&mut self, ev: EraEvent) -> Vec<EraEffect> {
-        let (mut era, ctx) = self.era();
-        era::step(&mut era, ev, &ctx)
+        let ctx = EraCtx {
+            closed: self.closed,
+            probe_timeout: self.probe_timeout,
+            init_in_flight: matches!(self.init, Init::InFlight { .. }),
+        };
+        era::step(&mut self.probe, ev, &ctx)
     }
 
-    /// Why 2025 traffic is to be refused, if it is.
-    fn refusal(&mut self) -> Option<Refusal> {
+    /// The versions the process speaks, if the verdict is MCP v2 and 2025
+    /// traffic (a POST, GET, DELETE or any other method, or an `initialize`
+    /// after its wait) is therefore refused.
+    fn v2_supported(&mut self) -> Option<Vec<String>> {
         self.era_step(EraEvent::Traffic2025)
             .into_iter()
             .find_map(|effect| match effect {
-                EraEffect::RefuseModernRole { supported } => Some(Refusal::ModernRole(supported)),
+                EraEffect::Refuse2025 { supported } => Some(supported),
                 _ => None,
             })
     }
 
-    /// Whether an `initialize` with the 2026 envelope is refused unforwarded:
-    /// a child that locks its era on the first claim would take it for a 2026
-    /// one.
-    fn refuses_enveloped_initialize(&self) -> bool {
-        match self.role {
-            Role::Legacy => true,
-            Role::Both | Role::Modern => false,
-        }
-    }
-
-    /// `true` the first time `name` is refused for an enveloped `initialize`,
-    /// as long as the table of clients has room.
-    fn first_enveloped_initialize(&mut self, name: Option<String>) -> bool {
-        self.enveloped_init_noted.len() < ENVELOPED_INIT_NOTED_CAP
-            && self.enveloped_init_noted.insert(name)
+    /// `true` the first time `name` is noted for `kind`, as long as the table
+    /// of clients has room.
+    fn first_note(&mut self, kind: Noted, name: Option<String>) -> bool {
+        self.noted.len() < NOTED_CLIENTS_CAP && self.noted.insert((kind, name))
     }
 
     /// Forgets a request nobody reads any more, so it doesn't hold an
     /// in-flight slot until the child answers. The handshake stays: its
-    /// result is still cached for everyone else. Returns the cancellation for
-    /// a stateless request: its stream closing is one, which the caller sends
-    /// to the child (outside the lock), unless the era rules let the request
-    /// finish.
-    fn abandon(&mut self, id: u64) -> Option<Cancel> {
+    /// result is still cached for everyone else. Returns the id to cancel for
+    /// a stateless request: its stream closing is a cancellation, which the
+    /// caller sends to the child (outside the lock), unless it was a
+    /// `server/discover`.
+    fn abandon(&mut self, id: u64) -> Option<u64> {
         let p = self.pending.get(&id)?;
         p.sink.close();
         if p.init {
             return None;
         }
         let p = self.pending.remove(&id)?;
-        // Stateless or session is the request's own era, not the child's.
         if p.stateless {
-            return self
-                .era_step(EraEvent::Abandoned {
-                    discover: p.discover,
-                })
-                .into_iter()
-                .find_map(|effect| match effect {
-                    EraEffect::Cancel { enveloped } => Some(Cancel { id, enveloped }),
-                    _ => None,
-                });
+            // A discover costs the child nothing worth cancelling.
+            return (!p.discover).then_some(id);
         }
         if self.abandoned.len() == ABANDONED_CAP {
             self.abandoned.pop_front();
@@ -621,13 +610,10 @@ fn accepts_sse(req: &Request<Bytes>) -> bool {
         })
 }
 
-fn cancellation(c: &Cancel) -> Value {
-    let mut msg = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
-        "params": {"requestId": c.id, "reason": "The client closed the stream."}});
-    if c.enveloped {
-        msg["params"]["_meta"] = envelope();
-    }
-    msg
+fn cancellation(id: u64) -> Value {
+    json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": id, "reason": "The client closed the stream.",
+            "_meta": envelope()}})
 }
 
 fn refusal(child_id: Value) -> Value {
@@ -643,35 +629,26 @@ fn line(msg: &Value) -> Bytes {
 
 impl Bridge {
     /// Starts the bridge over the child's stdout (`rd`) and stdin (`wr`).
-    /// It closes itself when `rd` ends.
+    /// The first line the child receives is the bridge's own
+    /// `server/discover`; its answer, or the lack of one within
+    /// [`BridgeConfig::probe_timeout`], decides which MCP version the bridge
+    /// serves. It closes itself when `rd` ends or a write to `wr` fails.
     pub fn new<R, W>(rd: R, wr: W, cfg: BridgeConfig, events: EventSink) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::with_role(rd, wr, cfg, events, Role::Both)
-    }
-
-    /// Like [`Bridge::new`], for a child process that serves one era only
-    /// ([`Role`]).
-    pub(crate) fn with_role<R, W>(
-        rd: R,
-        wr: W,
-        cfg: BridgeConfig,
-        events: EventSink,
-        role: Role,
-    ) -> Self
-    where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
         let (writer, rx) = mpsc::channel(cfg.stdin_queue.max(1));
+        // Queued before the write loop exists, so nothing precedes it.
+        writer
+            .try_send(line(&probe_message()))
+            .expect("a new queue has room for one line");
         let probe_timeout = cfg.probe_timeout;
         let shared = Arc::new(Shared {
             cfg,
             state: Mutex::new(State {
                 closed: false,
-                next_id: FIRST_ID,
+                next_id: PROBE_ID,
                 sessions: HashMap::new(),
                 pending: HashMap::new(),
                 child_requests: HashMap::new(),
@@ -679,10 +656,9 @@ impl Bridge {
                 init: Init::None,
                 init_gen: 0,
                 initialized_sent: false,
-                probe: Probe::NotSent,
+                probe: Probe::Asking,
                 probe_timeout,
-                role,
-                enveloped_init_noted: HashSet::new(),
+                noted: HashSet::new(),
             }),
             writer,
             overflow: AtomicUsize::new(0),
@@ -691,7 +667,20 @@ impl Bridge {
             input_closed: watch::Sender::new(false),
             probe_tx: watch::Sender::new(None),
         });
-        tokio::spawn(write_loop(wr, rx, shared.input_closed.subscribe()));
+        let weak = Arc::downgrade(&shared);
+        tokio::spawn(write_loop(
+            wr,
+            rx,
+            shared.input_closed.subscribe(),
+            weak.clone(),
+        ));
+        let deadline = tokio::time::Instant::now() + probe_timeout;
+        tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            if let Some(shared) = weak.upgrade() {
+                Bridge { shared }.probe_timed_out();
+            }
+        });
         let bridge = Self { shared };
         tokio::spawn(bridge.clone().read_loop(rd));
         bridge
@@ -774,9 +763,14 @@ impl Bridge {
             Method::GET => self.get(&req),
             Method::DELETE => self.delete(&req),
             _ => {
+                let allow = if self.state().v2_supported().is_some() {
+                    "POST"
+                } else {
+                    "GET, POST, DELETE"
+                };
                 let mut r = plain(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.");
                 r.headers_mut()
-                    .insert(header::ALLOW, HeaderValue::from_static("GET, POST, DELETE"));
+                    .insert(header::ALLOW, HeaderValue::from_static(allow));
                 r
             }
         }
@@ -811,21 +805,18 @@ impl Bridge {
         let sse = accepts_sse(&req);
         let kind = kind(&msg);
         if matches!(kind, Kind::Request) && method(&msg) == "initialize" {
-            if has_meta_version(&msg) && self.state().refuses_enveloped_initialize() {
-                return self.refuse_enveloped_initialize(&msg);
-            }
             return self.initialize(msg, sse).await;
         }
         // 2026-07-28 has no sessions: a session header on such a message is
         // ignored.
         let modern = has_meta_version(&msg);
         if !modern {
-            let id = match kind {
-                Kind::Request => msg["id"].clone(),
-                _ => Value::Null,
-            };
-            if let Some(r) = refusal_answer(&mut self.state(), &id) {
-                return r;
+            let supported = self.state().v2_supported();
+            if let Some(supported) = supported {
+                if matches!(kind, Kind::Invalid) {
+                    return rpc_error(StatusCode::BAD_REQUEST, -32600, "Invalid Request");
+                }
+                return Refusal::Other { supported }.response(msg.get("id"));
             }
         }
         let owner = if modern {
@@ -850,7 +841,7 @@ impl Bridge {
         match kind {
             Kind::Request if modern => self.modern_request(msg, sse, req.headers()).await,
             Kind::Request => self.forward_request(owner, msg, sse, false, false).await,
-            Kind::Notification if modern => match self.await_probe().await {
+            Kind::Notification if modern => match self.await_verdict().await {
                 Err(r) => *r,
                 Ok(Verdict::Legacy) => Self::legacy_refusal(&msg),
                 Ok(Verdict::Modern { .. }) => {
@@ -870,33 +861,64 @@ impl Bridge {
         }
     }
 
+    /// Logs `what` about a refused client, the first time for each client
+    /// name and kind.
+    fn note_refused_client(&self, kind: Noted, name: Option<&str>, what: &str) {
+        let name = name.map(|n| n.chars().take(NOTED_NAME_MAX).collect::<String>());
+        if !self.state().first_note(kind, name.clone()) {
+            return;
+        }
+        let who = match name {
+            Some(n) => format!("The client {n:?}"),
+            None => "A client".to_owned(),
+        };
+        self.event(BridgeEvent::Note(format!("{who} {what}")));
+    }
+
     /// 400 for an `initialize` that carries the 2026 envelope, which never
-    /// reaches the child; the first such one per client is noted.
+    /// reaches the MCP v1 child; the first such one per client is noted.
     fn refuse_enveloped_initialize(&self, msg: &Value) -> Response<Body> {
         let name = msg
             .pointer("/params/_meta")
             .and_then(|m| m.get(META_INFO))
             .and_then(|info| info.get("name"))
-            .and_then(Value::as_str)
-            .map(|n| n.chars().take(NOTED_NAME_MAX).collect::<String>());
-        let first = self.state().first_enveloped_initialize(name.clone());
-        if first {
-            let who = match name {
-                Some(n) => format!("The client {n:?}"),
-                None => "A client".to_owned(),
-            };
-            self.event(BridgeEvent::Note(format!(
-                "{who} sent an initialize request with the 2026-07-28 request metadata; it was refused and not forwarded."
-            )));
-        }
+            .and_then(Value::as_str);
+        self.note_refused_client(
+            Noted::EnvelopedInitialize,
+            name,
+            "sent an initialize request with the 2026-07-28 request metadata; it was refused and not forwarded.",
+        );
         rpc_error_for(msg, -32600, ENVELOPED_INITIALIZE)
+    }
+
+    /// 400 for an `initialize` to an MCP v2 process, which never reaches the
+    /// child; the first such one per client is noted.
+    fn refuse_initialize(&self, msg: &Value, supported: Vec<String>) -> Response<Body> {
+        let name = msg
+            .pointer("/params/clientInfo/name")
+            .and_then(Value::as_str);
+        self.note_refused_client(
+            Noted::InitializeOnV2,
+            name,
+            &v2_refused_client_note(&supported),
+        );
+        let requested = msg
+            .pointer("/params/protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        Refusal::Initialize {
+            supported,
+            requested,
+        }
+        .response(Some(&msg["id"]))
     }
 
     /// A 2026-07-28 request: forwarded only to a child known to speak it,
     /// and only if its headers and `_meta` are what the spec requires, which
     /// the child behind the bridge cannot see (stdio has no headers).
     async fn modern_request(&self, msg: Value, sse: bool, headers: &HeaderMap) -> Response<Body> {
-        match self.await_probe().await {
+        match self.await_verdict().await {
             Err(r) => *r,
             Ok(Verdict::Legacy) => Self::legacy_refusal(&msg),
             Ok(Verdict::Modern { .. }) => {
@@ -926,42 +948,25 @@ impl Bridge {
         rpc_error_for(msg, -32600, LEGACY_REFUSAL)
     }
 
-    /// This child's verdict, probing it first if nobody has.
-    async fn await_probe(&self) -> Result<Verdict, Box<Response<Body>>> {
+    /// This child's verdict, waiting for the probe's if it has none yet.
+    async fn await_verdict(&self) -> Result<Verdict, Box<Response<Body>>> {
         let not_running = || {
             Box::new(plain(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "The server is not running.",
             ))
         };
-        let mut answer = None;
-        let mut waiting = None;
-        let mut after = Vec::new();
-        {
+        let mut rx = {
             let mut st = self.state();
-            for effect in st.era_step(EraEvent::ModernRequest) {
-                match effect {
-                    EraEffect::Unavailable => return Err(not_running()),
-                    EraEffect::Answer(v) => answer = Some(v),
-                    EraEffect::Wait { id } => {
-                        waiting = Some((id, self.shared.probe_tx.subscribe()));
-                    }
-                    other => after.push(other),
-                }
+            match st.era_step(EraEvent::NeedVerdict).into_iter().next() {
+                Some(EraEffect::Answer(verdict)) => return Ok(verdict),
+                Some(EraEffect::Wait) => self.shared.probe_tx.subscribe(),
+                _ => return Err(not_running()),
             }
-        }
-        self.after_era(after);
-        let (id, mut rx) = match (answer, waiting) {
-            (Some(verdict), _) => return Ok(verdict),
-            (None, Some(waiting)) => waiting,
-            (None, None) => return Err(not_running()),
         };
-        // Ids only grow, so a result of a later probe also settles this wait.
         let answer = async {
-            let r = rx
-                .wait_for(|v| v.as_ref().is_some_and(|(pid, _)| *pid >= id))
-                .await;
-            r.ok().and_then(|r| r.as_ref().map(|(_, v)| v.clone()))
+            let r = rx.wait_for(Option::is_some).await;
+            r.ok().and_then(|r| r.clone())
         };
         tokio::select! {
             v = answer => v.ok_or_else(not_running),
@@ -969,40 +974,13 @@ impl Bridge {
         }
     }
 
-    /// Sends the probe and gives the child [`BridgeConfig::probe_timeout`]
-    /// to answer. Independent of the request that triggered it.
-    fn start_probe(&self, id: u64) {
-        let writer = self.shared.writer.clone();
-        let weak: Weak<Shared> = Arc::downgrade(&self.shared);
-        let probe = line(&probe_message(id));
-        let deadline = tokio::time::Instant::now() + self.cfg().probe_timeout;
-        tokio::spawn(async move {
-            let sent = matches!(
-                tokio::time::timeout_at(deadline, writer.send(probe)).await,
-                Ok(Ok(()))
-            );
-            drop(writer);
-            tokio::time::sleep_until(deadline).await;
-            if let Some(shared) = weak.upgrade() {
-                Bridge { shared }.probe_timed_out(id, sent);
-            }
-        });
+    /// Hands the probe's verdict to whoever waits.
+    fn publish_probe(&self, verdict: Verdict) {
+        self.shared.probe_tx.send_replace(Some(verdict));
     }
 
-    /// Hands a probe's verdict to whoever waits; never replaces the result
-    /// of a newer probe.
-    fn publish_probe(&self, id: u64, verdict: Verdict) {
-        self.shared.probe_tx.send_if_modified(|cur| {
-            if cur.as_ref().is_some_and(|(newest, _)| *newest > id) {
-                return false;
-            }
-            *cur = Some((id, verdict));
-            true
-        });
-    }
-
-    fn probe_timed_out(&self, id: u64, sent: bool) {
-        let effects = self.state().era_step(EraEvent::ProbeDeadline { id, sent });
+    fn probe_timed_out(&self) {
+        let effects = self.state().era_step(EraEvent::ProbeDeadline);
         self.after_era(effects);
     }
 
@@ -1011,20 +989,11 @@ impl Bridge {
     fn after_era(&self, effects: Vec<EraEffect>) {
         for effect in effects {
             match effect {
-                EraEffect::SendProbe { id } => self.start_probe(id),
-                EraEffect::Publish { id, verdict } => self.publish_probe(id, verdict),
+                EraEffect::Publish { verdict } => self.publish_probe(verdict),
                 EraEffect::Note(n) => self.event(BridgeEvent::Note(n.text())),
                 _ => {}
             }
         }
-    }
-
-    #[cfg(test)]
-    fn assume(&self, verdict: Verdict) {
-        self.state().probe = Probe::Settled {
-            verdict,
-            late: None,
-        };
     }
 
     async fn write(&self, msg: &Value) -> bool {
@@ -1125,8 +1094,8 @@ impl Bridge {
     }
 
     /// Sends what [`State::abandon`] and a reap left to tell the child.
-    fn after_abandon(&self, cancelled: Option<Cancel>, dead: Vec<Value>) {
-        let mut msgs: Vec<Value> = cancelled.iter().map(cancellation).collect();
+    fn after_abandon(&self, cancelled: Option<u64>, dead: Vec<Value>) {
+        let mut msgs: Vec<Value> = cancelled.into_iter().map(cancellation).collect();
         msgs.extend(dead.into_iter().map(refusal));
         self.send_later(msgs);
     }
@@ -1194,8 +1163,18 @@ impl Bridge {
         // The clock of `init_hold` starts here: a backed-up stdin must not
         // push the head past the relay's own limit.
         let init_deadline = tokio::time::Instant::now() + self.cfg().init_hold;
+        // Nothing is forwarded before the child has a verdict. An MCP v2 one
+        // is final, and refuses the `initialize` below, under the lock that
+        // would forward it.
+        match self.await_verdict().await {
+            Err(r) => return *r,
+            Ok(Verdict::Legacy) if has_meta_version(&msg) => {
+                return self.refuse_enveloped_initialize(&msg);
+            }
+            Ok(_) => {}
+        }
         let (sink, mut stream) = Sink::new(self.cfg().post_budget, sse);
-        let orig = msg["id"].take();
+        let orig = msg["id"].clone();
         let client_id = orig.clone();
         let generation;
         let mut forward_id = None;
@@ -1207,8 +1186,9 @@ impl Bridge {
                     "The server is not running.",
                 );
             }
-            if let Some(r) = refusal_answer(&mut st, &orig) {
-                return r;
+            if let Some(supported) = st.v2_supported() {
+                drop(st);
+                return self.refuse_initialize(&msg, supported);
             }
             match &mut st.init {
                 Init::Done(result) => {
@@ -1462,6 +1442,7 @@ impl Bridge {
         SseBody::new(stream, self.cfg().ping_interval, Some(guard))
     }
 
+    /// Forwards a client notification.
     async fn client_notification(&self, owner: Owner, msg: &mut Value) {
         let forward = {
             let mut st = self.state();
@@ -1521,15 +1502,18 @@ impl Bridge {
         }
     }
 
+    /// Forwards a client's answer to a server request.
     async fn client_response(&self, owner: &Owner, mut msg: Value) {
-        let found = msg.get("id").and_then(as_bridge_id).and_then(|cid| {
+        let found = {
             let mut st = self.state();
             // Only the client the request went to may answer it.
-            match st.child_requests.get(&cid) {
-                Some(r) if r.owner == *owner => st.child_requests.remove(&cid),
-                _ => None,
-            }
-        });
+            msg.get("id")
+                .and_then(as_bridge_id)
+                .and_then(|cid| match st.child_requests.get(&cid) {
+                    Some(r) if r.owner == *owner => st.child_requests.remove(&cid),
+                    _ => None,
+                })
+        };
         match found {
             Some(r) => {
                 msg["id"] = r.child_id;
@@ -1555,10 +1539,13 @@ impl Bridge {
         }
     }
 
-    /// 405 for GET and DELETE where 2025 traffic is refused.
+    /// 405 for GET and DELETE on an MCP v2 process.
     fn no_sessions(&self) -> Option<Response<Body>> {
-        let refusal = self.state().refusal()?;
-        let mut r = plain(StatusCode::METHOD_NOT_ALLOWED, refusal.no_sessions());
+        let supported = self.state().v2_supported()?;
+        let mut r = plain(
+            StatusCode::METHOD_NOT_ALLOWED,
+            &v2_no_sessions_text(&supported),
+        );
         r.headers_mut()
             .insert(header::ALLOW, HeaderValue::from_static("POST"));
         Some(r)
@@ -1697,7 +1684,7 @@ impl Bridge {
         if let Some((publish, note)) = take_probe_answer(&mut st, id, &msg) {
             drop(st);
             if let Some(v) = publish {
-                self.publish_probe(id, v);
+                self.publish_probe(v);
             }
             if let Some(n) = note {
                 self.event(BridgeEvent::Note(n));
@@ -1907,7 +1894,7 @@ fn take_probe_answer(
     for effect in st.era_step(EraEvent::Response { id, verdict }) {
         match effect {
             EraEffect::NotAProbe => return None,
-            EraEffect::Publish { verdict, .. } => publish = Some(verdict),
+            EraEffect::Publish { verdict } => publish = Some(verdict),
             EraEffect::Note(n) => note = Some(n.text()),
             _ => {}
         }
@@ -1957,16 +1944,23 @@ fn route_child_request(st: &State) -> Option<(Owner, Sink)> {
         .map(|(_, sid, g)| (Owner::Session(sid.clone()), g.clone()))
 }
 
+/// Feeds the child's stdin. A write that fails ends the bridge, which then
+/// answers its waiters with 503: a child that cannot be written to has no
+/// verdict and cannot serve.
 async fn write_loop<W: AsyncWrite + Unpin>(
     mut wr: W,
     mut rx: mpsc::Receiver<Bytes>,
     mut input_closed: watch::Receiver<bool>,
+    bridge: Weak<Shared>,
 ) {
     while !*input_closed.borrow_and_update() {
         tokio::select! {
             l = rx.recv() => match l {
                 Some(l) => {
                     if wr.write_all(&l).await.is_err() || wr.flush().await.is_err() {
+                        if let Some(shared) = bridge.upgrade() {
+                            Bridge { shared }.close();
+                        }
                         break;
                     }
                 }

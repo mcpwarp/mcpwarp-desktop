@@ -68,40 +68,16 @@ pub enum FakeEra {
     Legacy,
     /// Like `Legacy`, but never answers a request made before `initialize`.
     LegacySilent,
-    /// 2026-07-28: `server/discover`, `_meta` on every request, no
-    /// `initialize`, `resultType` on every result. Serves
+    /// 2026-07-28, as Python `mcp` 2.x serves it: `server/discover`, `_meta`
+    /// on every request, `resultType` on every result, and no `initialize`
+    /// (rejected with -32022 "connection is serving the 2026-07-28 protocol;
+    /// the initialize handshake is not accepted", `data` `supported` plus,
+    /// when the client's `protocolVersion` is a string, `requested`). Serves
     /// `subscriptions/listen` (acknowledging only `toolsListChanged` and
     /// `resourceSubscriptions`) and ends a listen on `notifications/cancelled`.
     /// The `sample` and `ping_client` tools and `notify_every` still behave as
     /// in 2025, which a 2026 server must not do.
     Modern,
-    /// Both, concurrently: a request is modern when it carries the
-    /// protocol version in `_meta`, legacy otherwise. For tests of routing
-    /// and ids that need both eras live at once. The spec allows a dual-era
-    /// server to serve both eras in one process, but no SDK ships this.
-    DualConcurrent,
-    /// A dual-era server that locks the process to one era for life, as TS v2
-    /// `serveStdio` does: `server/discover` is answered before the lock and
-    /// does not lock (`supportedVersions: ["2026-07-28"]`); the first other
-    /// request does, `initialize` or any claim-less request to 2025 and a
-    /// request with the 2026 `_meta` to 2026. So does a notification: a
-    /// claim-less one locks 2025, an enveloped one 2026, unless a discover was
-    /// read before (the probe phase), when it claims nothing. After a
-    /// 2025 lock `server/discover` is -32601 "Method not found"; after a 2026
-    /// lock `initialize` is -32022 "Unsupported protocol version: <v>" with
-    /// `data` `supported` and `requested`, or, if it carries the 2026
-    /// envelope, -32601 "Method not found".
-    DualTs,
-    /// A dual-era server that locks on its very first request, discover
-    /// included, as Python `mcp` 2.x does. A first `server/discover` locks
-    /// 2026; a first `initialize` locks 2025, and then `server/discover` and
-    /// any 2026 request are -32600 "this connection serves the handshake
-    /// protocol era; ...". After a 2026 lock `initialize` is -32022 "connection
-    /// is serving the 2026-07-28 protocol; the initialize handshake is not
-    /// accepted" with `data` `supported` and, when the requested version is a
-    /// string, `requested`. Notifications decide nothing, and an `initialize`
-    /// carrying the 2026 envelope locks 2025 and is served.
-    DualPy,
 }
 
 const MODERN: &str = "2026-07-28";
@@ -119,17 +95,8 @@ pub enum FakeEnd {
     Exit(i32),
 }
 
-/// The era a locking fake ([`FakeEra::DualTs`], [`FakeEra::DualPy`]) is
-/// bound to.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Lock {
-    Legacy,
-    Modern,
-}
-
 #[derive(Default)]
 struct Seen {
-    locked: Option<Lock>,
     /// Methods of requests and notifications in arrival order; one carrying
     /// a 2026 `clientInfo` is suffixed with ` as <name>`, which tells the
     /// bridge's own probe from a client's.
@@ -139,8 +106,6 @@ struct Seen {
     cancelled: Vec<Value>,
     requests: usize,
     discover: u64,
-    /// A `server/discover` has been read, answered or not.
-    discovered: bool,
     client_info: Value,
     legacy_ready: bool,
 }
@@ -249,7 +214,6 @@ impl FakeServer {
                     // Read in arrival order like any other, then dropped.
                     let method = msg["method"].as_str().unwrap_or("");
                     record(&ctx, method, &msg);
-                    lock_on_request(&ctx, method, &msg);
                 } else {
                     handle(&ctx, msg);
                 }
@@ -360,127 +324,27 @@ where
     }
 }
 
-fn is_modern(ctx: &Ctx, msg: &Value) -> bool {
-    match ctx.cfg.era {
-        FakeEra::Modern => true,
-        FakeEra::DualConcurrent => msg["params"]["_meta"][META_VERSION].is_string(),
-        FakeEra::DualTs | FakeEra::DualPy => ctx.seen.lock().unwrap().locked == Some(Lock::Modern),
-        FakeEra::Legacy | FakeEra::LegacySilent => false,
-    }
+/// The eras that speak 2026-07-28: `resultType`, `subscriptions/listen`
+/// and the tools that go with it.
+fn is_modern(ctx: &Ctx) -> bool {
+    ctx.cfg.era == FakeEra::Modern
 }
 
-/// The eras with `subscriptions/listen`, and the tools that go with it.
-fn serves_listen(ctx: &Ctx) -> bool {
-    matches!(
-        ctx.cfg.era,
-        FakeEra::Modern | FakeEra::DualConcurrent | FakeEra::DualTs | FakeEra::DualPy
-    )
+/// Python `mcp` 2.x's answer to an `initialize`, which it has no handshake
+/// for: -32022 naming the versions it serves and the one asked for.
+fn reject_initialize(ctx: &Ctx, id: &Value, msg: &Value) {
+    let mut data = json!({"supported":[MODERN]});
+    if let Some(v) = msg["params"]["protocolVersion"].as_str() {
+        data["requested"] = json!(v);
+    }
+    let message = format!(
+        "connection is serving the {MODERN} protocol; the initialize handshake is not accepted"
+    );
+    fail(ctx, id, -32022, &message, Some(data));
 }
 
-/// What a request does to the lock of [`FakeEra::DualTs`] and
-/// [`FakeEra::DualPy`]; every other era has none. An `initialize` carrying
-/// the 2026 envelope locks Python to 2025 and TS to 2026.
-fn lock_on_request(ctx: &Ctx, method: &str, msg: &Value) {
-    let era = ctx.cfg.era;
-    if !matches!(era, FakeEra::DualTs | FakeEra::DualPy) {
-        return;
-    }
-    let mut seen = ctx.seen.lock().unwrap();
-    seen.discovered |= method == "server/discover";
-    if seen.locked.is_some() {
-        return;
-    }
-    let enveloped = msg["params"]["_meta"][META_VERSION].is_string();
-    seen.locked = if method == "server/discover" {
-        (era == FakeEra::DualPy).then_some(Lock::Modern)
-    } else if enveloped && !(era == FakeEra::DualPy && method == "initialize") {
-        Some(Lock::Modern)
-    } else {
-        Some(Lock::Legacy)
-    };
-}
-
-/// What a notification does to the lock: only [`FakeEra::DualTs`] is locked by
-/// one. One without the 2026 envelope locks 2025; one with it locks 2026,
-/// except in the probe phase, after a `server/discover`, where it claims
-/// nothing. [`FakeEra::DualPy`] lets requests decide.
-fn lock_on_notification(ctx: &Ctx, msg: &Value) {
-    if ctx.cfg.era != FakeEra::DualTs {
-        return;
-    }
-    let enveloped = msg["params"]["_meta"][META_VERSION].is_string();
-    let mut seen = ctx.seen.lock().unwrap();
-    if enveloped && seen.discovered {
-        return;
-    }
-    seen.locked.get_or_insert(if enveloped {
-        Lock::Modern
-    } else {
-        Lock::Legacy
-    });
-}
-
-/// Answers a request the lock refuses; `false` when it may proceed.
-fn refused_by_lock(
-    ctx: &Ctx,
-    id: &Value,
-    method: &str,
-    msg: &Value,
-    not_initialized: impl Fn(&Ctx) -> bool,
-) -> bool {
-    let py = ctx.cfg.era == FakeEra::DualPy;
-    let locked = ctx.seen.lock().unwrap().locked;
-    let enveloped = msg["params"]["_meta"][META_VERSION].is_string();
-    match locked {
-        None => false,
-        Some(Lock::Modern) => {
-            if method != "initialize" {
-                return !check_meta(ctx, id, msg);
-            }
-            if !py && enveloped {
-                fail(ctx, id, -32601, "Method not found", None);
-                return true;
-            }
-            let requested = msg["params"]["protocolVersion"].as_str().unwrap_or("");
-            let (message, data) = if py {
-                let mut data = json!({"supported":[MODERN]});
-                if let Some(v) = msg["params"]["protocolVersion"].as_str() {
-                    data["requested"] = json!(v);
-                }
-                (
-                    format!(
-                        "connection is serving the {MODERN} protocol; the initialize handshake is not accepted"
-                    ),
-                    data,
-                )
-            } else {
-                (
-                    format!("Unsupported protocol version: {requested}"),
-                    json!({"supported":[MODERN],"requested":requested}),
-                )
-            };
-            fail(ctx, id, -32022, &message, Some(data));
-            true
-        }
-        Some(Lock::Legacy) => {
-            if py && method != "initialize" && (enveloped || method == "server/discover") {
-                let message = format!(
-                    "this connection serves the handshake protocol era; requests carrying the {MODERN} envelope are not accepted on it"
-                );
-                fail(ctx, id, -32600, &message, None);
-                true
-            } else if method == "server/discover" {
-                fail(ctx, id, -32601, "Method not found", None);
-                true
-            } else {
-                !matches!(method, "initialize" | "ping") && not_initialized(ctx)
-            }
-        }
-    }
-}
-
-fn reply_in_era(ctx: &Ctx, msg: &Value, id: &Value, mut result: Value) {
-    if is_modern(ctx, msg) && result.is_object() {
+fn reply(ctx: &Ctx, id: &Value, mut result: Value) {
+    if is_modern(ctx) && result.is_object() {
         result["resultType"] = json!("complete");
     }
     let _ = ctx
@@ -536,22 +400,11 @@ fn refused_by_era(ctx: &Ctx, id: &Value, method: &str, msg: &Value) -> bool {
         }
         FakeEra::Modern => {
             if method == "initialize" {
-                let message =
-                    format!("Method not found: initialize (supported versions: {MODERN})");
-                let data = json!({"supported":[MODERN]});
-                fail(ctx, id, -32601, &message, Some(data));
+                reject_initialize(ctx, id, msg);
                 return true;
             }
             !check_meta(ctx, id, msg)
         }
-        FakeEra::DualConcurrent => {
-            if msg["params"]["_meta"][META_VERSION].is_string() {
-                !check_meta(ctx, id, msg)
-            } else {
-                !matches!(method, "initialize" | "ping") && not_initialized(ctx)
-            }
-        }
-        FakeEra::DualTs | FakeEra::DualPy => refused_by_lock(ctx, id, method, msg, not_initialized),
     }
 }
 
@@ -588,7 +441,6 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
     }
     record(ctx, &method, &msg);
     let Some(id) = id else {
-        lock_on_notification(ctx, &msg);
         match method.as_str() {
             "notifications/initialized" => ctx.seen.lock().unwrap().initialized += 1,
             "notifications/cancelled" => {
@@ -615,11 +467,9 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
             return;
         }
     }
-    lock_on_request(ctx, &method, &msg);
     if refused_by_era(ctx, &id, &method, &msg) {
         return;
     }
-    let reply = |ctx: &Ctx, id: &Value, result: Value| reply_in_era(ctx, &msg, id, result);
     match method.as_str() {
         "initialize" => {
             let mut seen = ctx.seen.lock().unwrap();
@@ -644,28 +494,18 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
             );
         }
         "ping" => reply(ctx, &id, json!({})),
-        "server/discover"
-            if matches!(
-                ctx.cfg.era,
-                FakeEra::Modern | FakeEra::DualConcurrent | FakeEra::DualTs | FakeEra::DualPy
-            ) =>
-        {
-            let supported = if ctx.cfg.era == FakeEra::DualConcurrent {
-                json!([MODERN, "2025-06-18"])
-            } else {
-                json!([MODERN])
-            };
+        "server/discover" if is_modern(ctx) => {
             reply(
                 ctx,
                 &id,
-                json!({"supportedVersions":supported,
+                json!({"supportedVersions":[MODERN],
                        "capabilities":{"tools":{"listChanged":true},"logging":{}},
                        "ttlMs":0,"cacheScope":"public","resultType":"complete",
                        "_meta":{"io.modelcontextprotocol/serverInfo":
                                 {"name":"fake-mcp","version":"1.0.0"}}}),
             );
         }
-        "subscriptions/listen" if is_modern(ctx, &msg) => {
+        "subscriptions/listen" if is_modern(ctx) => {
             let filter = &msg["params"]["notifications"];
             if !filter.is_object() {
                 fail(ctx, &id, -32602, "Missing notifications filter", None);
@@ -712,7 +552,7 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
                 })
                 .collect();
             let mut result = json!({ "tools": tools });
-            if is_modern(ctx, &msg) {
+            if is_modern(ctx) {
                 result["ttlMs"] = json!(0);
                 result["cacheScope"] = json!("public");
             }
@@ -764,7 +604,6 @@ fn publish(ctx: &Ctx, method: &str, params: &Value, wants: impl Fn(&Listen) -> b
 }
 
 async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
-    let reply = |ctx: &Ctx, id: &Value, result: Value| reply_in_era(ctx, msg, id, result);
     let args = &msg["params"]["arguments"];
     match msg["params"]["name"].as_str().unwrap_or("") {
         "echo" => reply(ctx, id, text(args["text"].as_str().unwrap_or(""))),
@@ -809,7 +648,7 @@ async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
             reply(ctx, id, text("x".repeat(n)));
         }
         "notify" => {
-            if is_modern(ctx, msg) {
+            if is_modern(ctx) {
                 publish(ctx, "notifications/tools/list_changed", &json!({}), |l| {
                     l.tools
                 });
@@ -820,7 +659,7 @@ async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
             }
             reply(ctx, id, text("notified"));
         }
-        "touch" if serves_listen(ctx) => {
+        "touch" if is_modern(ctx) => {
             let uri = args["uri"].as_str().unwrap_or("");
             let n = publish(
                 ctx,
@@ -830,7 +669,7 @@ async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
             );
             reply(ctx, id, text(format!("touched {n}")));
         }
-        "unlisten" if serves_listen(ctx) => {
+        "unlisten" if is_modern(ctx) => {
             let cancel = args["mode"] == "cancel";
             let ended: Vec<Listen> = ctx
                 .listens
@@ -865,7 +704,7 @@ async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
                 "cancelled":s.cancelled,"requests":s.requests,"discover":s.discover,
                 "client_info":s.client_info,"order":s.order});
             drop(s);
-            if serves_listen(ctx) {
+            if is_modern(ctx) {
                 v["listens"] = json!(listens);
             }
             reply(

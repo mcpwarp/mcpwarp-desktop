@@ -66,8 +66,9 @@ impl StdioServer {
                     bridge.close_input();
                     child.stop(timings).await
                 }
-                // Stdout closed but the child lives on: it can't serve, so
-                // stop it and let the supervisor restart it.
+                // Stdout closed or a write to stdin failed, but the child
+                // lives on: it can't serve, so stop it and let the supervisor
+                // restart it.
                 () = bridge.closed() => {
                     bridge.close_input();
                     child.stop(timings).await
