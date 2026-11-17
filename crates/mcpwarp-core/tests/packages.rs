@@ -91,6 +91,7 @@ fn spec(registry: Registry, package: &str, version: &str) -> RunSpec {
         env_keys: vec![],
         cwd: None,
         transport: Default::default(),
+        mcp_version: Default::default(),
     })
     .unwrap()
 }

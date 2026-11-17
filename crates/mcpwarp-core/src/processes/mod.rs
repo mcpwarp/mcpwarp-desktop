@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use stdio_bridge::{
     BridgeConfig, BridgeEvent, Endpoint, EventSink, LaunchSpec, McpVersion, StdioServer,
-    StopTimings,
+    StopTimings, VersionChoice,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
@@ -45,7 +45,7 @@ pub use runtimes::Runtimes;
 pub use secrets::{ENV_CAP, KeychainSecrets, MemorySecrets, SecretError, SecretStore};
 pub use web::http_chatter;
 
-use crate::config::{Registry, Target, Transport};
+use crate::config::{McpVersionSetting, Registry, Target, Transport};
 use crate::engine::BoxFuture;
 use crate::logs::{LogBook, LogSource};
 use packages::{InstallEnv, Pick, Prepared};
@@ -64,6 +64,21 @@ pub struct RunSpec {
     /// Set for a package: installed (if needed) before every start.
     pub package: Option<PackageRun>,
     pub transport: Transport,
+    /// Who decides the MCP version its bridge serves (a stdio child only;
+    /// always Automatic for a web server child, which has no bridge).
+    pub mcp_version: VersionChoice,
+}
+
+/// The setting, for a child that talks over `transport`.
+fn choice(s: McpVersionSetting, transport: &Transport) -> VersionChoice {
+    if !transport.is_stdio() {
+        return VersionChoice::Automatic;
+    }
+    match s {
+        McpVersionSetting::Auto => VersionChoice::Automatic,
+        McpVersionSetting::V1 => VersionChoice::V1,
+        McpVersionSetting::V2 => VersionChoice::V2,
+    }
 }
 
 /// A package to run: which install, and which of its programs.
@@ -83,6 +98,7 @@ impl RunSpec {
                 env_keys,
                 cwd,
                 transport,
+                mcp_version,
             } => Some(Self {
                 command: command.clone(),
                 args: args.clone(),
@@ -90,6 +106,7 @@ impl RunSpec {
                 cwd: cwd.clone(),
                 package: None,
                 transport: transport.clone(),
+                mcp_version: choice(*mcp_version, transport),
             }),
             Target::Package {
                 registry,
@@ -100,6 +117,7 @@ impl RunSpec {
                 env_keys,
                 cwd,
                 transport,
+                mcp_version,
             } => Some(Self {
                 command: package.clone(),
                 args: args.clone(),
@@ -114,6 +132,7 @@ impl RunSpec {
                     command: command.clone(),
                 }),
                 transport: transport.clone(),
+                mcp_version: choice(*mcp_version, transport),
             }),
             _ => None,
         }
@@ -768,9 +787,12 @@ impl ProcessManager {
         }
         let mut wire = match &spec.transport {
             Transport::Stdio => Wire::Bridge(
-                Endpoint::bind(self.inner.bridge.clone())
-                    .await
-                    .map_err(ProcessError::Bind)?,
+                Endpoint::bind(BridgeConfig {
+                    mcp_version: spec.mcp_version,
+                    ..self.inner.bridge.clone()
+                })
+                .await
+                .map_err(ProcessError::Bind)?,
             ),
             // A picked port is never the one of a child this one replaces
             // (that one may still be stopping); a fixed one waits for it

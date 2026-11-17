@@ -367,6 +367,7 @@ pub(crate) fn spec(command: &str) -> RunSpec {
         cwd: None,
         package: None,
         transport: Transport::Stdio,
+        mcp_version: VersionChoice::Automatic,
     }
 }
 
@@ -453,6 +454,78 @@ async fn a_bridged_childs_mcp_version_is_known_once_its_bridge_says_until_it_sto
 }
 
 #[tokio::test]
+async fn the_mcp_version_setting_reaches_the_bridge_and_a_change_replaces_the_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Mcp);
+    let pm = manager(l.clone(), dir.path(), RestartPolicy::default());
+    let set_to = |mcp_version| RunSpec {
+        mcp_version,
+        ..spec("srv")
+    };
+    pm.ensure("echo", set_to(VersionChoice::V2)).await.unwrap();
+    // The fake child speaks MCP v1 only, but the setting decides.
+    assert!(
+        until(Duration::from_secs(5), || version(&pm, "echo")
+            == Some(McpVersion::V2))
+        .await
+    );
+    pm.ensure("echo", set_to(VersionChoice::V2)).await.unwrap();
+    assert_eq!(l.launches(), 1, "the same setting keeps the child");
+    pm.ensure("echo", set_to(VersionChoice::Automatic))
+        .await
+        .unwrap();
+    assert!(
+        until(Duration::from_secs(5), || l.launches() == 2
+            && l.live() == 1
+            && version(&pm, "echo") == Some(McpVersion::V1))
+        .await
+    );
+    pm.shutdown().await;
+}
+
+#[test]
+fn the_mcp_version_setting_is_in_the_spec_of_a_stdio_child_only() {
+    type Make = fn(Transport, McpVersionSetting) -> Target;
+    let stdio: Make = |transport, mcp_version| Target::Stdio {
+        command: "node".into(),
+        args: vec![],
+        env_keys: vec![],
+        cwd: None,
+        transport,
+        mcp_version,
+    };
+    let package: Make = |transport, mcp_version| Target::Package {
+        registry: Registry::Npm,
+        package: "x".into(),
+        version: "1.0.0".into(),
+        command: None,
+        args: vec![],
+        env_keys: vec![],
+        cwd: None,
+        transport,
+        mcp_version,
+    };
+    let web = Transport::Http {
+        port: None,
+        path: None,
+    };
+    for target in [stdio, package] {
+        let run = |transport: &Transport, s| RunSpec::from_target(&target(transport.clone(), s));
+        let auto = run(&web, McpVersionSetting::Auto).unwrap();
+        assert_eq!(auto.mcp_version, VersionChoice::Automatic);
+        for s in [McpVersionSetting::V1, McpVersionSetting::V2] {
+            assert_eq!(run(&web, s), Some(auto.clone()), "{s:?}");
+        }
+        assert_eq!(
+            run(&Transport::Stdio, McpVersionSetting::V2)
+                .unwrap()
+                .mcp_version,
+            VersionChoice::V2
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_config_edit_forgets_the_old_childs_mcp_version() {
     let dir = tempfile::tempdir().unwrap();
     let pm = manager(
@@ -506,6 +579,8 @@ async fn an_exit_forgets_the_mcp_version_and_a_stale_launch_writes_none() {
     assert_eq!(version(&pm, "echo"), Some(McpVersion::V1));
     run1(BridgeEvent::McpVersion(McpVersion::V2));
     assert_eq!(version(&pm, "echo"), Some(McpVersion::V2), "a late flip");
+    run1(BridgeEvent::McpVersion(McpVersion::NotV1));
+    assert_eq!(version(&pm, "echo"), Some(McpVersion::NotV1));
     run1(exited());
     assert_eq!(version(&pm, "echo"), None, "an exit forgets it");
 
@@ -1207,6 +1282,7 @@ fn package_spec(pkg: &PackageRef, args: &[&str]) -> RunSpec {
         env_keys: vec![],
         cwd: None,
         transport: Transport::Stdio,
+        mcp_version: McpVersionSetting::Auto,
     })
     .unwrap()
 }

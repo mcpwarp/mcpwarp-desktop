@@ -1,11 +1,12 @@
 //! The pipe layer: one stdio MCP server over a byte pair, shared by every
 //! client. The server speaks one MCP version, decided by its answer to the
-//! bridge's own `server/discover`, the first line it receives: v2 (protocol
-//! 2026-07-28) serves 2026 clients only, v1 serves 2025 clients only. Client
-//! ids are replaced with the bridge's own and restored on the way back; on
-//! v1 the first `initialize` is forwarded and its result replayed to later
-//! sessions. Only `id`, `method`, progress tokens, cancellation ids and
-//! subscription ids are ever looked at or rewritten.
+//! bridge's own `server/discover`, the first line it receives, or by the
+//! setting, which sends none: v2 (protocol 2026-07-28) serves 2026 clients
+//! only, v1 serves 2025 clients only. Client ids are replaced with the
+//! bridge's own and restored on the way back; on v1 the first `initialize`
+//! is forwarded and its result replayed to later sessions. Only `id`,
+//! `method`, progress tokens, cancellation ids and subscription ids are ever
+//! looked at or rewritten.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -214,9 +215,16 @@ fn v2_no_sessions_text(supported: &[String]) -> String {
     )
 }
 
-fn v2_refused_client_note(supported: &[String]) -> String {
+/// `automatic`: the server's answer decided its version, so it may also
+/// speak v1 when set to.
+fn v2_refused_client_note(supported: &[String], automatic: bool) -> String {
+    let hint = if automatic {
+        " If the server also supports v1, set its MCP version to v1 in Settings."
+    } else {
+        ""
+    };
     format!(
-        "uses MCP v1 and was refused: this server speaks {}.",
+        "uses MCP v1 and was refused: this server speaks {}.{hint}",
         protocols(supported)
     )
 }
@@ -292,6 +300,17 @@ impl State {
                 EraEffect::Refuse2025 { supported } => Some(supported),
                 _ => None,
             })
+    }
+
+    /// The child of a process set to MCP v2 has shown it does not speak it.
+    fn v2_refuted(&self) -> bool {
+        matches!(
+            self.probe,
+            Probe::Forced {
+                verdict: Verdict::Modern { .. },
+                refuted: true
+            }
+        )
     }
 
     /// `true` the first time `name` is noted for `kind`, as long as the table
@@ -631,20 +650,29 @@ fn line(msg: &Value) -> Bytes {
 
 impl Bridge {
     /// Starts the bridge over the child's stdout (`rd`) and stdin (`wr`).
-    /// The first line the child receives is the bridge's own
-    /// `server/discover`; its answer, or the lack of one within
-    /// [`BridgeConfig::probe_timeout`], decides which MCP version the bridge
-    /// serves. It closes itself when `rd` ends or a write to `wr` fails.
+    /// On [`crate::VersionChoice::Automatic`] the first line the child
+    /// receives is the bridge's own `server/discover`; its answer, or the
+    /// lack of one within [`BridgeConfig::probe_timeout`], decides which MCP
+    /// version the bridge serves. Otherwise the setting decides it, reported
+    /// at once.
+    /// It closes itself when `rd` ends or a write to `wr` fails.
     pub fn new<R, W>(rd: R, wr: W, cfg: BridgeConfig, events: EventSink) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let (writer, rx) = mpsc::channel(cfg.stdin_queue.max(1));
-        // Queued before the write loop exists, so nothing precedes it.
-        writer
-            .try_send(line(&probe_message()))
-            .expect("a new queue has room for one line");
+        let probe = era::start(cfg.mcp_version);
+        let forced = match &probe {
+            Probe::Forced { verdict, .. } => Some(verdict.version()),
+            _ => {
+                // Queued before the write loop exists, so nothing precedes it.
+                writer
+                    .try_send(line(&probe_message()))
+                    .expect("a new queue has room for one line");
+                None
+            }
+        };
         let probe_timeout = cfg.probe_timeout;
         let shared = Arc::new(Shared {
             cfg,
@@ -658,7 +686,7 @@ impl Bridge {
                 init: Init::None,
                 init_gen: 0,
                 initialized_sent: false,
-                probe: Probe::Asking,
+                probe,
                 probe_timeout,
                 noted: HashSet::new(),
             }),
@@ -676,13 +704,18 @@ impl Bridge {
             shared.input_closed.subscribe(),
             weak.clone(),
         ));
-        let deadline = tokio::time::Instant::now() + probe_timeout;
-        tokio::spawn(async move {
-            tokio::time::sleep_until(deadline).await;
-            if let Some(shared) = weak.upgrade() {
-                Bridge { shared }.probe_timed_out();
+        match forced {
+            Some(v) => (shared.events)(BridgeEvent::McpVersion(v)),
+            None => {
+                let deadline = tokio::time::Instant::now() + probe_timeout;
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(deadline).await;
+                    if let Some(shared) = weak.upgrade() {
+                        Bridge { shared }.probe_timed_out();
+                    }
+                });
             }
-        });
+        }
         let bridge = Self { shared };
         tokio::spawn(bridge.clone().read_loop(rd));
         bridge
@@ -894,16 +927,23 @@ impl Bridge {
     }
 
     /// 400 for an `initialize` to an MCP v2 process, which never reaches the
-    /// child; the first such one per client is noted.
+    /// child; the first such one per client is noted, unless the process is
+    /// set to MCP v2 and its child has shown it does not speak it.
     fn refuse_initialize(&self, msg: &Value, supported: Vec<String>) -> Response<Body> {
         let name = msg
             .pointer("/params/clientInfo/name")
             .and_then(Value::as_str);
-        self.note_refused_client(
-            Noted::InitializeOnV2,
-            name,
-            &v2_refused_client_note(&supported),
-        );
+        let (refuted, automatic) = {
+            let st = self.state();
+            (st.v2_refuted(), matches!(st.probe, Probe::Settled { .. }))
+        };
+        if !refuted {
+            self.note_refused_client(
+                Noted::InitializeOnV2,
+                name,
+                &v2_refused_client_note(&supported, automatic),
+            );
+        }
         let requested = msg
             .pointer("/params/protocolVersion")
             .and_then(Value::as_str)
@@ -1690,6 +1730,10 @@ impl Bridge {
             return;
         };
         let mut effects = Vec::new();
+        if p.discover {
+            let verdict = era::classify(&msg);
+            effects = st.era_step(EraEvent::DiscoverReply { verdict });
+        }
         if p.init {
             let result = msg.get("result").cloned();
             let (waiters, provisional) = match std::mem::replace(&mut st.init, Init::None) {

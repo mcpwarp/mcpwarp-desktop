@@ -2,14 +2,15 @@
 //! about which MCP version its child process speaks, and what to do when
 //! something happens to that knowledge. One process speaks one version; the
 //! child's answer to the bridge's own `server/discover`, the first line it
-//! ever receives, decides which. No I/O, locks, clock or channels; the shell
-//! that carries out the effects is `pipe.rs`.
+//! ever receives, decides which, unless the setting decided it at the start.
+//! No I/O, locks, clock or channels; the shell that carries out the effects
+//! is `pipe.rs`.
 
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::McpVersion;
+use crate::{McpVersion, VersionChoice};
 
 #[cfg(test)]
 mod tests;
@@ -28,7 +29,7 @@ pub(super) enum Verdict {
 }
 
 impl Verdict {
-    fn version(&self) -> McpVersion {
+    pub(super) fn version(&self) -> McpVersion {
         match self {
             Verdict::Modern { .. } => McpVersion::V2,
             Verdict::Legacy => McpVersion::V1,
@@ -53,7 +54,30 @@ pub(super) enum Probe {
     /// The verdict is final. `unanswered`: it was reached without the probe's
     /// answer, which may still come and is recognised once.
     Settled { verdict: Verdict, unanswered: bool },
+    /// The setting decided the verdict at the start; no probe was sent.
+    /// `refuted`: the child has shown it does not speak that version, which
+    /// was reported once.
+    Forced { verdict: Verdict, refuted: bool },
 }
+
+/// The state a new bridge starts in under `choice`.
+pub(super) fn start(choice: VersionChoice) -> Probe {
+    let forced = |verdict| Probe::Forced {
+        verdict,
+        refuted: false,
+    };
+    match choice {
+        VersionChoice::Automatic => Probe::Asking,
+        VersionChoice::V1 => forced(Verdict::Legacy),
+        VersionChoice::V2 => forced(Verdict::Modern {
+            supported: vec![MODERN.to_owned()],
+        }),
+    }
+}
+
+/// Logged once per process set to MCP v2 whose child answers a client's
+/// `server/discover` as one that does not speak it.
+const NOT_V2: &str = "This server is set to MCP v2 (protocol 2026-07-28), but it does not speak it. Set its MCP version to Automatic in Settings.";
 
 /// Whether `v` is a `YYYY-MM-DD` date.
 fn is_date(v: &str) -> bool {
@@ -163,6 +187,9 @@ pub(super) enum EraEvent {
     InitReply { error: Option<Value>, ok: bool },
     /// The in-flight `initialize` ended without reaching the child.
     InitUnsent,
+    /// The child's reply to a client's forwarded `server/discover`;
+    /// `verdict` is [`classify`] of it.
+    DiscoverReply { verdict: Verdict },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -182,7 +209,8 @@ pub(super) enum EraEffect {
     /// Response: the id is not a probe's; route it through `pending`.
     NotAProbe,
     /// The version the child is served as changed (from none, or from the
-    /// silent child's MCP v1); never while closed.
+    /// silent child's MCP v1), or a child set to MCP v1 does not speak it;
+    /// never while closed.
     Version(McpVersion),
 }
 
@@ -199,6 +227,13 @@ pub(super) enum EraNote {
     },
     Timeout {
         after: Duration,
+    },
+    /// A child set to MCP v2 does not speak it.
+    NotV2,
+    /// A child set to MCP v1 does not speak it; `supported` are the versions
+    /// its rejection names.
+    NotV1 {
+        supported: Vec<String>,
     },
 }
 
@@ -220,6 +255,11 @@ impl EraNote {
                 "No answer from the server within {} s; serving it as MCP v1 until it answers.",
                 after.as_secs_f64()
             ),
+            EraNote::NotV2 => NOT_V2.to_owned(),
+            EraNote::NotV1 { supported } => format!(
+                "This server is set to MCP v1, but it does not speak it: it accepts only {}. Set its MCP version to Automatic in Settings.",
+                protocols(supported)
+            ),
         }
     }
 }
@@ -233,6 +273,10 @@ pub(super) fn step(probe: &mut Probe, ev: EraEvent, ctx: &EraCtx) -> Vec<EraEffe
             Probe::Settled {
                 verdict: Verdict::Modern { supported },
                 ..
+            }
+            | Probe::Forced {
+                verdict: Verdict::Modern { supported },
+                ..
             } => vec![EraEffect::Refuse2025 {
                 supported: supported.clone(),
             }],
@@ -242,6 +286,7 @@ pub(super) fn step(probe: &mut Probe, ev: EraEvent, ctx: &EraCtx) -> Vec<EraEffe
         EraEvent::ProbeDeadline => probe_deadline(probe, ctx),
         EraEvent::InitReply { error, ok } => init_reply(probe, error.as_ref(), ok),
         EraEvent::InitUnsent => init_unsent(probe),
+        EraEvent::DiscoverReply { verdict } => discover_reply(probe, &verdict),
     };
     // A closed bridge's child is gone or going: no version is reported for it.
     if ctx.closed {
@@ -255,7 +300,7 @@ fn served(probe: &Probe) -> Option<McpVersion> {
     match probe {
         Probe::Asking => None,
         Probe::Silent { .. } => Some(McpVersion::V1),
-        Probe::Settled { verdict, .. } => Some(verdict.version()),
+        Probe::Settled { verdict, .. } | Probe::Forced { verdict, .. } => Some(verdict.version()),
     }
 }
 
@@ -278,7 +323,9 @@ fn need_verdict(probe: &Probe, ctx: &EraCtx) -> Vec<EraEffect> {
     match probe {
         Probe::Asking => vec![EraEffect::Wait],
         Probe::Silent { .. } => vec![EraEffect::Answer(Verdict::Legacy)],
-        Probe::Settled { verdict, .. } => vec![EraEffect::Answer(verdict.clone())],
+        Probe::Settled { verdict, .. } | Probe::Forced { verdict, .. } => {
+            vec![EraEffect::Answer(verdict.clone())]
+        }
     }
 }
 
@@ -332,9 +379,11 @@ fn response(probe: &mut Probe, id: u64, verdict: Verdict, ctx: &EraCtx) -> Vec<E
                 .chain(note)
                 .collect()
         }
+        // Answered already, or never sent because the setting decided.
         Probe::Settled {
             unanswered: false, ..
-        } => vec![EraEffect::NotAProbe],
+        }
+        | Probe::Forced { .. } => vec![EraEffect::NotAProbe],
     }
 }
 
@@ -355,9 +404,25 @@ fn probe_deadline(probe: &mut Probe, ctx: &EraCtx) -> Vec<EraEffect> {
 }
 
 /// The child's reply to the forwarded `initialize`. A silent child is
-/// settled by what the reply shows; a settled verdict never changes. No
-/// `initialize` is forwarded while the probe is still asking.
+/// settled by what the reply shows; a settled or forced verdict never
+/// changes, but a child set to MCP v1 that rejects it naming only 2026
+/// versions is reported once as not speaking MCP v1. No `initialize` is
+/// forwarded while the probe is still asking.
 fn init_reply(probe: &mut Probe, error: Option<&Value>, ok: bool) -> Vec<EraEffect> {
+    if let Probe::Forced {
+        verdict: Verdict::Legacy,
+        refuted: refuted @ false,
+    } = probe
+    {
+        if !ok && let Some(supported) = error.and_then(rejection_versions) {
+            *refuted = true;
+            return vec![
+                EraEffect::Version(McpVersion::NotV1),
+                EraEffect::Note(EraNote::NotV1 { supported }),
+            ];
+        }
+        return Vec::new();
+    }
     let Probe::Silent { held } = probe.clone() else {
         return Vec::new();
     };
@@ -410,6 +475,25 @@ fn init_unsent(probe: &mut Probe) -> Vec<EraEffect> {
                 .into_iter()
                 .chain([EraEffect::Note(EraNote::Late { supported })])
                 .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A client's `server/discover` is forwarded only on an MCP v2 verdict; a
+/// child set to MCP v2 that answers it as one that does not speak it is
+/// noted once.
+fn discover_reply(probe: &mut Probe, verdict: &Verdict) -> Vec<EraEffect> {
+    match (probe, verdict) {
+        (
+            Probe::Forced {
+                verdict: Verdict::Modern { .. },
+                refuted: refuted @ false,
+            },
+            Verdict::Legacy,
+        ) => {
+            *refuted = true;
+            vec![EraEffect::Note(EraNote::NotV2)]
         }
         _ => Vec::new(),
     }

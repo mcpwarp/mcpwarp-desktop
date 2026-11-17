@@ -35,7 +35,7 @@ pub use transport::{
     AppSender, BoxFuture, Connector, EventSource, INTEGRATION, TunnelClient, WsMixerConnector,
 };
 
-use crate::config::{ConfigError, ServerConfig, Transport};
+use crate::config::{ConfigError, McpVersionSetting, ServerConfig, Transport};
 use crate::logs::{LogBook, LogLine};
 use crate::processes::{ProcessManager, ProcessState, Reach, RunSpec};
 use crate::relay::{Off, Relay, RelayConfig, Route, RouteDown, RouteTable, route_host};
@@ -97,11 +97,12 @@ enum Cmd {
     SetEnabled(String, bool, oneshot::Sender<Result<(), EngineError>>),
     /// `None`: every rejected server.
     Retry(Option<String>, oneshot::Sender<Result<(), EngineError>>),
-    /// Env var names and/or transport; `None` keeps one.
+    /// Env var names, transport and/or MCP version setting; `None` keeps one.
     SetRun(
         String,
         Option<Vec<String>>,
         Option<Transport>,
+        Option<McpVersionSetting>,
         oneshot::Sender<Result<bool, EngineError>>,
     ),
 }
@@ -242,7 +243,7 @@ impl EngineHandle {
     /// Replaces the env var names of a process-backed server. A changed
     /// set restarts its child (if enabled); returns whether it changed.
     pub async fn set_env_keys(&self, name: &str, keys: Vec<String>) -> Result<bool, EngineError> {
-        self.set_run(name, Some(keys), None).await
+        self.set_run(name, Some(keys), None, None).await
     }
 
     /// Replaces how a process-backed server talks MCP (docs/PHASE3.md
@@ -253,19 +254,21 @@ impl EngineHandle {
         name: &str,
         transport: Transport,
     ) -> Result<bool, EngineError> {
-        self.set_run(name, None, Some(transport)).await
+        self.set_run(name, None, Some(transport), None).await
     }
 
-    /// Both at once (`None` keeps one): a change restarts the child once.
+    /// Env var names, transport and who decides the MCP version of a stdio
+    /// child, at once (`None` keeps one): a change restarts the child once.
     /// A server that failed on its old settings gets a fresh start.
     pub async fn set_run(
         &self,
         name: &str,
         keys: Option<Vec<String>>,
         transport: Option<Transport>,
+        mcp_version: Option<McpVersionSetting>,
     ) -> Result<bool, EngineError> {
         let name = name.to_owned();
-        self.call(|tx| Cmd::SetRun(name, keys, transport, tx))
+        self.call(|tx| Cmd::SetRun(name, keys, transport, mcp_version, tx))
             .await?
     }
 
@@ -669,8 +672,8 @@ impl Engine {
                 self.publish();
                 let _ = reply.send(r);
             }
-            Cmd::SetRun(name, keys, transport, reply) => {
-                let r = self.set_run(&name, keys, transport).await;
+            Cmd::SetRun(name, keys, transport, mcp_version, reply) => {
+                let r = self.set_run(&name, keys, transport, mcp_version).await;
                 self.publish();
                 let _ = reply.send(r);
             }
@@ -760,6 +763,7 @@ impl Engine {
         name: &str,
         keys: Option<Vec<String>>,
         transport: Option<Transport>,
+        mcp_version: Option<McpVersionSetting>,
     ) -> Result<bool, EngineError> {
         let idx = self
             .find(name)
@@ -789,6 +793,12 @@ impl Engine {
             && *current != t
         {
             *current = t;
+            changed = true;
+        }
+        if let (Some(v), Some(current)) = (mcp_version, target.mcp_version_mut())
+            && *current != v
+        {
+            *current = v;
             changed = true;
         }
         if !changed {

@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use mcpwarp_core::auth::AuthStatus;
 use mcpwarp_core::config::{
-    Registry, ServerConfig, Target, Transport, exact_version, valid_env_name, valid_http_path,
-    valid_package_name,
+    McpVersionSetting, Registry, ServerConfig, Target, Transport, exact_version, valid_env_name,
+    valid_http_path, valid_package_name,
 };
 use mcpwarp_core::engine::{EngineError, ServerView, TunnelState};
 use mcpwarp_core::logs::LogLine;
@@ -222,6 +222,7 @@ impl PackageInput {
                 env_keys: values.keys().cloned().collect(),
                 cwd,
                 transport: checked_transport(self.transport)?,
+                mcp_version: McpVersionSetting::Auto,
             },
             values,
         ))
@@ -308,6 +309,7 @@ impl TargetInput {
                         env_keys: values.keys().cloned().collect(),
                         cwd,
                         transport: checked_transport(transport)?,
+                        mcp_version: McpVersionSetting::Auto,
                     },
                     values,
                 ))
@@ -618,9 +620,10 @@ pub async fn server_restart(state: State<'_, AppState>, name: String) -> Res<()>
 /// The Settings sheet's Save. Upserts env values (`null` deletes one):
 /// values to the keychain, names to the config. `transport`, when given,
 /// sets how it talks MCP: over stdio, or as a web server on a port
-/// (docs/PHASE3.md §10). Anything changed restarts the process once if it
-/// runs. Values never come back to the UI. Undone if saving the config
-/// fails.
+/// (docs/PHASE3.md §10); `mcp_version`, when given, who decides the MCP
+/// version a stdio child is served as. Anything changed restarts the
+/// process once if it runs. Values never come back to the UI. Undone if
+/// saving the config fails.
 #[tauri::command]
 pub async fn server_set_env(
     state: State<'_, AppState>,
@@ -628,6 +631,7 @@ pub async fn server_set_env(
     env: BTreeMap<String, Option<String>>,
     renames: Option<BTreeMap<String, String>>,
     transport: Option<Transport>,
+    mcp_version: Option<McpVersionSetting>,
 ) -> Res<()> {
     let _guard = state.guard().await;
     let _servers = state.servers_lock().await;
@@ -667,7 +671,9 @@ pub async fn server_set_env(
         .map(checked_transport)
         .transpose()?
         .filter(|t| Some(t) != old_transport.as_ref());
-    if !env_changed && transport.is_none() {
+    let old_mcp_version = server.target.mcp_version();
+    let mcp_version = mcp_version.filter(|v| Some(*v) != old_mcp_version);
+    if !env_changed && transport.is_none() && mcp_version.is_none() {
         // Nothing changed: no write, no restart.
         return Ok(());
     }
@@ -680,7 +686,12 @@ pub async fn server_set_env(
         }
     };
     let changed = match engine
-        .set_run(&name, env_changed.then_some(keys), transport.clone())
+        .set_run(
+            &name,
+            env_changed.then_some(keys),
+            transport.clone(),
+            mcp_version,
+        )
         .await
     {
         Ok(c) => c,
@@ -692,7 +703,12 @@ pub async fn server_set_env(
     if let Err(e) = state.persist_servers().await {
         if changed
             && let Err(re) = engine
-                .set_run(&name, Some(old_keys), transport.and(old_transport))
+                .set_run(
+                    &name,
+                    Some(old_keys),
+                    transport.and(old_transport),
+                    mcp_version.and(old_mcp_version),
+                )
                 .await
         {
             tracing::error!(error = %re, name, "could not undo unsaved settings");
@@ -700,8 +716,8 @@ pub async fn server_set_env(
         restore().await;
         return Err(format!("{e} “{name}” keeps its old settings."));
     }
-    // New names or a new mode already gave it a new process; new values
-    // alone need a restart.
+    // New names, a new mode or a new MCP version setting already gave it a
+    // new process; new values alone need a restart.
     if !changed {
         state.processes().restart(&name);
     }
@@ -998,6 +1014,7 @@ mod tests {
                     env_keys: vec!["K".into()],
                     cwd: None,
                     transport: Transport::Stdio,
+                    mcp_version: McpVersionSetting::Auto,
                 },
             ),
             (
@@ -1040,6 +1057,7 @@ mod tests {
                 env_keys: vec!["B".into(), "TOKEN".into()],
                 cwd: None,
                 transport: Transport::Stdio,
+                mcp_version: McpVersionSetting::Auto,
             }
         );
         assert_eq!(env["TOKEN"], "s3cret");
@@ -1155,6 +1173,7 @@ mod tests {
                 env_keys: vec!["GITHUB_TOKEN".into()],
                 cwd: None,
                 transport: Transport::Stdio,
+                mcp_version: McpVersionSetting::Auto,
             }
         );
         assert_eq!(env["GITHUB_TOKEN"], "ghp_s3cret");

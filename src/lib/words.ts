@@ -1,7 +1,16 @@
 // Plain words for states. No protocol jargon reaches the screen except the
 // two names users know: "MCP v1" and "MCP v2".
 
-import type { AuthStatus, Exit, Platform, ProcessState, ServerView, Transport, TunnelState } from "./api";
+import type {
+  AuthStatus,
+  Exit,
+  McpVersionSetting,
+  Platform,
+  ProcessState,
+  ServerView,
+  Transport,
+  TunnelState,
+} from "./api";
 
 const PRESENCE_OTHER = {
   launchHint: "mcpwarp starts in the system tray and brings your servers online.",
@@ -161,9 +170,34 @@ const MCP_VERSION = {
  * where there is room. `null` unless the process runs and the version is known.
  */
 export function mcpVersion(s: ServerView): { label: string; dated: string } | null {
-  if (s.process?.state !== "running" || !s.mcp_version) return null;
+  if (s.process?.state !== "running" || (s.mcp_version !== "v1" && s.mcp_version !== "v2")) return null;
   return MCP_VERSION[s.mcp_version];
 }
+
+/** The Settings sheet's "MCP version" choice for a direct server, with one hint per option. */
+export const MCP_VERSION_SETTING: {
+  label: string;
+  options: { value: McpVersionSetting; label: string; hint: string }[];
+} = {
+  label: "MCP version",
+  options: [
+    {
+      value: "auto",
+      label: "Automatic",
+      hint: "mcpwarp asks the server when it starts. Most servers need nothing else.",
+    },
+    {
+      value: "v1",
+      label: "v1",
+      hint: "For apps that use MCP v1 (2025-11-25 and earlier). Apps that use only MCP v2 can't connect.",
+    },
+    {
+      value: "v2",
+      label: "v2",
+      hint: "For apps that use MCP v2 (2026-07-28). Apps that use only MCP v1 can't connect.",
+    },
+  ],
+};
 
 const REJECTION: Record<string, string> = {
   INVALID_NAME: "name not allowed",
@@ -185,6 +219,13 @@ export function serverStatus(s: ServerView, tunnel: TunnelState): Status {
   if (s.enabled && s.process && s.state.state !== "failed") {
     const p = processStatus(s.process);
     if (p) return p;
+    if (s.mcp_version === "not_v1") {
+      return {
+        word: "Needs attention",
+        tone: "bad",
+        detail: "This server doesn't speak MCP v1. Set its MCP version to Automatic in Settings.",
+      };
+    }
   }
   // With traffic stopped, the last word from the tunnel no longer applies;
   // states set on this computer still do.

@@ -78,10 +78,21 @@ export type Registry = "npm" | "pypi";
  */
 export type Transport = { mode: "stdio" } | { mode: "http"; port?: number; path?: string };
 
-/** Empty `args` / `env_keys`, a missing `command` / `cwd` and a stdio `transport` are left out. */
+/** Who decides the MCP version a direct (stdio) server is served as: its answer when it starts, or the setting. */
+export type McpVersionSetting = "auto" | "v1" | "v2";
+
+/** Empty `args` / `env_keys`, a missing `command` / `cwd`, a stdio `transport` and an `auto` `mcp_version` are left out. */
 export type Target =
   | { type: "http"; url: string }
-  | { type: "stdio"; command: string; args?: string[]; env_keys?: string[]; cwd?: string; transport?: Transport }
+  | {
+      type: "stdio";
+      command: string;
+      args?: string[];
+      env_keys?: string[];
+      cwd?: string;
+      transport?: Transport;
+      mcp_version?: McpVersionSetting;
+    }
   | {
       type: "package";
       registry: Registry;
@@ -93,6 +104,7 @@ export type Target =
       env_keys?: string[];
       cwd?: string;
       transport?: Transport;
+      mcp_version?: McpVersionSetting;
     }
   /** Written by a newer mcpwarp; kept, but it doesn't run here. */
   | { type: "unknown" };
@@ -223,8 +235,11 @@ export interface ServerView {
   state: ServerState;
   /** `null` for servers mcpwarp doesn't run itself. */
   process: ProcessState | null;
-  /** The MCP version a stdio server's process speaks; `null` until known, and for every other server. */
-  mcp_version: "v1" | "v2" | null;
+  /**
+   * The MCP version a stdio server's process speaks; `null` until known, and for every other server.
+   * `not_v1`: set to v1, it rejected the MCP v1 handshake.
+   */
+  mcp_version: "v1" | "v2" | "not_v1" | null;
 }
 
 export interface EngineSnapshot {
@@ -360,15 +375,23 @@ export const api = {
   serverRestart: (name: string) => invoke<void>("server_restart", { name }),
   /**
    * The Settings sheet's Save: upserts env values (`null` deletes one) and,
-   * when given, sets direct or web server (port, path). Anything changed
-   * restarts the process once if it runs.
+   * when given, sets direct or web server (port, path) and the MCP version
+   * setting. Anything changed restarts the process once if it runs.
    */
   serverSetEnv: (
     name: string,
     env: Record<string, string | null>,
     renames?: Record<string, string>,
     transport?: Transport,
-  ) => invoke<void>("server_set_env", { name, env, renames: renames ?? null, transport: transport ?? null }),
+    mcpVersion?: McpVersionSetting,
+  ) =>
+    invoke<void>("server_set_env", {
+      name,
+      env,
+      renames: renames ?? null,
+      transport: transport ?? null,
+      mcpVersion: mcpVersion ?? null,
+    }),
   features: () => invoke<Features>("features"),
   runtimesStatus: () => invoke<RuntimesStatus>("runtimes_status"),
   serverProbeHttp: (url: string) => invoke<ProbeResult>("server_probe_http", { url }),

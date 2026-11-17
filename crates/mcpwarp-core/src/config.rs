@@ -62,6 +62,7 @@ pub enum Target {
         env_keys: Vec<String>,
         cwd: Option<PathBuf>,
         transport: Transport,
+        mcp_version: McpVersionSetting,
     },
     /// A server installed from npm or PyPI and run here. Stores intent
     /// only: the install dir and runtime paths are resolved at every start.
@@ -77,9 +78,11 @@ pub enum Target {
         env_keys: Vec<String>,
         cwd: Option<PathBuf>,
         transport: Transport,
+        mcp_version: McpVersionSetting,
     },
-    /// A target type this version doesn't know (written by a newer app).
-    /// Kept as is and written back unchanged; the server doesn't run.
+    /// A target type, or an `mcp_version` on a stdio or package target, this
+    /// version doesn't know (written by a newer app). Kept as is and written
+    /// back unchanged; the server doesn't run.
     Unknown(Value),
 }
 
@@ -122,6 +125,24 @@ impl Transport {
                 Ok(())
             }
         }
+    }
+}
+
+/// Who decides which MCP version a process-backed server that talks over
+/// stdio is served as (docs/PHASE3.md §0); a web server child ignores it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpVersionSetting {
+    /// The server's answer when it starts.
+    #[default]
+    Auto,
+    V1,
+    V2,
+}
+
+impl McpVersionSetting {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
     }
 }
 
@@ -170,6 +191,8 @@ enum Known {
         cwd: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Transport::is_stdio")]
         transport: Transport,
+        #[serde(default, skip_serializing_if = "McpVersionSetting::is_auto")]
+        mcp_version: McpVersionSetting,
     },
     Package {
         registry: Registry,
@@ -185,6 +208,8 @@ enum Known {
         cwd: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Transport::is_stdio")]
         transport: Transport,
+        #[serde(default, skip_serializing_if = "McpVersionSetting::is_auto")]
+        mcp_version: McpVersionSetting,
     },
 }
 
@@ -200,12 +225,14 @@ impl Serialize for Target {
                 env_keys,
                 cwd,
                 transport,
+                mcp_version,
             } => Known::Stdio {
                 command,
                 args,
                 env_keys,
                 cwd,
                 transport,
+                mcp_version,
             }
             .serialize(s),
             Self::Package {
@@ -217,6 +244,7 @@ impl Serialize for Target {
                 env_keys,
                 cwd,
                 transport,
+                mcp_version,
             } => Known::Package {
                 registry,
                 package,
@@ -226,6 +254,7 @@ impl Serialize for Target {
                 env_keys,
                 cwd,
                 transport,
+                mcp_version,
             }
             .serialize(s),
             Self::Unknown(v) => v.serialize(s),
@@ -244,7 +273,14 @@ impl<'de> Deserialize<'de> for Target {
             .get("type")
             .and_then(Value::as_str)
             .is_some_and(|t| KNOWN_TYPES.contains(&t));
-        if !known {
+        let has_version = matches!(
+            v.get("type").and_then(Value::as_str),
+            Some("stdio" | "package")
+        );
+        let known_version = !has_version
+            || v.get("mcp_version")
+                .is_none_or(|m| McpVersionSetting::deserialize(m).is_ok());
+        if !known || !known_version {
             return Ok(Self::Unknown(v));
         }
         Ok(match Known::deserialize(v).map_err(D::Error::custom)? {
@@ -255,12 +291,14 @@ impl<'de> Deserialize<'de> for Target {
                 env_keys,
                 cwd,
                 transport,
+                mcp_version,
             } => Self::Stdio {
                 command,
                 args,
                 env_keys,
                 cwd,
                 transport,
+                mcp_version,
             },
             Known::Package {
                 registry,
@@ -271,6 +309,7 @@ impl<'de> Deserialize<'de> for Target {
                 env_keys,
                 cwd,
                 transport,
+                mcp_version,
             } => Self::Package {
                 registry,
                 package,
@@ -280,6 +319,7 @@ impl<'de> Deserialize<'de> for Target {
                 env_keys,
                 cwd,
                 transport,
+                mcp_version,
             },
         })
     }
@@ -424,6 +464,25 @@ impl Target {
     pub fn transport_mut(&mut self) -> Option<&mut Transport> {
         match self {
             Self::Stdio { transport, .. } | Self::Package { transport, .. } => Some(transport),
+            _ => None,
+        }
+    }
+
+    /// `None` for targets that don't run a process.
+    pub fn mcp_version(&self) -> Option<McpVersionSetting> {
+        match self {
+            Self::Stdio { mcp_version, .. } | Self::Package { mcp_version, .. } => {
+                Some(*mcp_version)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn mcp_version_mut(&mut self) -> Option<&mut McpVersionSetting> {
+        match self {
+            Self::Stdio { mcp_version, .. } | Self::Package { mcp_version, .. } => {
+                Some(mcp_version)
+            }
             _ => None,
         }
     }
@@ -652,6 +711,7 @@ mod tests {
                 env_keys: env_keys.iter().map(|s| (*s).to_owned()).collect(),
                 cwd: None,
                 transport: Transport::Stdio,
+                mcp_version: McpVersionSetting::Auto,
             },
             enabled: true,
         }
@@ -758,6 +818,7 @@ mod tests {
             env_keys: vec!["KEY".into()],
             cwd: Some("/tmp".into()),
             transport: Transport::Stdio,
+            mcp_version: McpVersionSetting::Auto,
         };
         assert_eq!(
             serde_json::to_value(&full).unwrap(),
@@ -854,6 +915,7 @@ mod tests {
                 env_keys: vec![],
                 cwd: None,
                 transport: Transport::Stdio,
+                mcp_version: McpVersionSetting::Auto,
             }
         );
         for s in &cfg.servers {
@@ -919,6 +981,7 @@ mod tests {
             env_keys: vec![],
             cwd: None,
             transport: Transport::Stdio,
+            mcp_version: McpVersionSetting::Auto,
         };
         assert!(matches!(
             t("latest").validate(),
@@ -974,6 +1037,7 @@ mod tests {
             env_keys: vec![],
             cwd: None,
             transport,
+            mcp_version: McpVersionSetting::Auto,
         };
         let http = |port: Option<u16>, path: Option<&str>| Transport::Http {
             port,
@@ -1005,6 +1069,79 @@ mod tests {
             .transport(),
             None
         );
+    }
+
+    #[test]
+    fn the_mcp_version_setting_round_trips_and_auto_is_never_written() {
+        let doc = json!({
+            "version": 2,
+            "servers": [
+                {"name":"one","enabled":true,
+                 "target":{"type":"stdio","command":"node","mcp_version":"v1"}},
+                {"name":"two","enabled":true,
+                 "target":{"type":"package","registry":"npm","package":"x","version":"1.0.0",
+                           "mcp_version":"v2"}},
+                {"name":"plain","enabled":true,
+                 "target":{"type":"package","registry":"npm","package":"x","version":"1.0.0"}}
+            ]
+        });
+        let mut cfg = AppConfig::from_slice(doc.to_string().as_bytes()).unwrap();
+        let settings: Vec<_> = cfg.servers.iter().map(|s| s.target.mcp_version()).collect();
+        assert_eq!(
+            settings,
+            [
+                Some(McpVersionSetting::V1),
+                Some(McpVersionSetting::V2),
+                Some(McpVersionSetting::Auto)
+            ]
+        );
+        assert_eq!(cfg.to_json()["servers"], doc["servers"]);
+        *cfg.servers[0].target.mcp_version_mut().unwrap() = McpVersionSetting::Auto;
+        assert_eq!(
+            cfg.to_json()["servers"][0]["target"],
+            json!({"type":"stdio","command":"node"})
+        );
+        // An `mcp_version` this build doesn't know makes the target unknown;
+        // the rest of the file loads.
+        let newer = json!({
+            "version": 2,
+            "servers": [
+                {"name":"three","enabled":true,
+                 "target":{"type":"stdio","command":"node","mcp_version":"v3"}},
+                {"name":"number","enabled":false,
+                 "target":{"type":"package","registry":"npm","package":"x","version":"1.0.0",
+                           "mcp_version":2}},
+                {"name":"one","enabled":true,
+                 "target":{"type":"stdio","command":"node","mcp_version":"v1"}}
+            ]
+        });
+        let cfg = AppConfig::from_slice(newer.to_string().as_bytes()).unwrap();
+        for s in &cfg.servers[..2] {
+            assert!(matches!(s.target, Target::Unknown(_)), "{}", s.name);
+            assert!(matches!(s.validate(), Err(ConfigError::NeedsNewerVersion)));
+        }
+        assert_eq!(
+            cfg.servers[2].target.mcp_version(),
+            Some(McpVersionSetting::V1)
+        );
+        assert_eq!(cfg.to_json()["servers"], newer["servers"]);
+        // An http target has no such setting: the key is ignored, whatever
+        // its value.
+        let web = json!({
+            "version": 2,
+            "servers": [
+                {"name":"web","enabled":true,
+                 "target":{"type":"http","url":"http://127.0.0.1:1/","mcp_version":"v3"}}
+            ]
+        });
+        let cfg = AppConfig::from_slice(web.to_string().as_bytes()).unwrap();
+        assert!(matches!(cfg.servers[0].target, Target::Http { .. }));
+        assert_eq!(cfg.servers[0].target.mcp_version(), None);
+        let mut http = Target::Http {
+            url: "http://127.0.0.1:1/".parse().unwrap(),
+        };
+        assert_eq!(http.mcp_version(), None);
+        assert!(http.mcp_version_mut().is_none());
     }
 
     #[test]

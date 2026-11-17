@@ -54,7 +54,8 @@ pub struct BridgeConfig {
     pub ping_interval: Duration,
     /// Lines queued for the child's stdin; POST handlers wait beyond.
     pub stdin_queue: usize,
-    /// The bridge's own `server/discover`: longest wait for an answer.
+    /// The bridge's own `server/discover`: longest wait for an answer (on
+    /// [`VersionChoice::Automatic`] only).
     pub probe_timeout: Duration,
     /// SSE answer to a stateless request: longest wait for the first message
     /// before committing 200.
@@ -63,6 +64,8 @@ pub struct BridgeConfig {
     /// committing 200 with a provisional session. Tuned with the package
     /// test's `HELLO_TIMEOUT` (25 s = its 5 s discover budget + the default 20 s).
     pub init_hold: Duration,
+    /// Who decides which MCP version the child is served as.
+    pub mcp_version: VersionChoice,
 }
 
 impl Default for BridgeConfig {
@@ -81,8 +84,21 @@ impl Default for BridgeConfig {
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
             head_hold: Duration::from_secs(2),
             init_hold: Duration::from_secs(20),
+            mcp_version: VersionChoice::Automatic,
         }
     }
+}
+
+/// Who decides which MCP version a child process is served as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionChoice {
+    /// The child's answer to the bridge's own `server/discover`.
+    Automatic,
+    /// MCP v1 from the start: no `server/discover` is sent.
+    V1,
+    /// MCP v2 (protocol 2026-07-28) from the start: no `server/discover` is
+    /// sent and no deadline runs.
+    V2,
 }
 
 /// What a bridge and its child report, for logs, supervision and the UI.
@@ -101,7 +117,8 @@ pub enum BridgeEvent {
     /// Something the bridge itself wants in the log.
     Note(String),
     /// The MCP version the child is served as now: once the probe answers
-    /// or its deadline passes, and again only if that changes.
+    /// or its deadline passes, and again only if that changes; at the start
+    /// when [`BridgeConfig::mcp_version`] decides it.
     McpVersion(McpVersion),
 }
 
@@ -112,6 +129,9 @@ pub enum McpVersion {
     V1,
     /// 2026-07-28 and later.
     V2,
+    /// Set to [`VersionChoice::V1`], and the child rejected the 2025
+    /// `initialize` naming only 2026 versions: it does not speak MCP v1.
+    NotV1,
 }
 
 /// Receives [`BridgeEvent`]s. Called from I/O tasks: must not block.

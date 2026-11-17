@@ -1945,6 +1945,7 @@ fn stdio(name: &str, enabled: bool) -> ServerConfig {
             env_keys: vec![],
             cwd: None,
             transport: Transport::Stdio,
+            mcp_version: McpVersionSetting::Auto,
         },
         enabled,
     }
@@ -2137,6 +2138,20 @@ async fn pause_resume_remove_and_env_changes_start_and_stop_children() {
     assert_eq!(
         t.h.list()[0].config().target.env_keys(),
         ["TOKEN".to_owned()]
+    );
+
+    // A new MCP version setting: a new spec, so a new child.
+    let v2 = Some(McpVersionSetting::V2);
+    assert!(t.h.set_run("files", None, None, v2).await.unwrap());
+    assert!(
+        until(Duration::from_secs(5), || l.live() == 1
+            && l.launches() == 4)
+        .await
+    );
+    assert!(!t.h.set_run("files", None, None, v2).await.unwrap());
+    assert_eq!(
+        t.h.list()[0].config().target.mcp_version(),
+        Some(McpVersionSetting::V2)
     );
 
     t.h.remove("files").await.unwrap();

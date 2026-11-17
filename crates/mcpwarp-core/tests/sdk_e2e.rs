@@ -20,7 +20,8 @@
 //! is the child's first line, and its answer decides one MCP version for the
 //! whole process, whichever client arrives first. The `M-` cases run both
 //! orders of every client pair; the `S-` cases hold the child's stdin past
-//! the probe's deadline.
+//! the probe's deadline; the `O-` cases set the MCP version, so the bridge
+//! sends no `server/discover` at all.
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -32,7 +33,8 @@ use mcpwarp_core::probe::{ProbeResult, ToolsInfo, ToolsTimeouts, probe_http, pro
 use mcpwarp_core::processes::Runtimes;
 use serde_json::Value;
 use stdio_bridge::{
-    BridgeConfig, BridgeEvent, Endpoint, EventSink, LaunchSpec, StdioServer, StopTimings,
+    BridgeConfig, BridgeEvent, Endpoint, EventSink, LaunchSpec, McpVersion, StdioServer,
+    StopTimings, VersionChoice,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -54,6 +56,10 @@ const BRIDGE_PROBE_NAME: &str = "mcpwarp-stdio-bridge";
 const MODERN: &str = "2026-07-28";
 /// The bridge's probe deadline in a [`Start::Late`] case.
 const LATE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// The bridge's note for a server set to MCP v2 that does not speak it.
+const NOT_V2: &str = "This server is set to MCP v2 (protocol 2026-07-28), but it does not speak it. Set its MCP version to Automatic in Settings.";
+/// The bridge's note for a server set to MCP v1 that accepts only 2026-07-28.
+const NOT_V1: &str = "This server is set to MCP v1, but it does not speak it: it accepts only MCP v2 (protocol 2026-07-28). Set its MCP version to Automatic in Settings.";
 
 fn stage() -> PathBuf {
     if let Some(d) = std::env::var_os("MCPWARP_RUNTIMES_DIR").filter(|v| !v.is_empty()) {
@@ -480,11 +486,14 @@ struct Tapped {
 struct Case {
     id: String,
     server: Server,
+    setting: VersionChoice,
     matrix: Option<Matrix>,
     done: Vec<Done>,
     tapped: Vec<Tapped>,
     tap_error: Option<String>,
     notes: Vec<String>,
+    /// What the bridge reported, in order.
+    versions: Vec<McpVersion>,
     stderr_lines: usize,
     era_lines: Vec<String>,
     exit: stdio_bridge::Exit,
@@ -552,8 +561,9 @@ impl Case {
     }
 }
 
-/// Every case sends its child at least the bridge's probe, so a missing or
-/// empty log is a broken tap, not a quiet child.
+/// Every case sends its child at least the bridge's probe or a client's
+/// first message, so a missing or empty log is a broken tap, not a quiet
+/// child.
 fn parse_tap(path: &Path) -> Result<Vec<Tapped>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("tap log {} unreadable: {e}", path.display()))?;
@@ -611,6 +621,7 @@ struct Plan {
     id: String,
     server: Server,
     start: Start,
+    setting: VersionChoice,
     matrix: Option<Matrix>,
     steps: Vec<Step>,
 }
@@ -620,6 +631,7 @@ async fn run_case(env: Arc<Env>, plan: Plan) -> Case {
         id,
         server,
         start,
+        setting,
         matrix,
         steps,
     } = plan;
@@ -628,7 +640,10 @@ async fn run_case(env: Arc<Env>, plan: Plan) -> Case {
         path_arg(&fixtures().join("stdin-tap.mjs")),
         path_arg(&tap_log),
     ];
-    let mut config = BridgeConfig::default();
+    let mut config = BridgeConfig {
+        mcp_version: setting,
+        ..BridgeConfig::default()
+    };
     if start == Start::Late {
         command.extend(["--hold-until".into(), "initialize".into()]);
         config.probe_timeout = LATE_PROBE_TIMEOUT;
@@ -642,14 +657,16 @@ async fn run_case(env: Arc<Env>, plan: Plan) -> Case {
     };
 
     let notes = Arc::new(Mutex::new(Vec::new()));
+    let versions = Arc::new(Mutex::new(Vec::new()));
     let era_lines = Arc::new(Mutex::new(Vec::new()));
     let stderr_lines = Arc::new(Mutex::new(0usize));
     let ready = Arc::new(Notify::new());
     let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
     let early_exit = Arc::new(Mutex::new(None));
     let sink: EventSink = {
-        let (notes, era_lines, stderr_lines, ready, stderr_tail, early_exit) = (
+        let (notes, versions, era_lines, stderr_lines, ready, stderr_tail, early_exit) = (
             notes.clone(),
+            versions.clone(),
             era_lines.clone(),
             stderr_lines.clone(),
             ready.clone(),
@@ -658,6 +675,7 @@ async fn run_case(env: Arc<Env>, plan: Plan) -> Case {
         );
         Arc::new(move |e| match e {
             BridgeEvent::Note(n) => notes.lock().unwrap().push(n),
+            BridgeEvent::McpVersion(v) => versions.lock().unwrap().push(v),
             BridgeEvent::Stderr(l) => {
                 *stderr_lines.lock().unwrap() += 1;
                 {
@@ -728,14 +746,17 @@ async fn run_case(env: Arc<Env>, plan: Plan) -> Case {
         Ok(t) => (t, None),
         Err(e) => (Vec::new(), Some(e)),
     };
+    let versions = std::mem::take(&mut *versions.lock().unwrap());
     Case {
         id,
         server,
+        setting,
         matrix,
         done,
         tapped,
         tap_error,
         notes: take(&notes),
+        versions,
         stderr_lines: stderr_count,
         era_lines: take(&era_lines),
         exit,
@@ -743,7 +764,10 @@ async fn run_case(env: Arc<Env>, plan: Plan) -> Case {
 }
 
 fn describe(case: &Case) -> String {
-    let mut s = format!("--- {} on {:?}\n", case.id, case.server);
+    let mut s = format!(
+        "--- {} on {:?}, set to {:?}\n",
+        case.id, case.server, case.setting
+    );
     for d in &case.done {
         match d {
             Done::Client(c) => {
@@ -832,6 +856,7 @@ fn describe(case: &Case) -> String {
     for n in &case.notes {
         s += &format!("  bridge note: {n}\n");
     }
+    s += &format!("  bridge versions: {:?}\n", case.versions);
     s
 }
 
@@ -906,12 +931,18 @@ fn check(case: &Case) -> Vec<String> {
     c.that(case.tap_error.is_none(), || {
         case.tap_error.clone().unwrap_or_default()
     });
-    c.that(case.first_line_is_the_bridge_probe(), || {
-        format!(
-            "the child's first line is {:?}, not the bridge's server/discover",
-            case.tapped.first().map(|t| &t.method)
-        )
-    });
+    if case.setting == VersionChoice::Automatic {
+        c.that(case.first_line_is_the_bridge_probe(), || {
+            format!(
+                "the child's first line is {:?}, not the bridge's server/discover",
+                case.tapped.first().map(|t| &t.method)
+            )
+        });
+    } else {
+        c.that(case.bridge_probes() == 0, || {
+            format!("bridge probes {} under the setting", case.bridge_probes())
+        });
+    }
     // The tap exits non-zero when the child dies by a signal, so 0 means
     // the child saw stdin close and left on its own.
     c.that(case.exit.code == Some(0), || {
@@ -973,6 +1004,21 @@ fn check(case: &Case) -> Vec<String> {
         c.that(!case.child_saw("initialize"), || {
             "an initialize reached a 2026 child".into()
         });
+        // Only a server whose own answer made it MCP v2 may also speak v1.
+        let tail = if case.setting == VersionChoice::Automatic {
+            "(protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings."
+        } else {
+            "(protocol 2026-07-28)."
+        };
+        let refused: Vec<&String> = case
+            .notes
+            .iter()
+            .filter(|n| n.contains(" uses MCP v1 and was refused: this server speaks MCP v2 "))
+            .collect();
+        c.that(
+            !refused.is_empty() && refused.iter().all(|n| n.ends_with(tail)),
+            || format!("refused-client notes {refused:?}"),
+        );
     };
 
     // A dual-era client on an MCP v1 server: its first exchange is a
@@ -1224,6 +1270,116 @@ fn check(case: &Case) -> Vec<String> {
                 Err(e) => c.that(false, || e),
             }
         }
+        // Set to v1: the child's first line is c2a's `initialize`, after the
+        // bridge refused its `server/discover`, so a dual server serves 2025.
+        "O-ts2-v1" | "O-py2-v1" => {
+            let (a, b) = (clients[0], clients[1]);
+            falls_back(&mut c, a);
+            c.that(
+                b.worked() && b.version().is_some_and(|v| v.starts_with("2025")),
+                || format!("c1: {:?} {}", b.error(), b.statuses()),
+            );
+            c.that(case.client_discovers() == 0, || {
+                "a client discover reached a child set to v1".into()
+            });
+            c.that(case.versions == [McpVersion::V1], || {
+                format!("versions {:?}", case.versions)
+            });
+        }
+        // Set to v1 on a 2026-only server: the child refuses `initialize`
+        // itself, the bridge passes that on and says so once, and stays v1.
+        "O-ts2x-v1" => {
+            let (a, b) = (clients[0], clients[1]);
+            let childs_rejection = |run: &ClientRun| {
+                let inits = run.posts("initialize");
+                run.code != Some(0)
+                    && !inits.is_empty()
+                    && inits.iter().all(|h| {
+                        h["status"] == 400
+                            && h["body"].as_str().is_some_and(|t| {
+                                t.contains(MODERN) && !t.contains("This server speaks")
+                            })
+                    })
+            };
+            c.that(childs_rejection(a), || {
+                format!("c1 did not get the child's rejection: {}", a.statuses())
+            });
+            c.that(
+                b.http()
+                    .first()
+                    .is_some_and(|h| h["rpc"] == "server/discover" && h["status"] == 400),
+                || format!("c2a's discover was not the v1 fallback: {}", b.statuses()),
+            );
+            c.that(childs_rejection(b), || {
+                format!("c2a did not get the child's rejection: {}", b.statuses())
+            });
+            c.that(case.client_discovers() == 0, || {
+                "a client discover reached a child set to v1".into()
+            });
+            c.that(case.versions == [McpVersion::V1, McpVersion::NotV1], || {
+                format!("versions {:?}", case.versions)
+            });
+            c.that(case.notes == [NOT_V1], || format!("notes {:?}", case.notes));
+        }
+        "O-ts2-v2" | "O-py2-v2" => {
+            let (a, b) = (clients[0], clients[1]);
+            refused_by_the_bridge(&mut c, a);
+            c.that(
+                a.posts("initialize").iter().all(|h| {
+                    h["body"]
+                        .as_str()
+                        .is_some_and(|t| t.contains(r#""supported":["2026-07-28"]"#))
+                }),
+                || "the refusal does not name exactly 2026-07-28".into(),
+            );
+            modern_stateless(&mut c, b);
+            c.that(case.client_discovers() >= 1, || {
+                "no client discover reached the child".into()
+            });
+            c.that(case.versions == [McpVersion::V2], || {
+                format!("versions {:?}", case.versions)
+            });
+            c.that(!case.notes.iter().any(|n| n == NOT_V2), || {
+                "a 2026 server was noted as not speaking it".into()
+            });
+        }
+        // Set to v2 on a 2025-only server: its discovers reach the child,
+        // whose own errors pass on; one note for the process.
+        "O-ts1-v2" => {
+            c.that(clients.iter().all(|r| !r.worked()), || {
+                "a client worked on a 2025-only child set to v2".into()
+            });
+            c.that(case.client_discovers() >= clients.len(), || {
+                format!("client discovers {}", case.client_discovers())
+            });
+            for run in &clients {
+                let discovers = run.posts("server/discover");
+                c.that(
+                    !discovers.is_empty()
+                        && discovers.iter().all(|h| {
+                            h["status"] == 404
+                                && h["body"]
+                                    .as_str()
+                                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                                    .is_some_and(|b| b["error"]["code"] == -32601)
+                        }),
+                    || {
+                        format!(
+                            "{}'s discovers did not get the child's -32601: {}",
+                            run.client.name(),
+                            run.statuses()
+                        )
+                    },
+                );
+            }
+            c.that(!case.child_saw("initialize"), || {
+                "an initialize reached a child set to v2".into()
+            });
+            c.that(case.notes == [NOT_V2], || format!("notes {:?}", case.notes));
+            c.that(case.versions == [McpVersion::V2], || {
+                format!("versions {:?}", case.versions)
+            });
+        }
         _ => {}
     }
     c.failed
@@ -1351,10 +1507,34 @@ async fn real_sdk_servers_and_clients_through_the_bridge_and_the_probe() {
         id: id.to_owned(),
         server,
         start: Start::Prompt,
+        setting: VersionChoice::Automatic,
         matrix: None,
         steps,
     })
     .collect();
+    // The MCP version set by hand: no probe, the setting decides.
+    for (server, setting, steps) in [
+        (Ts2, VersionChoice::V1, vec![c(C2a), c(C1)]),
+        (Py2, VersionChoice::V1, vec![c(C2a), c(C1)]),
+        (Ts2x, VersionChoice::V1, vec![c(C1), c(C2a)]),
+        (Ts2, VersionChoice::V2, vec![c(C1), c(C2a)]),
+        (Py2, VersionChoice::V2, vec![c(C1), c(C2a)]),
+        (Ts1, VersionChoice::V2, vec![c(C2a), c(C2a)]),
+    ] {
+        let version = if setting == VersionChoice::V1 {
+            "v1"
+        } else {
+            "v2"
+        };
+        cases.push(Plan {
+            id: format!("O-{}-{version}", server.name()),
+            server,
+            start: Start::Prompt,
+            setting,
+            matrix: None,
+            steps,
+        });
+    }
     // Which client arrives first: both orders of every pair, each on a fresh child.
     for (server, era) in [
         (Ts1, Era::V1),
@@ -1369,6 +1549,7 @@ async fn real_sdk_servers_and_clients_through_the_bridge_and_the_probe() {
                     id: format!("M-{}-{}-{}", server.name(), first.0.name(), second.0.name()),
                     server,
                     start: Start::Prompt,
+                    setting: VersionChoice::Automatic,
                     matrix: Some(Matrix {
                         era,
                         outcomes: [first.1, second.1],
@@ -1383,6 +1564,7 @@ async fn real_sdk_servers_and_clients_through_the_bridge_and_the_probe() {
             id: format!("S-{}", server.name()),
             server,
             start: Start::Late,
+            setting: VersionChoice::Automatic,
             matrix: None,
             steps: vec![c(C1), c(C2a)],
         });
@@ -1402,7 +1584,7 @@ async fn real_sdk_servers_and_clients_through_the_bridge_and_the_probe() {
         finished.push(case.unwrap());
     }
     finished.sort_by_key(|c| {
-        let group = "PMSQ".find(&c.id[..1]);
+        let group = "PMSQO".find(&c.id[..1]);
         let n = c.id[1..].parse::<u32>().unwrap_or(0);
         (group, n, c.id.clone())
     });

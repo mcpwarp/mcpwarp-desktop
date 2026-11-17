@@ -192,6 +192,7 @@ mod tests {
                 env_keys: vec!["TOKEN".into()],
                 cwd: None,
                 transport: Default::default(),
+                mcp_version: Default::default(),
             },
             enabled: true,
             state: ServerState::Pending,
@@ -216,7 +217,11 @@ mod tests {
                                "last_exit": {"code": 1, "signal": null, "uptime_ms": 200}},
                    "mcp_version": null})
         );
-        for (version, wire) in [(McpVersion::V1, "v1"), (McpVersion::V2, "v2")] {
+        for (version, wire) in [
+            (McpVersion::V1, "v1"),
+            (McpVersion::V2, "v2"),
+            (McpVersion::NotV1, "not_v1"),
+        ] {
             let running = ServerView {
                 process: Some(ProcessState::Running {
                     pid: 7,
@@ -237,6 +242,7 @@ mod tests {
                 env_keys: vec![],
                 cwd: None,
                 transport: Default::default(),
+                mcp_version: Default::default(),
             },
             process: Some(ProcessState::Installing {
                 phase: mcpwarp_core::processes::ProgressPhase::Downloading,
@@ -262,6 +268,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&web).unwrap()["target"]["transport"],
             json!({"mode": "http", "port": 3000})
+        );
+        let mut pinned = pkg.clone();
+        if let Some(v) = pinned.target.mcp_version_mut() {
+            *v = mcpwarp_core::config::McpVersionSetting::V1;
+        }
+        assert_eq!(
+            serde_json::to_value(&pinned).unwrap()["target"]["mcp_version"],
+            "v1"
         );
         assert_eq!(
             serde_json::to_value(mcpwarp_core::processes::PackageProgress {

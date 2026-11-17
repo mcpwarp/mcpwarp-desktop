@@ -66,10 +66,33 @@ process:
   dual-era client falls back to `initialize` as it would against that server
   directly.
 
+**The MCP version setting.** A stdio server (package or custom command) has
+an "MCP version" setting, `Automatic` (the default), `v1` or `v2`, saved as
+`"mcp_version": "auto" | "v1" | "v2"` on its target (left out when `auto`).
+It changes only who decides; still one process, one version, no re-probing:
+
+- **Automatic:** the probe decides, as above.
+- **v1:** no probe is sent; the process is MCP v1 from the start. A dual-era
+  server locks itself to 2025 on the first `initialize`, which is the point.
+  A child that rejects `initialize` naming only 2026 versions does not flip
+  the process: the client gets the rejection as it is, the server's status
+  says it does not speak MCP v1 (§6, Server row), and that is noted once per
+  process.
+- **v2:** no probe and no deadline; the process is MCP v2 (protocol
+  2026-07-28) from the start, and refusals name `["2026-07-28"]`. A child
+  that answers a forwarded client `server/discover` with anything but a
+  modern answer is noted once per process, and from then on no 2025 client
+  refused there is noted; its errors reach the clients as they are.
+
+Changing the setting restarts the server's process; the version never
+changes inside a running one.
+
 The trade-off, accepted: a 2025-only client cannot use a dual-era or a
-2026-only server, whatever order clients arrive in. A restart gets a fresh
-probe, so the verdict can differ from the last run only if the server took
-longer than the probe timeout to start in one of them.
+2026-only server on Automatic, whatever order clients arrive in; setting a
+dual-era server to v1 serves 2025 clients instead of 2026 ones. A restart
+gets a fresh probe, so on Automatic the verdict can differ from the last run
+only if the server took longer than the probe timeout to start in one of
+them; setting the version takes that away.
 
 ## 1. `crates/stdio-bridge`
 
@@ -121,12 +144,13 @@ listed: one version reads `MCP v2 (protocol 2026-07-28)`, several read
 
 | Situation | Bridge does |
 |---|---|
-| Bridge made (the child has just been spawned) | Writes its own `server/discover` (the 2026 envelope in `_meta`: protocol version, empty capabilities, `clientInfo` `mcpwarp-stdio-bridge`) as the child's first line, before any client can reach it, and arms a 15 s deadline (`DEFAULT_PROBE_TIMEOUT`, `BridgeConfig::probe_timeout`). A write to the child's stdin that fails, this one included, closes the bridge: waiters get 503, and `StdioServer` stops the child and the supervisor restarts it with backoff. No verdict is taken from a child that cannot be written to. |
+| Bridge made, set to v1 or v2 (`BridgeConfig::mcp_version`) | Writes nothing and arms nothing: the verdict is the setting's (v2: `supported` is `["2026-07-28"]`), reported at once as `BridgeEvent::McpVersion`. Every rule below for MCP v1 or MCP v2 applies from the start; a child response carrying the probe's id is not a probe answer (none was sent) and is dropped like any unknown id. |
+| Bridge made on Automatic (the child has just been spawned) | Writes its own `server/discover` (the 2026 envelope in `_meta`: protocol version, empty capabilities, `clientInfo` `mcpwarp-stdio-bridge`) as the child's first line, before any client can reach it, and arms a 15 s deadline (`DEFAULT_PROBE_TIMEOUT`, `BridgeConfig::probe_timeout`). A write to the child's stdin that fails, this one included, closes the bridge: waiters get 503, and `StdioServer` stops the child and the supervisor restarts it with backoff. No verdict is taken from a child that cannot be written to. |
 | The child answers the probe | One answer decides, and the verdict is then final. **MCP v2:** a result whose `supportedVersions` lists at least one `YYYY-MM-DD` date of 2026-07-28 or later, or a -32022 error whose `data.supported` does; the verdict keeps only those versions. **MCP v1:** anything else, at once: -32601, -32602, -32603, -32600, -32020, -32021, a bare -32022, an empty or 2025-only list, any other error or result. Error codes sent as floats with an integer value (`-32601.0`) count as that integer. A child is never asked twice. Whoever waits for the verdict (below) is released at once. |
 | The probe gets no answer in 15 s | Served as MCP v1 for now ("silent"): a 2026 request is answered at once with the 400 below and never held, an `initialize` is forwarded. The probe is never cancelled, so it can still be answered. A modern answer upgrades the child to MCP v2 ("answered late"), unless an `initialize` is in flight: then the answer is held until its reply, and a success keeps the child MCP v1 for good (the "speaks MCP v1" note, then one saying it stays MCP v1 until it restarts) while a failure makes it MCP v2; an `initialize` that never reached the child (its client left while it waited for stdin room) makes it MCP v2 at once. Any other answer settles it as MCP v1, with the "speaks MCP v1" note, whether or not an `initialize` is in flight. An `initialize` that succeeds settles the child as MCP v1 with the "speaks MCP v1" note (a modern answer to the probe after that adds the stays-MCP-v1 note; any other answer adds nothing); one rejected with a `data.supported` naming only 2026-07-28-or-later versions settles it as MCP v2, with the plain "speaks MCP v2" note, since the probe has not answered. A 2025 message that passed the check just before a silent child turned out to be MCP v2 may still reach the child, which answers it with its own error. A settled verdict never flips. |
 | Waiting for the verdict | A 2026 request, a 2026 notification and a 2025 `initialize` wait until the probe is answered or its deadline passes; nothing of theirs is written to the child before. A closed bridge gives 503. GET, DELETE and every other 2025 POST do not wait: while there is no verdict they get the session rules below (no session can exist yet: 400 or 404). |
 | **MCP v1:** `initialize`, child not yet initialized | Forward it (id rewritten). Cache request params and result. Mint `Mcp-Session-Id` (128-bit random hex) on a successful response only. A rejected `initialize` is a 400 with the child's error and no session; it is not cached. |
-| **MCP v1:** `initialize` rejected by the child | The rejection goes out as the child sent it (400, the client's id, no session). It is not cached: the next `initialize` is forwarded again. The bridge uses it for one thing, a child whose probe went unanswered (above). |
+| **MCP v1:** `initialize` rejected by the child | The rejection goes out as the child sent it (400, the client's id, no session). It is not cached: the next `initialize` is forwarded again. The bridge uses it for two things: a child whose probe went unanswered (above), and a child set to v1 whose rejection names only 2026-07-28-or-later versions in `data.supported`: no flip, but `BridgeEvent::McpVersion(NotV1)` and the note `This server is set to MCP v1, but it does not speak it: it accepts only MCP v2 (protocol 2026-07-28). Set its MCP version to Automatic in Settings.` (the versions the rejection names), once per process. |
 | **MCP v1:** `initialize`, SSE form, no reply within 20 s | Commit 200 with a provisional session; it is removed if the reply turns out to be an error. The 20 s count from the request's arrival, so the wait for the verdict is part of them. |
 | **MCP v1:** `initialize` carrying the 2026 request metadata | Refused after the verdict wait, not forwarded: 400, -32600 "An initialize request must not carry the 2026-07-28 request metadata.", because a stdio server that locks on the first message that makes a claim would take it for a 2026 client. The first one per client name (`params._meta` `clientInfo`) is noted, in one table of 16 (note kind, name) entries shared with the v2 note below; once it is full, no new client is noted. |
 | **MCP v1:** 2026 request | Not forwarded: 400, JSON-RPC -32600 "This server speaks MCP v1 (protocol 2025-11-25 and earlier) and does not accept MCP v2 requests." (not a modern error), so a dual-era client falls back to `initialize`. |
@@ -137,7 +161,8 @@ listed: one version reads `MCP v2 (protocol 2026-07-28)`, several read
 | **MCP v1:** `DELETE` with a session id | Drop the session, 204. The child is untouched. |
 | **MCP v1:** child exits | All sessions end. Next request with an old id → 404, so clients re-initialize against the new child, and the cache is rebuilt from the first new `initialize`. |
 | **MCP v1:** session idle 30 min (no request, no GET stream) | Evicted (404 later). Cap 32 sessions; the least recently used is evicted beyond that. |
-| **MCP v2:** 2025 `initialize` (plain or carrying the 2026 metadata) | Refused after the verdict wait, not forwarded: 400, `{"jsonrpc":"2.0","id":<client id>,"error":{"code":-32022,"message":"This server speaks MCP v2 (protocol 2026-07-28) and does not accept the older MCP v1 initialize handshake.","data":{"supported":[...],"requested":"<params.protocolVersion, or \"\" if it is not a string>"}}}`. The first one per client name (`params.clientInfo.name`, in the table of 16 (note kind, name) entries with the v1 note above) is noted: `The client "Claude" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28).` (`A client uses MCP v1 ...` without a name). |
+| **MCP v2:** 2025 `initialize` (plain or carrying the 2026 metadata) | Refused after the verdict wait, not forwarded: 400, `{"jsonrpc":"2.0","id":<client id>,"error":{"code":-32022,"message":"This server speaks MCP v2 (protocol 2026-07-28) and does not accept the older MCP v1 initialize handshake.","data":{"supported":[...],"requested":"<params.protocolVersion, or \"\" if it is not a string>"}}}`. The first one per client name (`params.clientInfo.name`, in the table of 16 (note kind, name) entries with the v1 note above) is noted: `The client "Claude" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings.` (`A client uses MCP v1 ...` without a name); on a server set to v2 the note ends at the protocol, without the Settings sentence, and once its child has answered a client `server/discover` as one that does not speak MCP v2 (below) the refusal is not noted. |
+| **MCP v2, set to v2:** the child answers a forwarded client `server/discover` with a non-modern answer (by the probe's classifier) | The answer goes to the client as it is. The first time per process: the note `This server is set to MCP v2 (protocol 2026-07-28), but it does not speak it. Set its MCP version to Automatic in Settings.` No status. From then on a refused `initialize` (above) is not noted: the refused-client note would say the server speaks MCP v2. |
 | **MCP v2:** any other 2025-shaped POST (request, notification, client response) | Not forwarded: 400, `{"jsonrpc":"2.0","id":<id>,"error":{"code":-32600,"message":"This server speaks MCP v2 (protocol 2026-07-28) and does not accept older MCP v1 requests.","data":{"supported":[...]}}}`; a notification gets the error object with no `id` member. Not noted. |
 | **MCP v2:** `GET`, `DELETE` | 405, `Allow: POST`, `text/plain`: "This server speaks MCP v2 (protocol 2026-07-28), which has no sessions and no GET stream." Any other method: 405, `Allow: POST`, "Method not allowed." (`Allow: GET, POST, DELETE` on MCP v1 and while undecided). |
 | **MCP v2:** no sessions, no GET stream, no backlog | A child's notification with no subscription tag has nowhere to go and is dropped. |
@@ -153,10 +178,11 @@ dropped when earlier messages on its stream (progress, logs) are still unread
 and adding it would pass the stream's byte budget (`post_budget`, 8 MiB by
 default); the client then sees the stream end without a result. A response
 larger than the whole budget still goes out when nothing is queued ahead of it.
-A server that exits on an unknown request before `initialize` is not handled:
-the probe is such a request, so the process dies and the supervisor restarts
-it, and it never serves. 2025-only clients are refused by dual-era and
-2026-only servers (above).
+A server that exits on an unknown request before `initialize` is not handled
+on Automatic: the probe is such a request, so the process dies and the
+supervisor restarts it, and it never serves; set to v1, it is sent no probe.
+On Automatic, 2025-only clients are refused by dual-era and 2026-only servers
+(above); a dual-era server set to v1 serves them instead of 2026 clients.
 
 ### Correlation and routing
 
@@ -452,12 +478,14 @@ pub enum Target {
     /// Developer-only "Custom command". Runs `command` as given; `node`, `npx`,
     /// `npm`, `uv`, `uvx` as a bare name resolve to the bundled runtimes.
     Stdio { command: String, args: Vec<String>, env_keys: Vec<String>, cwd: Option<PathBuf>,
-            transport: Transport },
+            transport: Transport, mcp_version: McpVersionSetting },
     Package { registry: Registry, package: String, version: String,
               command: Option<String>, args: Vec<String>, env_keys: Vec<String>, cwd: Option<PathBuf>,
-              transport: Transport },   // Stdio (default) | Http { port, path }: §10
+              transport: Transport,   // Stdio (default) | Http { port, path }: §10
+              mcp_version: McpVersionSetting },
 }
 pub enum Registry { Npm, Pypi }
+pub enum McpVersionSetting { Auto, V1, V2 }   // serde: "auto" (default, never written) | "v1" | "v2"
 ```
 
 Change from ARCHITECTURE.md: `env: BTreeMap<String,String>` becomes
@@ -1035,17 +1063,29 @@ asks again.
   Also forced on by env `MCPWARP_DEV=1`. Not in the Settings UI in 3a.
 - Optional fields (`command`, `cwd`, empty `args`/`env_keys`) are omitted
   when empty.
+- `mcp_version` on a package or stdio target: `"auto"` (default, never
+  written), `"v1"` or `"v2"` (§0, "The MCP version setting"). A build that
+  doesn't know the key ignores it, runs the server on Automatic, and drops
+  the key the next time it saves the config.
+- A package or stdio target whose `mcp_version` is anything else (another
+  string, or not a string) is kept like a target with an unknown `type`:
+  `Target::Unknown`, written back unchanged, not run; the other servers in
+  the file load. On an http target the key is not part of the shape and is
+  ignored like any other unknown field, whatever its value.
 
 ### Types
 
 ```ts
 type Registry = "npm" | "pypi";
 type Transport = { mode: "stdio" } | { mode: "http"; port?: number; path?: string }; // §10
+type McpVersionSetting = "auto" | "v1" | "v2"; // §0
 type Target =
   | { type: "http"; url: string }
-  | { type: "stdio"; command: string; args: string[]; env_keys: string[]; cwd?: string; transport?: Transport }
+  | { type: "stdio"; command: string; args: string[]; env_keys: string[]; cwd?: string; transport?: Transport;
+      mcp_version?: McpVersionSetting }
   | { type: "package"; registry: Registry; package: string; version: string;
-      command?: string; args: string[]; env_keys: string[]; cwd?: string; transport?: Transport }
+      command?: string; args: string[]; env_keys: string[]; cwd?: string; transport?: Transport;
+      mcp_version?: McpVersionSetting }
   | { type: "unknown" };
 type Exit = { code: number | null; signal: string | null; uptime_ms: number };
 type ProcessState =
@@ -1055,7 +1095,8 @@ type ProcessState =
   | { state: "restarting"; in_ms: number; attempt: number; last_exit: Exit; message: string | null }
   | { state: "crashed"; last_exit: Exit | null; message: string; gave_up: boolean; retry_in_ms: number | null }
   | { state: "stopped" };
-type ServerView = { name; target: Target; enabled; state: ServerState; process: ProcessState | null };
+type ServerView = { name; target: Target; enabled; state: ServerState; process: ProcessState | null;
+                    mcp_version: "v1" | "v2" | "not_v1" | null };
 type LogLine = { seq; name; ts; line; source: "app" | "stderr" | "stdout" };
 ```
 
@@ -1101,15 +1142,17 @@ type LogLine = { seq; name; ts; line; source: "app" | "stderr" | "stdout" };
   install or child.
 - `server_restart(name)`: restart the child now and clear the crash-loop
   cap. No-op for HTTP servers.
-- `server_set_env(name, env: Record<string, string | null>, renames?: Record<string, string>, transport?: Transport)`: upsert, `null`
-  deletes; `transport` sets direct or web server in the same save (§10),
+- `server_set_env(name, env: Record<string, string | null>, renames?: Record<string, string>, transport?: Transport, mcp_version?: McpVersionSetting)`: upsert, `null`
+  deletes; `transport` sets direct or web server and `mcp_version` the MCP
+  version setting (§0) in the same save (§10),
   so one Save restarts the child once; `renames` (`{old: new}`, applied first) moves a saved value to a
   new name, since the UI never has the values; saves names to config and values to the keychain; restarts the
   child if it's running (not when nothing changed). If saving the config
   fails, the old keychain values are restored. Values are never returned to
   the UI. (Editing other
-  fields = remove and re-add, except the transport: an optional
-  `transport` here, §10; a general `server_update` waits for a real need.)
+  fields = remove and re-add, except the transport and the MCP version
+  setting: optional `transport` and `mcp_version` here; a general
+  `server_update` waits for a real need.)
 - `runtimes_status()` →
   `{node: {present, version, path}, uv: {present, version, path}, debug_build}`
   (`version`/`path` null when missing; `path` is the executable). Settings
@@ -1279,18 +1322,26 @@ process word wins; otherwise the existing tunnel words apply. With traffic
 stopped, local process failures still show (like `failed` today).
 
 MCP version: right after the local label, a stdio server's row names the
-MCP version its process speaks, `MCP v1` or `MCP v2` (muted, mono), while
-the process is running and the version is known. It is known once the
-bridge's probe is answered, or at its 15 s deadline, from which a silent
-server shows `MCP v1`; that may turn into `MCP v2` once without a restart
-(§1). Nothing shows while it is unknown, nor for a web server or an HTTP
-server. The label's tooltip and a line in the server's Settings sheet give
-the dated form: `MCP v2 (2026-07-28)`, `MCP v1 (2025-11-25 and earlier)`.
-The bridge reports `BridgeEvent::McpVersion` when the version first becomes
-known and again only if it changes, never once the bridge is closed; the
-process manager forgets it when the child respawns, exits, stops or is
-replaced by a config edit, and the snapshot carries it as
-`ServerView.mcp_version` (`"v1"`, `"v2"` or `null`).
+MCP version its process speaks, `MCP v1` or `MCP v2`, a muted, mono label in
+a hairline chip, while the process is running and the version is known. On
+Automatic it is known once the bridge's probe is answered, or at its 15 s
+deadline, from which a silent server shows `MCP v1`; that may turn into
+`MCP v2` once without a restart (§1). A server set to v1 or v2 shows that
+version from its start. Nothing shows while it is unknown, nor for a web
+server or an HTTP server. The label's tooltip and a line in the server's
+Settings sheet give the dated form: `MCP v2 (2026-07-28)`, `MCP v1
+(2025-11-25 and earlier)`. The bridge reports `BridgeEvent::McpVersion` when
+the version first becomes known and again only if it changes, never once the
+bridge is closed; the process manager forgets it when the child respawns,
+exits, stops or is replaced by a config edit, and the snapshot carries it as
+`ServerView.mcp_version` (`"v1"`, `"v2"`, `"not_v1"` or `null`).
+
+`"not_v1"`: a server set to v1 whose child rejected the 2025 `initialize`
+naming only 2026 versions (§0). It shows no label and no dated line; while
+the process runs, the row's status is "Needs attention" (bad, as for a failed
+server) with the detail "This server doesn't speak MCP v1. Set its MCP
+version to Automatic in Settings." and no action button. It goes with the
+run, like any version.
 
 | Process state | Word (tone) | Detail line | Actions |
 |---|---|---|---|
@@ -1646,12 +1697,23 @@ to it; the Settings sheet uses the same name.
 Settings sheet: a web server shows "Runs as: web server on port 3000"
 (or "on a port mcpwarp picks", plus ", at /path" when a path is saved)
 above the env rows; a direct server shows its MCP version in the dated form
-there instead while its process runs and the version is known (§6, Server
-row), and nothing else. The mode, port
-and path are editable under More options. Save is one call,
-`server_set_env(name, env, renames?, transport?)`, so env changes and a
-mode change together restart the child once. The server row is unchanged
-apart from its usual state words.
+while its process runs and the version is known (§6, Server row), and
+nothing else. The mode, port and path are editable under More options
+(which starts open when a direct server's saved MCP version setting isn't
+Automatic), and for a direct server (the mode selected there is Direct) the
+"MCP version" setting (§0): a segmented control `Automatic` | `v1` | `v2`
+(`McpVersionField.svelte`, used by this sheet only, not by the Add forms)
+with one hint line that follows the selection:
+
+- Automatic: "mcpwarp asks the server when it starts. Most servers need nothing else."
+- v1: "For apps that use MCP v1 (2025-11-25 and earlier). Apps that use only MCP v2 can't connect."
+- v2: "For apps that use MCP v2 (2026-07-28). Apps that use only MCP v1 can't connect."
+
+Its words live in `src/lib/words.ts` (`MCP_VERSION_SETTING`). Save is one
+call, `server_set_env(name, env, renames?, transport?, mcp_version?)`, so
+env changes, a mode change and a new MCP version together restart the child
+once ("Saving restarts the server." in the footer). The server row is
+unchanged apart from its usual state words.
 
 ### Commands
 
@@ -1659,10 +1721,10 @@ apart from its usual state words.
   `spec.port_hint?`.
 - `server_add(name, target)`: package and stdio targets take
   `transport?`; an empty path means "find it".
-- `server_set_env(name, env, renames?, transport?)`: `transport` (new,
-  optional) sets the mode in the same save (there was no
-  `server_update`); one change or both restart the child once, undone if
-  the config save fails. Ignored when unchanged. A server that had failed
+- `server_set_env(name, env, renames?, transport?, mcp_version?)`:
+  `transport` (optional) sets the mode and `mcp_version` (optional) the MCP
+  version setting in the same save (there is no `server_update`); any mix
+  of changes restarts the child once, undone if the config save fails. Ignored when unchanged. A server that had failed
   on its old settings (a bad transport from disk) gets a fresh start and
   is registered.
 

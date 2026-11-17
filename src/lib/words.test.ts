@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { AuthStatus, ProcessState, ServerView, TunnelState } from "./api";
 import {
   LABELS,
+  MCP_VERSION_SETTING,
   appStatus,
   clock,
   exitWords,
@@ -155,6 +156,45 @@ describe("process words", () => {
     expect(mcpVersion({ ...command(restarting), mcp_version: "v2" })).toBeNull();
     expect(mcpVersion({ ...command({ state: "stopped" }), mcp_version: "v1" })).toBeNull();
     expect(mcpVersion({ ...server(active), mcp_version: "v1" })).toBeNull();
+    // Set to v1 and it doesn't speak it: no chip; the status says so instead.
+    expect(mcpVersion({ ...command(running), mcp_version: "not_v1" })).toBeNull();
+  });
+
+  it("a server set to v1 that doesn't speak it needs attention while it runs", () => {
+    const running: ProcessState = { state: "running", pid: 7, since_ms: 0 };
+    const notV1 = (process: ProcessState, enabled = true): ServerView => ({
+      ...command(process, enabled ? active : { state: "disabled_local" }, enabled),
+      mcp_version: "not_v1",
+    });
+    expect(serverStatus(notV1(running), connected)).toEqual({
+      word: "Needs attention",
+      tone: "bad",
+      detail: "This server doesn't speak MCP v1. Set its MCP version to Automatic in Settings.",
+    });
+    expect(serverStatus(notV1(running), { state: "stopped" }).word).toBe("Needs attention");
+    expect(serverStatus(notV1({ state: "starting" }), connected).word).toBe("Starting…");
+    expect(serverStatus(notV1({ state: "stopped" }, false), connected).word).toBe("Paused");
+  });
+
+  it("words the MCP version setting with one hint per option", () => {
+    expect(MCP_VERSION_SETTING.label).toBe("MCP version");
+    expect(MCP_VERSION_SETTING.options).toEqual([
+      {
+        value: "auto",
+        label: "Automatic",
+        hint: "mcpwarp asks the server when it starts. Most servers need nothing else.",
+      },
+      {
+        value: "v1",
+        label: "v1",
+        hint: "For apps that use MCP v1 (2025-11-25 and earlier). Apps that use only MCP v2 can't connect.",
+      },
+      {
+        value: "v2",
+        label: "v2",
+        hint: "For apps that use MCP v2 (2026-07-28). Apps that use only MCP v1 can't connect.",
+      },
+    ]);
   });
 });
 

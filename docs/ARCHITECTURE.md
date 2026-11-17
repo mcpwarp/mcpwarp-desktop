@@ -187,8 +187,9 @@ precedence in PHASE4-TRANSPORT.md §2.
 ## Local model
 
 ```rust
-enum Target { Http { url: Url }, Stdio { command, args, env_keys, cwd, transport }, Package { registry, package, version, command, args, env_keys, cwd, transport }, Unknown(serde_json::Value) } // Stdio/Package = phase 3 (env values in the keychain, version pinned); Unknown = written by a newer app, kept as is
+enum Target { Http { url: Url }, Stdio { command, args, env_keys, cwd, transport, mcp_version }, Package { registry, package, version, command, args, env_keys, cwd, transport, mcp_version }, Unknown(serde_json::Value) } // Stdio/Package = phase 3 (env values in the keychain, version pinned); Unknown = written by a newer app, kept as is
 enum Transport { Stdio /* default, not written */, Http { port: Option<u16>, path: Option<String> } } // JSON tag "mode"; PHASE3.md §10
+enum McpVersionSetting { Auto /* default, not written */, V1, V2 } // JSON key "mcp_version": "auto" | "v1" | "v2"; PHASE3.md §0
 struct ServerConfig { name: String, target: Target, enabled: bool }
 enum ServerState { Pending, Active { id, url }, Rejected { code, message }, DisabledRemote { reason }, DisabledLocal, Failed }
 ```
@@ -243,10 +244,11 @@ Commands (UI → Rust): `auth_status`, `auth_begin_device_flow` (returns
 `server_add(name, target)`, `server_remove(name)`, `server_set_enabled(name, bool)`,
 `server_retry(name)` (register a rejected server again),
 `server_restart(name)` (restart a server's process, clear "Keeps stopping"),
-`server_set_env(name, env, renames?, transport?)` (the Settings sheet's
-Save: env values to the keychain, names to the config, `null` deletes
-one; `transport` sets direct or web server with optional port/path,
-PHASE3.md §10; anything changed restarts the child once),
+`server_set_env(name, env, renames?, transport?, mcp_version?)` (the
+Settings sheet's Save: env values to the keychain, names to the config,
+`null` deletes one; `transport` sets direct or web server with optional
+port/path, PHASE3.md §10; `mcp_version` who decides a direct server's MCP
+version, PHASE3.md §0; anything changed restarts the child once),
 `features` (`{dev_custom_command, runtimes}`),
 `runtimes_status` (bundled Node.js/uv: `{node, uv}` each `{present, version, path}`, plus `debug_build`),
 `server_probe_http(url)` (POST initialize to see if it speaks MCP),

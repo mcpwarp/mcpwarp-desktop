@@ -4,8 +4,8 @@ use std::time::Duration;
 use http_body_util::BodyExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-use crate::McpVersion;
 use crate::testing::{FakeConfig, FakeEnd, FakeEra, FakeServer};
+use crate::{McpVersion, VersionChoice};
 
 type Events = Arc<Mutex<Vec<BridgeEvent>>>;
 
@@ -4257,7 +4257,7 @@ async fn a_v2_bridge_refuses_an_initialize_with_the_2026_envelope_without_forwar
     assert_eq!(
         client_notes(&t.events),
         [
-            r#"The client "a" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28)."#
+            r#"The client "a" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings."#
         ]
     );
 }
@@ -4429,9 +4429,9 @@ async fn the_note_about_a_refused_client_is_written_once_per_name() {
     assert_eq!(
         client_notes(&t.events),
         [
-            r#"The client "Claude" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28)."#,
-            r#"The client "quote\"d" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28)."#,
-            "A client uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28).",
+            r#"The client "Claude" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings."#,
+            r#"The client "quote\"d" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings."#,
+            "A client uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings.",
         ]
     );
 }
@@ -5055,7 +5055,150 @@ async fn the_notes_about_one_client_name_for_the_two_kinds_of_refusal_do_not_col
         client_notes(&t.events),
         [
             r#"The client "x" sent an initialize request with the 2026-07-28 request metadata; it was refused and not forwarded."#,
-            r#"The client "x" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28)."#,
+            r#"The client "x" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings."#,
+        ]
+    );
+}
+
+// The MCP version setting: the verdict from the start, no probe.
+
+fn set_to(choice: VersionChoice) -> BridgeConfig {
+    BridgeConfig {
+        mcp_version: choice,
+        ..patient()
+    }
+}
+
+fn fake_set_to(era: FakeEra, choice: VersionChoice) -> (Bridge, Events) {
+    let (rd, wr, _task) = FakeServer::pipe(FakeConfig {
+        era,
+        ..FakeConfig::default()
+    });
+    let (sink, events) = recorder();
+    (Bridge::new(rd, wr, set_to(choice), sink), events)
+}
+
+#[tokio::test]
+async fn set_to_v1_the_childs_first_line_is_the_initialize_and_2026_requests_fall_back() {
+    let mut t = Scripted::raw(set_to(VersionChoice::V1));
+    assert_eq!(versions(&t.events), [McpVersion::V1]);
+    let discover = stateless(rpc(1, "server/discover", json!({})));
+    let w = post_wire(&t.b, &discover).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "a"), None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    let reply = json!({"jsonrpc":"2.0","id":fwd["id"],"result":{"protocolVersion":"2025-06-18",
+        "capabilities":{},"serverInfo":{"name":"dual","version":"1"}}});
+    t.write(format!("{reply}\n").as_bytes()).await;
+    let w = wire(task.await.unwrap()).await;
+    assert_eq!(w.status, StatusCode::OK, "{w:?}");
+    assert_eq!(w.body["result"]["serverInfo"]["name"], "dual");
+    assert_eq!(versions(&t.events), [McpVersion::V1]);
+    assert!(notes(&t.events).is_empty(), "{:?}", notes(&t.events));
+}
+
+#[tokio::test]
+async fn set_to_v1_a_2026_only_child_is_reported_once_and_its_rejections_pass_unchanged() {
+    let (b, events) = fake_set_to(FakeEra::Modern, VersionChoice::V1);
+    for id in [1, 2] {
+        let w = post_wire(&b, &init_msg(id, "a")).await;
+        expect(
+            &w,
+            StatusCode::BAD_REQUEST,
+            JSON_TYPE,
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32022,
+                "message":"connection is serving the 2026-07-28 protocol; the initialize handshake is not accepted",
+                "data":{"supported":["2026-07-28"],"requested":"2025-06-18"}}}),
+        );
+    }
+    // No flip: 2026 traffic still gets the MCP v1 fallback.
+    let w = post_wire(&b, &stateless(rpc(3, "tools/list", json!({})))).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(3));
+    assert_eq!(versions(&events), [McpVersion::V1, McpVersion::NotV1]);
+    assert_eq!(
+        notes(&events),
+        [
+            "This server is set to MCP v1, but it does not speak it: it accepts only MCP v2 (protocol 2026-07-28). Set its MCP version to Automatic in Settings."
+        ]
+    );
+}
+
+#[tokio::test]
+async fn set_to_v2_the_bridge_refuses_2025_and_takes_no_response_for_a_probe_answer() {
+    let mut t = Scripted::raw(set_to(VersionChoice::V2));
+    assert_eq!(versions(&t.events), [McpVersion::V2]);
+    let w = post_wire(&t.b, &init_msg(1, "Claude")).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_initialize(1),
+    );
+    assert_eq!(
+        client_notes(&t.events),
+        [
+            r#"The client "Claude" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28)."#
+        ]
+    );
+    let b = t.b.clone();
+    let discover = stateless(rpc(2, "server/discover", json!({})));
+    let task = tokio::spawn(async move { b.handle(post_json(&discover, None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "server/discover");
+    assert_ne!(
+        fwd["id"], PROBE_ID,
+        "the child's first line is the client's"
+    );
+    let stray =
+        json!({"jsonrpc":"2.0","id":PROBE_ID,"result":{"supportedVersions":["2025-06-18"]}});
+    t.write(format!("{stray}\n").as_bytes()).await;
+    let reply = json!({"jsonrpc":"2.0","id":fwd["id"],"result":{"supportedVersions":["2026-07-28"],
+        "capabilities":{}}});
+    t.write(format!("{reply}\n").as_bytes()).await;
+    let w = wire(task.await.unwrap()).await;
+    assert_eq!(w.status, StatusCode::OK, "{w:?}");
+    assert_eq!(w.body["id"], 2);
+    assert_eq!(versions(&t.events), [McpVersion::V2]);
+    assert_eq!(notes(&t.events).len(), 1, "{:?}", notes(&t.events));
+}
+
+#[tokio::test]
+async fn set_to_v2_a_2025_only_child_answers_discovers_itself_and_is_noted_once() {
+    let (b, events) = fake_set_to(FakeEra::Legacy, VersionChoice::V2);
+    for id in [1, 2] {
+        let w = post_wire(&b, &stateless(rpc(id, "server/discover", json!({})))).await;
+        assert_eq!(w.status, StatusCode::NOT_FOUND, "{w:?}");
+        assert_eq!(w.body["id"], id);
+        assert_eq!(w.body["error"]["code"], -32601, "the child's own error");
+    }
+    assert_eq!(
+        notes(&events),
+        [
+            "This server is set to MCP v2 (protocol 2026-07-28), but it does not speak it. Set its MCP version to Automatic in Settings."
+        ]
+    );
+    assert_eq!(versions(&events), [McpVersion::V2]);
+}
+
+#[tokio::test]
+async fn set_to_v2_a_client_refused_after_the_child_showed_it_does_not_speak_v2_is_not_noted() {
+    let (b, events) = fake_set_to(FakeEra::Legacy, VersionChoice::V2);
+    let w = post_wire(&b, &stateless(rpc(1, "server/discover", json!({})))).await;
+    assert_eq!(w.status, StatusCode::NOT_FOUND, "{w:?}");
+    assert_eq!(w.body["error"]["code"], -32601, "the child's own error");
+    let w = post_wire(&b, &init_msg(2, "Claude")).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_initialize(2),
+    );
+    assert_eq!(
+        notes(&events),
+        [
+            "This server is set to MCP v2 (protocol 2026-07-28), but it does not speak it. Set its MCP version to Automatic in Settings."
         ]
     );
 }
