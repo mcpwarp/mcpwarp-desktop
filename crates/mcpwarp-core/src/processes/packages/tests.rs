@@ -455,6 +455,7 @@ async fn gc_goes_through_the_trash_and_a_crash_leaves_no_marker() {
     assert!(!leftover.exists());
 }
 
+#[cfg(unix)]
 fn pidfiles_named(dir: &Path, prefix: &str) -> Vec<String> {
     std::fs::read_dir(dir)
         .map(|it| {
