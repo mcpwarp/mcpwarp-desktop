@@ -127,11 +127,13 @@ pub enum PackageTestResult {
 
 /// Tool names returned at most.
 pub const TOOL_NAMES: usize = 20;
-/// Start to first answer (`server/discover` or `initialize`). Servers that
-/// start a web server instead never answer, so this is kept short; each
-/// request's own client timeout is 5 s past it (`probe::exchange`). A web
-/// server package gets as long to start listening.
-pub const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
+/// Start to first answer (`server/discover` or `initialize`). The stdio
+/// bridge forwards an `initialize` to a server silent on its probe only at
+/// the 15 s probe deadline, which leaves the server about 10 s. The probe's
+/// own timer bounds each request; the HTTP client's timeout sits 5 s behind
+/// it as a backstop (`probe::exchange`). A web server package gets as long
+/// to start listening.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(25);
 
 enum Outcome {
     Probe(Result<probe::ToolsInfo, ToolsError>),

@@ -165,7 +165,7 @@ describe("test panel", () => {
     expect(exited.ok).toBe(false);
     expect(verdict({ result: "timeout", phase: "hello", log_tail: [] }, "pypi").detail).toContain("Python");
     expect(verdict({ result: "timeout", phase: "hello", log_tail: [] }, "npm").detail).toBe(
-      "It didn't say hello within 20 seconds.",
+      "It didn't say hello within 25 seconds.",
     );
     expect(verdict({ result: "install_failed", detail: "npm error 404\nmore", log_tail: [] }, "npm").detail).toBe(
       "Check the package name and your internet connection. npm error 404",
@@ -191,7 +191,7 @@ describe("test panel", () => {
     const quiet = verdict({ result: "not_listening", port: 51234, log_tail: [] }, "npm");
     expect(quiet.line).toBe("Its web address never opened");
     expect(quiet.detail).toBe(
-      "It started, but nothing answered on port 51234 within 20 seconds. If its instructions name a port, set it under More options and test again, or check its instructions (README) for what it needs.",
+      "It started, but nothing answered on port 51234 within 25 seconds. If its instructions name a port, set it under More options and test again, or check its instructions (README) for what it needs.",
     );
     const lost = verdict({ result: "no_endpoint", port: 3000, tried: ["/mcp", "/"], log_tail: [] }, "npm");
     expect(lost.line).toBe("It started, but didn't answer like an MCP server");

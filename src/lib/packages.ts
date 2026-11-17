@@ -495,7 +495,7 @@ export function verdict(r: PackageTestResult, registry: Registry): Verdict {
           r.phase === "install"
             ? `The install didn't finish in 10 minutes. Check your internet connection.`
             : r.phase === "hello"
-              ? `It didn't say hello within 20 seconds.${registry === "pypi" ? " A first Python run can be slow; try again." : ""}`
+              ? `It didn't say hello within 25 seconds.${registry === "pypi" ? " A first Python run can be slow; try again." : ""}`
               : "It didn't list its tools within 30 seconds.",
       };
     case "looks_like_http":
@@ -514,7 +514,7 @@ export function verdict(r: PackageTestResult, registry: Registry): Verdict {
       return {
         ok: false,
         line: "Its web address never opened",
-        detail: `It started, but nothing answered on port ${r.port} within 20 seconds. If its instructions name a port, set it under More options and test again, or check its instructions (README) for what it needs.`,
+        detail: `It started, but nothing answered on port ${r.port} within 25 seconds. If its instructions name a port, set it under More options and test again, or check its instructions (README) for what it needs.`,
       };
     case "no_endpoint":
       return {

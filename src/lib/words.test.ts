@@ -81,13 +81,13 @@ describe("process words", () => {
         state: "restarting",
         in_ms: 2000,
         attempt: 1,
-        last_exit: { code: null, signal: "SIGTERM", uptime_ms: 20_000 },
-        message: "Its web address didn't open within 20 s. mcpwarp is trying again.",
+        last_exit: { code: null, signal: "SIGTERM", uptime_ms: 25_000 },
+        message: "Its web address didn't open within 25 s. mcpwarp is trying again.",
       }),
       connected,
     );
     expect(slow.word).toBe("Restarting in 2 s");
-    expect(slow.detail).toBe("Its web address didn't open within 20 s. mcpwarp is trying again.");
+    expect(slow.detail).toBe("Its web address didn't open within 25 s. mcpwarp is trying again.");
     const never = serverStatus(
       command({
         state: "crashed",

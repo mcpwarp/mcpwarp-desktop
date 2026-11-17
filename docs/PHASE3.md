@@ -892,7 +892,7 @@ with the options. Run as `node <dir>/node_modules/<pkg>/<bin-path> <args…>`
 **PyPI.** Per-install tool dir `<data>/packages/pypi/<hash8>/` with
 `UV_TOOL_DIR=<that>/tools`, `UV_TOOL_BIN_DIR=<that>/bin`;
 `uv tool install -- <pkg>==<exact>` with `UV_COMPILE_BYTECODE=1`, so the
-first start doesn't spend the test's 20 s hello compiling bytecode. PyPI names are PEP 503-normalised
+first start doesn't spend the test's 25 s hello compiling bytecode. PyPI names are PEP 503-normalised
 for the install key and the lookup URL (`Mcp_Server` and `mcp-server` share
 one install); versions match as exact strings (`1.0` and `1.0.0` are
 different installs, though PEP 440 calls them equal). A per-install dir lets two servers use
@@ -960,7 +960,7 @@ Like the HTTP probe, but it installs and runs:
 | Phase | Timeout |
 |---|---|
 | Install | 10 min hard cap; the UI shows progress and Cancel |
-| Start to `initialize` response | 20 s (`HELLO_TIMEOUT` in `package_test.rs`; each request's client timeout is 5 s past it). Short on purpose: a server that starts a web server instead never answers |
+| Start to `initialize` response | 25 s (`HELLO_TIMEOUT` in `package_test.rs`; each request's client timeout is 5 s past it). Short on purpose: a server that starts a web server instead never answers. 25 because the bridge forwards the `initialize` to a server silent on the bridge's probe only at the 15 s probe deadline, which leaves about 10 s for the answer; the bridge's `init_hold` (20 s from the `initialize`'s arrival, which comes after the client's 5 s discover budget) runs out just as the test gives up, so the two change together |
 | `tools/list` | 30 s |
 
 Results: `ok{package, version, server_info, tool_count, tool_names[..20]}`,
@@ -1259,7 +1259,7 @@ active throughout. Outcomes:
 | install_failed | ● **Couldn't install** | "Check the package name and your internet connection." + Copy details |
 | exited | ● **It stopped right away** | "Its last words:" + last stderr lines. "If its instructions mention a key or token, add it under Settings and test again." |
 | not_mcp | ● **It started, but didn't answer like an MCP server** | Check the package name; some packages need an option to start in server mode. |
-| timeout | ● **It took too long to answer** | phase-specific line ("It didn't say hello within 20 seconds.", plus for PyPI "A first Python run can be slow; try again.") + Copy details |
+| timeout | ● **It took too long to answer** | phase-specific line ("It didn't say hello within 25 seconds.", plus for PyPI "A first Python run can be slow; try again.") + Copy details |
 | looks_like_http | ● **This one runs as a web server** | "It started, but it opened a web address on port 3000 instead of talking to mcpwarp directly. mcpwarp can run it that way." (no port clause when none was found) + its last words + **Run as web server** (§10) |
 | not_listening, no_endpoint | §10 | web server mode only |
 
@@ -1279,7 +1279,7 @@ stopped, local process failures still show (like `failed` today).
 |---|---|---|---|
 | installing | Installing… (busy) | "Downloading the package. The first time can take a minute." | Logs |
 | starting | Starting… (busy) | — | Logs |
-| restarting | Restarting in 5 s (busy) | "It stopped unexpectedly (exit code 1). mcpwarp is starting it again." (or its `message`, e.g. "Its web address didn't open within 20 s. mcpwarp is trying again.", §10) | Logs |
+| restarting | Restarting in 5 s (busy) | "It stopped unexpectedly (exit code 1). mcpwarp is starting it again." (or its `message`, e.g. "Its web address didn't open within 25 s. mcpwarp is trying again.", §10) | Logs |
 | crashed, gave_up, after exits | Keeps stopping (bad) | "It stopped 5 times in a few minutes, so mcpwarp stopped trying. The logs may say why." | **Open logs**, Try again |
 | crashed, spawn error | Couldn't start (bad) | the message ("This copy of mcpwarp is missing its Node.js/Python tools. Reinstall mcpwarp.") | Try again |
 | crashed, install failed | Couldn't install (bad) | "Check your internet connection. Trying again in 1 min." | Logs, Try again |
@@ -1523,8 +1523,8 @@ pub enum Transport {                    // serde: tag "mode", lowercase
 | Taken? (before every launch) | `port_taken`: something accepts a TCP connect on `127.0.0.1:<port>` or `[::1]:<port>` (a connect that lands on itself, because the OS picked `<port>` as the probe's own source port, doesn't count: picked ports come from the same ephemeral range), or `0.0.0.0:<port>` can't be bound. A loopback bind alone isn't a test: std sets `SO_REUSEADDR`, which on macOS lets it succeed next to a socket on `0.0.0.0` or `[::]` (Node's default). A picked port that's taken is replaced by a new one. A **fixed** port that's taken fails at once, without starting anything: `Crashed{gave_up: true}`, "Port N is in use by another program. Close it, or set another port under More options." Another program's listener is never mistaken for the child. |
 | URL returned at once | `http://127.0.0.1:<port>/mcp` (or the user's path): its address, provisional until the path is found. The route stays down until then (below). |
 | Spawn | `StdioServer::start_web`: same process group / job object, `KillOnDrop`, pidfile and graceful stop as a stdio child. Env as for stdio plus `PORT=<port>` last (it wins over a `PORT` in the user's settings). Stdin stays open and unused; stdout and stderr lines go to the log book (`stdout` / `stderr` sources). Stdio children get no `PORT`. |
-| Readiness | Every 100 ms, in this order: a TCP connect to `<port>` (`127.0.0.1`, then `[::1]` for servers that bind `localhost` and get only IPv6); then, for the test step, the port hint; then a port its output announces. `PORT` comes first: it is the one mcpwarp knows is free. Announced means a line with a serving sign (`listening`, `running on`, `started on`, `available at`, `server running`) and a port (`announced_port`, stricter than `http_chatter`: lines about connecting to something never count). Ports that were already listening before the launch (a hint, or a port the child chose itself last time) are ignored. The whole wait is bounded by `RestartPolicy::ready_timeout`, 20 s like `HELLO_TIMEOUT`. |
-| Not listening in time | Logged ("Nothing listened on port N within 20 s"), child stopped (`Outcome::NotReady`). Always a quick exit for the backoff and the crash-loop cap. The row reads "Restarting in N s" with "Its web address didn't open within 20 s. mcpwarp is trying again." (`ProcessState::Restarting.message`), and after the cap "Couldn't start" with "Its web address never opened, so mcpwarp stopped trying. …" (no exit code: mcpwarp stopped it, so its signal says nothing). |
+| Readiness | Every 100 ms, in this order: a TCP connect to `<port>` (`127.0.0.1`, then `[::1]` for servers that bind `localhost` and get only IPv6); then, for the test step, the port hint; then a port its output announces. `PORT` comes first: it is the one mcpwarp knows is free. Announced means a line with a serving sign (`listening`, `running on`, `started on`, `available at`, `server running`) and a port (`announced_port`, stricter than `http_chatter`: lines about connecting to something never count). Ports that were already listening before the launch (a hint, or a port the child chose itself last time) are ignored. The whole wait is bounded by `RestartPolicy::ready_timeout`, 25 s like `HELLO_TIMEOUT`. |
+| Not listening in time | Logged ("Nothing listened on port N within 25 s"), child stopped (`Outcome::NotReady`). Always a quick exit for the backoff and the crash-loop cap. The row reads "Restarting in N s" with "Its web address didn't open within 25 s. mcpwarp is trying again." (`ProcessState::Restarting.message`), and after the cap "Couldn't start" with "Its web address never opened, so mcpwarp stopped trying. …" (no exit code: mcpwarp stopped it, so its signal says nothing). |
 | Path | The first start runs the same discovery `server_discover_http` uses: `probe::discover_with` over `probe::DISCOVERY_PATHS` (`/mcp`, then `/`) with a loopback client; a user path is probed as is. Later starts probe the path found before once, and fall back to discovery if it doesn't answer. |
 | No MCP endpoint | Child stopped, `Crashed{gave_up: true, message}`: "Nothing on port N answered like an MCP server (mcpwarp tried /mcp, /). The logs may say why." Parked until "Try again" or a config change. The row reads "Couldn't start" with that line. A web page answering 200 at `/` is no MCP endpoint. |
 | Running | `Running`, and the route up, after every start once it listens and the path answers (not after the 1 s timer the stdio children use). |
@@ -1588,7 +1588,7 @@ A cancel ends any of these at once.
 |---|---|
 | `ok{…, transport}` | Works. `transport` is what to save: `{mode:"stdio"}` for a stdio test; for a web server `{mode:"http", path:<found>, port}` with `port` only if the user fixed it or the program listened somewhere other than its `PORT` (it ignores `PORT`, so its own port is kept). |
 | `port_in_use{port}` | The fixed port is another program's; nothing was started. |
-| `not_listening{port, log_tail}` | Nothing listened within 20 s. |
+| `not_listening{port, log_tail}` | Nothing listened within 25 s. |
 | `no_endpoint{port, tried, log_tail}` | It listens, but no path in `tried` answered `initialize`. |
 | `exited`, `not_mcp`, `timeout`, `cancelled` | As for stdio. |
 
@@ -1602,7 +1602,7 @@ so in plain words and offers one primary button:
 |---|---|---|---|
 | looks_like_http | **This one runs as a web server** | "It started, but it opened a web address on port 3000 instead of talking to mcpwarp directly. mcpwarp can run it that way." (no port clause when none was found) + its last words | **Run as web server** (primary; the footer's Add server turns secondary), Add anyway as before |
 | port_in_use | **Port N is taken** | "Another program on this computer is using port N, so mcpwarp didn't start it there. Close that program, or set another port under More options (or leave Port empty) and test again." | More options opens; no Add anyway |
-| not_listening | **Its web address never opened** | "It started, but nothing answered on port N within 20 seconds. If its instructions name a port, set it under More options and test again, or check its instructions (README) for what it needs." | Add anyway; More options opens |
+| not_listening | **Its web address never opened** | "It started, but nothing answered on port N within 25 seconds. If its instructions name a port, set it under More options and test again, or check its instructions (README) for what it needs." | Add anyway; More options opens |
 | no_endpoint | **It started, but didn't answer like an MCP server** | "Something answers on port N, but not at /mcp or /. If its instructions give a different path, set it under More options and test again, or check its instructions (README)." | Add anyway; More options opens |
 
 "Run as web server" switches the form to web server mode (port and path
