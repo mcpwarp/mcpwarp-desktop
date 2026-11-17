@@ -249,7 +249,7 @@ async fn correlation_across_two_sessions_with_clashing_ids() {
 
 #[tokio::test]
 async fn session_rules() {
-    let (b, _task, _) = fake(patient());
+    let (b, _task) = era_fake(FakeEra::DualConcurrent);
     let call = tool(1, "echo", json!({"text":"hi"}));
     let r = b.handle(post(&call, None)).await;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
@@ -460,7 +460,7 @@ async fn server_requests_go_to_the_caller_and_back() {
 
 #[tokio::test]
 async fn cancellation_both_ways() {
-    let (b, _task, _) = fake(holds());
+    let (b, _task) = era_fake_with(FakeEra::DualConcurrent, holds());
     let a = init(&b, "a").await;
     // 2025: notifications/cancelled, with the client's id.
     let mut r = b
@@ -954,7 +954,7 @@ async fn null_ids_and_refused_sse_are_handled() {
 
 #[tokio::test]
 async fn stateless_clients_cannot_cancel_each_others_requests() {
-    let (b, _task, _) = fake(holds());
+    let (b, _task) = era_fake_with(FakeEra::DualConcurrent, holds());
     let a = init(&b, "observer").await;
     let held = b
         .handle(post(&stateless(tool(7, "slow", json!({"ms": 5000}))), None))
@@ -1302,7 +1302,7 @@ async fn matrix_2026_client_on_2026_child_works() {
 #[tokio::test]
 async fn matrix_2026_client_dropping_its_stream_sends_the_child_a_cancellation_for_the_forwarded_id()
  {
-    // Existing tests pin the drop-to-cancel mechanics on the lenient fake;
+    // Existing tests pin the drop-to-cancel mechanics on 2025 children;
     // this pins what a 2026 child receives: the request with its `_meta`
     // intact, and a cancellation naming the id the bridge forwarded (not the
     // client's).
@@ -3085,10 +3085,13 @@ async fn the_bridges_own_probe_is_not_header_checked() {
 
 #[tokio::test]
 async fn a_header_failure_takes_no_slot() {
-    let (b, _task, _) = fake(BridgeConfig {
-        max_in_flight: 1,
-        ..holds()
-    });
+    let (b, _task) = era_fake_with(
+        FakeEra::Modern,
+        BridgeConfig {
+            max_in_flight: 1,
+            ..holds()
+        },
+    );
     let held = b
         .handle(post(&stateless(tool(1, "slow", json!({"ms": 5000}))), None))
         .await;
@@ -3312,17 +3315,22 @@ async fn a_listen_without_sse_is_a_406_and_never_reaches_the_child() {
 
 #[tokio::test]
 async fn a_listen_to_a_child_without_it_is_a_404() {
-    let (b, _task, _) = fake(patient());
-    let w = wire(
-        b.handle(post(&listen(1, json!({"toolsListChanged": true})), None))
-            .await,
-    )
-    .await;
+    let mut t = Scripted::new(patient());
+    let b = t.b.clone();
+    let msg = listen(1, json!({"toolsListChanged": true}));
+    let task = tokio::spawn(async move { b.handle(post(&msg, None)).await });
+    t.answer_probe(&["2026-07-28"]).await;
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "subscriptions/listen");
+    let reply = json!({"jsonrpc":"2.0","id":fwd["id"],
+        "error":{"code":-32601,"message":"no listening here"}});
+    t.write(format!("{reply}\n").as_bytes()).await;
+    let w = wire(task.await.unwrap()).await;
     expect(
         &w,
         StatusCode::NOT_FOUND,
         JSON_TYPE,
-        err(1, -32601, "Method not found"),
+        err(1, -32601, "no listening here"),
     );
 }
 

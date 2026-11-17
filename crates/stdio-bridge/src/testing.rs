@@ -62,13 +62,9 @@ pub struct FakeConfig {
 /// The protocol era a [`FakeServer`] speaks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FakeEra {
-    /// Answers anything, in either style, `server/discover` included;
-    /// ignores `_meta`. What the bridge's own tests want. It also serves both
-    /// eras at once like [`FakeEra::DualConcurrent`], which no SDK does.
-    #[default]
-    Lenient,
     /// 2025-style: nothing but `initialize` and `ping` before `initialize`,
     /// no `server/discover`, no `resultType`.
+    #[default]
     Legacy,
     /// Like `Legacy`, but never answers a request made before `initialize`.
     LegacySilent,
@@ -369,7 +365,7 @@ fn is_modern(ctx: &Ctx, msg: &Value) -> bool {
         FakeEra::Modern => true,
         FakeEra::DualConcurrent => msg["params"]["_meta"][META_VERSION].is_string(),
         FakeEra::DualTs | FakeEra::DualPy => ctx.seen.lock().unwrap().locked == Some(Lock::Modern),
-        FakeEra::Lenient | FakeEra::Legacy | FakeEra::LegacySilent => false,
+        FakeEra::Legacy | FakeEra::LegacySilent => false,
     }
 }
 
@@ -532,7 +528,6 @@ fn refused_by_era(ctx: &Ctx, id: &Value, method: &str, msg: &Value) -> bool {
         true
     };
     match ctx.cfg.era {
-        FakeEra::Lenient => false,
         FakeEra::Legacy | FakeEra::LegacySilent => {
             let answers_unknown = ctx.cfg.era == FakeEra::Legacy && ctx.cfg.pre_init_code.is_none();
             let exempt = matches!(method, "initialize" | "ping")
@@ -652,15 +647,10 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
         "server/discover"
             if matches!(
                 ctx.cfg.era,
-                FakeEra::Lenient
-                    | FakeEra::Modern
-                    | FakeEra::DualConcurrent
-                    | FakeEra::DualTs
-                    | FakeEra::DualPy
+                FakeEra::Modern | FakeEra::DualConcurrent | FakeEra::DualTs | FakeEra::DualPy
             ) =>
         {
-            let both = matches!(ctx.cfg.era, FakeEra::Lenient | FakeEra::DualConcurrent);
-            let supported = if both {
+            let supported = if ctx.cfg.era == FakeEra::DualConcurrent {
                 json!([MODERN, "2025-06-18"])
             } else {
                 json!([MODERN])
