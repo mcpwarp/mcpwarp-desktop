@@ -7,8 +7,15 @@
 //! `notify` (sends `notifications/tools/list_changed`), `log {text}`,
 //! `ping_client` (pings the client), `stats` (what the server has seen),
 //! `exit {code}` (dies mid-request; the bridge must answer for it),
-//! and `fail {code, ms, steps}` (progress if asked, waits, then answers with
-//! that JSON-RPC error; callable but not listed).
+//! `fail {code, ms, steps}` (progress if asked, waits, then answers with
+//! that JSON-RPC error), `touch {uri}` (sends `notifications/resources/updated`
+//! to the open listens subscribed to `uri`) and `unlisten {mode}` (ends every
+//! open listen: `"cancel"` sends `notifications/cancelled` for it, anything
+//! else the graceful result); the last three are callable but not listed, and
+//! `touch`, `unlisten` and the `listens` count in `stats` exist only in the
+//! eras that serve listens.
+//! `notify` from a 2026 request goes only to open listens that asked for tool
+//! changes, tagged with their ids.
 //!
 //! [`serve_http`] puts any handler on a plain loopback HTTP port, for
 //! servers that speak HTTP themselves.
@@ -65,9 +72,11 @@ pub enum FakeEra {
     /// Like `Legacy`, but never answers a request made before `initialize`.
     LegacySilent,
     /// 2026-07-28: `server/discover`, `_meta` on every request, no
-    /// `initialize`, `resultType` on every result. The `sample` and
-    /// `ping_client` tools and `notify_every` still behave as in 2025, which
-    /// a 2026 server must not do.
+    /// `initialize`, `resultType` on every result. Serves
+    /// `subscriptions/listen` (acknowledging only `toolsListChanged` and
+    /// `resourceSubscriptions`) and ends a listen on `notifications/cancelled`.
+    /// The `sample` and `ping_client` tools and `notify_every` still behave as
+    /// in 2025, which a 2026 server must not do.
     Modern,
     /// Both, concurrently: a request is modern when it carries the
     /// protocol version in `_meta`, legacy otherwise.
@@ -77,6 +86,7 @@ pub enum FakeEra {
 const MODERN: &str = "2026-07-28";
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
 
 /// How a run ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,10 +108,18 @@ struct Seen {
     legacy_ready: bool,
 }
 
+/// One open `subscriptions/listen`.
+struct Listen {
+    id: Value,
+    tools: bool,
+    uris: Vec<String>,
+}
+
 struct Ctx {
     out: mpsc::UnboundedSender<Value>,
     seen: Mutex<Seen>,
     calls: Mutex<HashMap<String, AbortHandle>>,
+    listens: Mutex<HashMap<String, Listen>>,
     asks: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     next_ask: Mutex<u64>,
     end: Mutex<Option<oneshot::Sender<i32>>>,
@@ -136,6 +154,7 @@ impl FakeServer {
             out,
             seen: Mutex::default(),
             calls: Mutex::default(),
+            listens: Mutex::default(),
             asks: Mutex::default(),
             next_ask: Mutex::new(0),
             end: Mutex::new(Some(end_tx)),
@@ -307,6 +326,11 @@ fn is_modern(ctx: &Ctx, msg: &Value) -> bool {
     }
 }
 
+/// The eras with `subscriptions/listen`, and the tools that go with it.
+fn serves_listen(ctx: &Ctx) -> bool {
+    matches!(ctx.cfg.era, FakeEra::Modern | FakeEra::Dual)
+}
+
 fn reply_in_era(ctx: &Ctx, msg: &Value, id: &Value, mut result: Value) {
     if is_modern(ctx, msg) && result.is_object() {
         result["resultType"] = json!("complete");
@@ -413,6 +437,7 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
                 if let Some(h) = ctx.calls.lock().unwrap().remove(&rid.to_string()) {
                     h.abort();
                 }
+                ctx.listens.lock().unwrap().remove(&rid.to_string());
                 ctx.seen.lock().unwrap().cancelled.push(rid);
             }
             _ => {}
@@ -481,6 +506,41 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
                                 {"name":"fake-mcp","version":"1.0.0"}}}),
             );
         }
+        "subscriptions/listen" if is_modern(ctx, &msg) => {
+            let filter = &msg["params"]["notifications"];
+            if !filter.is_object() {
+                fail(ctx, &id, -32602, "Missing notifications filter", None);
+                return;
+            }
+            let tools = filter["toolsListChanged"] == true;
+            let uris: Vec<String> = filter["resourceSubscriptions"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut agreed = json!({});
+            if tools {
+                agreed["toolsListChanged"] = json!(true);
+            }
+            if !uris.is_empty() {
+                agreed["resourceSubscriptions"] = json!(uris);
+            }
+            ctx.listens.lock().unwrap().insert(
+                id.to_string(),
+                Listen {
+                    id: id.clone(),
+                    tools,
+                    uris,
+                },
+            );
+            let _ = ctx.out.send(json!({"jsonrpc":"2.0",
+                "method":"notifications/subscriptions/acknowledged",
+                "params":{"_meta":{META_SUBSCRIPTION:id},"notifications":agreed}}));
+        }
         "tools/list" => {
             let n = ctx.cfg.tools.max(NAMED.len());
             let tools: Vec<Value> = (0..n)
@@ -529,6 +589,21 @@ async fn ask(ctx: &Ctx, method: &str, params: Value) -> Value {
     rx.await.unwrap_or(Value::Null)
 }
 
+/// Sends `method` to every open listen `wants`, tagged with its id; how many got it.
+fn publish(ctx: &Ctx, method: &str, params: &Value, wants: impl Fn(&Listen) -> bool) -> usize {
+    let listens = ctx.listens.lock().unwrap();
+    let mut n = 0;
+    for l in listens.values().filter(|l| wants(l)) {
+        let mut p = params.clone();
+        p["_meta"] = json!({META_SUBSCRIPTION: l.id});
+        let _ = ctx
+            .out
+            .send(json!({"jsonrpc":"2.0","method":method,"params":p}));
+        n += 1;
+    }
+    n
+}
+
 async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
     let reply = |ctx: &Ctx, id: &Value, result: Value| reply_in_era(ctx, msg, id, result);
     let args = &msg["params"]["arguments"];
@@ -575,10 +650,47 @@ async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
             reply(ctx, id, text("x".repeat(n)));
         }
         "notify" => {
-            let _ = ctx
-                .out
-                .send(json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}));
+            if is_modern(ctx, msg) {
+                publish(ctx, "notifications/tools/list_changed", &json!({}), |l| {
+                    l.tools
+                });
+            } else {
+                let _ = ctx
+                    .out
+                    .send(json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}));
+            }
             reply(ctx, id, text("notified"));
+        }
+        "touch" if serves_listen(ctx) => {
+            let uri = args["uri"].as_str().unwrap_or("");
+            let n = publish(
+                ctx,
+                "notifications/resources/updated",
+                &json!({"uri": uri}),
+                |l| l.uris.iter().any(|u| u == uri),
+            );
+            reply(ctx, id, text(format!("touched {n}")));
+        }
+        "unlisten" if serves_listen(ctx) => {
+            let cancel = args["mode"] == "cancel";
+            let ended: Vec<Listen> = ctx
+                .listens
+                .lock()
+                .unwrap()
+                .drain()
+                .map(|(_, l)| l)
+                .collect();
+            for l in &ended {
+                let msg = if cancel {
+                    json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                        "params":{"requestId":l.id}})
+                } else {
+                    json!({"jsonrpc":"2.0","id":l.id,
+                        "result":{"resultType":"complete","_meta":{META_SUBSCRIPTION:l.id}}})
+                };
+                let _ = ctx.out.send(msg);
+            }
+            reply(ctx, id, text(format!("ended {}", ended.len())));
         }
         "log" => {
             let _ = ctx
@@ -588,11 +700,15 @@ async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
             reply(ctx, id, text("logged"));
         }
         "stats" => {
+            let listens = ctx.listens.lock().unwrap().len();
             let s = ctx.seen.lock().unwrap();
-            let v = json!({"initialize":s.initialize,"initialized":s.initialized,
+            let mut v = json!({"initialize":s.initialize,"initialized":s.initialized,
                 "cancelled":s.cancelled,"requests":s.requests,"discover":s.discover,
                 "client_info":s.client_info});
             drop(s);
+            if serves_listen(ctx) {
+                v["listens"] = json!(listens);
+            }
             reply(
                 ctx,
                 id,

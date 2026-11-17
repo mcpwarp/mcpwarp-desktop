@@ -39,11 +39,13 @@ pub struct BridgeConfig {
     pub max_body: usize,
     /// Longest stdout line read from the child; longer ones are dropped.
     pub max_line: usize,
-    /// Requests forwarded and not yet answered (503 beyond).
+    /// Requests forwarded and not yet answered, listens apart (503 beyond).
     pub max_in_flight: usize,
+    /// Open `subscriptions/listen` streams (503 beyond).
+    pub max_listens: usize,
     /// Bytes queued for one POST stream before it is closed.
     pub post_budget: usize,
-    /// Bytes queued for one GET stream before it is closed.
+    /// Bytes queued for one GET or listen stream before it is closed.
     pub get_budget: usize,
     /// A session with no request and no GET stream for this long is gone.
     pub session_idle: Duration,
@@ -68,6 +70,7 @@ impl Default for BridgeConfig {
             max_body: 16 * 1024 * 1024,
             max_line: 16 * 1024 * 1024,
             max_in_flight: 256,
+            max_listens: 64,
             post_budget: 8 * 1024 * 1024,
             get_budget: 1024 * 1024,
             session_idle: Duration::from_secs(30 * 60),

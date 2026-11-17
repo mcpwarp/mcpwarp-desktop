@@ -2987,3 +2987,804 @@ async fn a_probe_waiter_accepts_the_result_of_a_later_probe() {
     answer_echo(&mut t).await;
     assert_eq!(text(&last(task.await.unwrap()).await), "x");
 }
+
+// `subscriptions/listen` (2026-07-28).
+
+fn listen(id: impl Into<Value>, filter: Value) -> Value {
+    stateless(rpc(
+        id,
+        "subscriptions/listen",
+        json!({"notifications": filter}),
+    ))
+}
+
+#[tokio::test]
+async fn a_listen_to_a_legacy_child_gets_the_400() {
+    let (b, _task) = era_fake(FakeEra::Legacy);
+    let (sse, json) = both_forms(&b, &listen(1, json!({"toolsListChanged": true})), None).await;
+    expect(&sse, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+    expect(&json, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+    let sid = init(&b, "a").await;
+    let s = stats(&b, &sid).await;
+    assert_eq!(s["discover"], 1);
+    // The probe, `initialize` and this call: the listens never arrived.
+    assert_eq!(s["requests"], 3);
+}
+
+#[tokio::test]
+async fn a_listen_without_sse_is_a_406_and_never_reaches_the_child() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    let msg = listen(1, json!({"toolsListChanged": true}));
+    let w = wire(b.handle(post_json(&msg, None)).await).await;
+    expect(
+        &w,
+        StatusCode::NOT_ACCEPTABLE,
+        JSON_TYPE,
+        err(1, -32600, LISTEN_NEEDS_SSE),
+    );
+    let s = modern_stats(&b).await;
+    // The probe and the stats call.
+    assert_eq!(s["requests"], 2);
+    assert_eq!(s["listens"], 0);
+}
+
+#[tokio::test]
+async fn a_listen_to_a_child_without_it_is_a_404() {
+    let (b, _task, _) = fake(patient());
+    let w = wire(
+        b.handle(post(&listen(1, json!({"toolsListChanged": true})), None))
+            .await,
+    )
+    .await;
+    expect(
+        &w,
+        StatusCode::NOT_FOUND,
+        JSON_TYPE,
+        err(1, -32601, "Method not found"),
+    );
+}
+
+#[tokio::test]
+async fn a_listen_waits_behind_the_probe_and_counts_only_once_forwarded() {
+    let mut t = Scripted::new(BridgeConfig {
+        max_listens: 1,
+        ..patient()
+    });
+    let mut tasks = Vec::new();
+    for uri in ["file:///a", "file:///b"] {
+        let b = t.b.clone();
+        let msg = listen(uri, json!({"resourceSubscriptions": [uri]}));
+        tasks.push((
+            uri,
+            tokio::spawn(async move { b.handle(post(&msg, None)).await }),
+        ));
+    }
+    let probe = t.read().await;
+    assert_eq!(probe["method"], "server/discover");
+    let more = tokio::time::timeout(SILENCE, t.from_bridge.next_line()).await;
+    assert!(more.is_err(), "only the probe is written: {more:?}");
+    // Two listens wait, and neither holds a slot of the one `max_listens` has.
+    assert_eq!(t.b.state().open_listens(), 0);
+    assert_eq!(t.b.pending_len(), 0);
+
+    let reply = json!({"jsonrpc":"2.0","id":probe["id"],
+        "result":{"supportedVersions":["2026-07-28"],"capabilities":{}}});
+    t.write(format!("{reply}\n").as_bytes()).await;
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "subscriptions/listen");
+    assert_eq!(t.b.state().open_listens(), 1);
+    // The other found the one slot taken.
+    let won = fwd["params"]["notifications"]["resourceSubscriptions"][0]
+        .as_str()
+        .unwrap();
+    let (lost, winner): (Vec<_>, Vec<_>) = tasks.into_iter().partition(|(uri, _)| *uri != won);
+    let r = tokio::time::timeout(Duration::from_secs(5), lost.into_iter().next().unwrap().1)
+        .await
+        .expect("a refusal within 5 s")
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"Too many subscriptions.\n");
+    assert_eq!(t.b.state().open_listens(), 1);
+    winner.into_iter().for_each(|(_, h)| h.abort());
+}
+
+/// Opens a listen and takes its acknowledgement, checking the tag.
+async fn open_listen(b: &Bridge, id: impl Into<Value>, filter: Value) -> (Response<Body>, Value) {
+    let id = id.into();
+    let mut r = b.handle(post(&listen(id.clone(), filter), None)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()[header::CONTENT_TYPE], SSE);
+    let ack = next(r.body_mut()).await.expect("an acknowledgement");
+    assert_eq!(ack["method"], "notifications/subscriptions/acknowledged");
+    assert_eq!(ack["params"]["_meta"][META_SUBSCRIPTION], id);
+    (r, ack)
+}
+
+/// `true` if nothing but pings arrives for `d` and the stream stays open.
+async fn quiet(body: &mut Body, d: Duration) -> bool {
+    tokio::time::timeout(d, next(body)).await.is_err()
+}
+
+fn tagged(method: &str, sub: &Value, mut params: Value) -> Value {
+    params["_meta"] = json!({META_SUBSCRIPTION: sub});
+    json!({"jsonrpc":"2.0","method":method,"params":params})
+}
+
+/// Returns once the bridge has handled everything the child wrote before.
+async fn barrier(t: &mut Scripted) {
+    t.write(b"{\"jsonrpc\":\"2.0\",\"id\":\"barrier\",\"method\":\"ping\"}\n")
+        .await;
+    assert_eq!(t.read().await["id"], "barrier");
+}
+
+/// A scripted child that has taken a listen and acknowledged it; the
+/// client's response, the listen as the child saw it, and the child's ack.
+async fn scripted_listen(
+    t: &mut Scripted,
+    id: impl Into<Value>,
+    filter: Value,
+) -> (Response<Body>, Value) {
+    let b = t.b.clone();
+    let msg = listen(id, filter);
+    let task = tokio::spawn(async move { b.handle(post(&msg, None)).await });
+    t.answer_probe(&["2026-07-28"]).await;
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "subscriptions/listen");
+    let ack = tagged(
+        "notifications/subscriptions/acknowledged",
+        &fwd["id"],
+        json!({"notifications": {}}),
+    );
+    t.write(format!("{ack}\n").as_bytes()).await;
+    (task.await.unwrap(), fwd)
+}
+
+#[tokio::test]
+async fn listen_delivers_the_ack_and_notifications_tagged_with_the_clients_id() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    let filter = json!({"toolsListChanged": true, "promptsListChanged": true});
+    let (mut l, ack) = open_listen(&b, "sub-a", filter).await;
+    assert_eq!(
+        ack["params"]["notifications"],
+        json!({"toolsListChanged": true})
+    );
+    let notify = stateless(tool(2, "notify", json!({})));
+    last(b.handle(post(&notify, None)).await).await;
+    let n = next(l.body_mut()).await.unwrap();
+    assert_eq!(n["method"], "notifications/tools/list_changed");
+    assert_eq!(n["params"]["_meta"][META_SUBSCRIPTION], "sub-a");
+    assert!(quiet(l.body_mut(), SILENCE).await);
+}
+
+#[tokio::test]
+async fn listen_ids_are_rewritten_both_ways() {
+    let mut t = Scripted::new(patient());
+    let b = t.b.clone();
+    let filter = json!({"resourceSubscriptions": ["file:///x"]});
+    let msg = listen("L", filter.clone());
+    let task = tokio::spawn(async move { b.handle(post(&msg, None)).await });
+    t.answer_probe(&["2026-07-28"]).await;
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "subscriptions/listen");
+    let sub = fwd["id"].clone();
+    assert!(sub.is_u64());
+    assert_eq!(fwd["params"]["notifications"], filter);
+    assert_eq!(fwd["params"]["_meta"][META_VERSION], "2026-07-28");
+
+    let ack = tagged(
+        "notifications/subscriptions/acknowledged",
+        &sub,
+        json!({"notifications": filter}),
+    );
+    t.write(format!("{ack}\n").as_bytes()).await;
+    let mut r = task.await.unwrap();
+    let ack = next(r.body_mut()).await.unwrap();
+    assert_eq!(ack["params"]["_meta"][META_SUBSCRIPTION], "L");
+    assert_eq!(ack["params"]["notifications"], filter);
+
+    let n = tagged(
+        "notifications/resources/updated",
+        &sub,
+        json!({"uri": "file:///x"}),
+    );
+    t.write(format!("{n}\n").as_bytes()).await;
+    let n = next(r.body_mut()).await.unwrap();
+    assert_eq!(n["params"]["_meta"][META_SUBSCRIPTION], "L");
+    assert_eq!(n["params"]["uri"], "file:///x");
+
+    let end = json!({"jsonrpc":"2.0","id":sub,
+        "result":{"resultType":"complete","_meta":{META_SUBSCRIPTION: sub}}});
+    t.write(format!("{end}\n").as_bytes()).await;
+    let end = next(r.body_mut()).await.unwrap();
+    assert_eq!(end["id"], "L");
+    assert_eq!(end["result"]["resultType"], "complete");
+    assert_eq!(end["result"]["_meta"][META_SUBSCRIPTION], "L");
+    assert!(next(r.body_mut()).await.is_none());
+    assert_eq!(t.b.pending_len(), 0);
+}
+
+#[tokio::test]
+async fn two_listeners_are_isolated_even_with_the_same_id() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    let (mut a, _) = open_listen(&b, 1, json!({"toolsListChanged": true})).await;
+    let (mut c, ack) = open_listen(&b, 1, json!({"resourceSubscriptions": ["file:///x"]})).await;
+    assert_eq!(
+        ack["params"]["notifications"],
+        json!({"resourceSubscriptions": ["file:///x"]})
+    );
+    let notify = stateless(tool(2, "notify", json!({})));
+    last(b.handle(post(&notify, None)).await).await;
+    let n = next(a.body_mut()).await.unwrap();
+    assert_eq!(n["method"], "notifications/tools/list_changed");
+    assert_eq!(n["params"]["_meta"][META_SUBSCRIPTION], 1);
+    assert!(quiet(c.body_mut(), SILENCE).await);
+
+    let touch = stateless(tool(3, "touch", json!({"uri": "file:///x"})));
+    assert_eq!(
+        text(&last(b.handle(post(&touch, None)).await).await),
+        "touched 1"
+    );
+    let n = next(c.body_mut()).await.unwrap();
+    assert_eq!(n["method"], "notifications/resources/updated");
+    assert_eq!(n["params"]["_meta"][META_SUBSCRIPTION], 1);
+    assert_eq!(n["params"]["uri"], "file:///x");
+    assert!(quiet(a.body_mut(), SILENCE).await);
+}
+
+#[tokio::test]
+async fn closing_a_listen_cancels_it_at_the_child_and_frees_its_entry() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    let (l, _) = open_listen(&b, 1, json!({"toolsListChanged": true})).await;
+    assert_eq!(modern_stats(&b).await["listens"], 1);
+    drop(l);
+    let mut s = Value::Null;
+    for _ in 0..50 {
+        s = modern_stats(&b).await;
+        if s["cancelled"].as_array().is_some_and(|c| c.len() == 1) && s["listens"] == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(s["cancelled"].as_array().unwrap().len(), 1, "{s}");
+    assert_eq!(s["listens"], 0);
+    assert_eq!(b.pending_len(), 0);
+}
+
+#[tokio::test]
+async fn closing_a_listen_sends_the_child_a_cancellation_for_the_forwarded_id() {
+    let mut t = Scripted::new(patient());
+    let (r, fwd) = scripted_listen(&mut t, "L", json!({"toolsListChanged": true})).await;
+    drop(r);
+    let cancel = t.read().await;
+    assert_eq!(cancel["method"], "notifications/cancelled");
+    assert_eq!(cancel["params"]["requestId"], fwd["id"]);
+    assert!(cancel["params"]["reason"].is_string());
+    assert!(cancel.get("id").is_none());
+    assert_eq!(t.b.pending_len(), 0);
+
+    // Late traffic for it is dropped.
+    let late = tagged("notifications/tools/list_changed", &fwd["id"], json!({}));
+    t.write(format!("{late}\n").as_bytes()).await;
+    let end = json!({"jsonrpc":"2.0","id":fwd["id"],"result":{"resultType":"complete"}});
+    t.write(format!("{end}\n").as_bytes()).await;
+    barrier(&mut t).await;
+    assert_eq!(t.b.pending_len(), 0);
+}
+
+#[tokio::test]
+async fn get_streams_and_listens_on_a_dual_child_each_get_only_their_own() {
+    let (b, _task) = era_fake(FakeEra::Dual);
+    let sid = init(&b, "a").await;
+    let mut g = b.handle(req(Method::GET, None, Some(&sid), BOTH)).await;
+    let (mut l, _) = open_listen(&b, 9, json!({"toolsListChanged": true})).await;
+
+    last(
+        b.handle(post(&tool(2, "notify", json!({})), Some(&sid)))
+            .await,
+    )
+    .await;
+    let n = next(g.body_mut()).await.unwrap();
+    assert_eq!(n["method"], "notifications/tools/list_changed");
+    assert!(n.pointer("/params/_meta").is_none());
+    assert!(quiet(l.body_mut(), SILENCE).await);
+
+    last(
+        b.handle(post(&stateless(tool(3, "notify", json!({}))), None))
+            .await,
+    )
+    .await;
+    let n = next(l.body_mut()).await.unwrap();
+    assert_eq!(n["method"], "notifications/tools/list_changed");
+    assert_eq!(n["params"]["_meta"][META_SUBSCRIPTION], 9);
+    assert!(quiet(g.body_mut(), SILENCE).await);
+
+    last(
+        b.handle(post(&tool(4, "log", json!({"text": "x"})), Some(&sid)))
+            .await,
+    )
+    .await;
+    let n = next(g.body_mut()).await.unwrap();
+    assert_eq!(n["method"], "notifications/message");
+    assert!(quiet(l.body_mut(), SILENCE).await);
+}
+
+#[tokio::test]
+async fn a_slow_listener_is_cut_and_cancelled_at_the_child() {
+    let mut t = Scripted::new(BridgeConfig {
+        get_budget: 4096,
+        ..patient()
+    });
+    let (mut r, fwd) = scripted_listen(&mut t, "L", json!({"toolsListChanged": true})).await;
+    let sub = fwd["id"].clone();
+    // Not read until the stream is cut.
+    for _ in 0..10 {
+        let n = tagged(
+            "notifications/tools/list_changed",
+            &sub,
+            json!({"pad": "p".repeat(1000)}),
+        );
+        t.write(format!("{n}\n").as_bytes()).await;
+    }
+    let cancel = t.read().await;
+    assert_eq!(cancel["method"], "notifications/cancelled");
+    assert_eq!(cancel["params"]["requestId"], sub);
+    assert_eq!(t.b.pending_len(), 0);
+    let mut got = Vec::new();
+    while let Some(m) = next(r.body_mut()).await {
+        got.push(m);
+    }
+    assert!((2..=10).contains(&got.len()), "{} messages", got.len());
+    assert!(got.iter().all(|m| m.get("id").is_none()));
+}
+
+#[tokio::test]
+async fn a_listen_stream_outlives_the_head_hold() {
+    let mut t = Scripted::new(BridgeConfig {
+        head_hold: Duration::from_millis(200),
+        ping_interval: Duration::from_millis(100),
+        ..patient()
+    });
+    let b = t.b.clone();
+    let msg = listen("L", json!({"toolsListChanged": true}));
+    let task = tokio::spawn(async move { b.handle(post(&msg, None)).await });
+    t.answer_probe(&["2026-07-28"]).await;
+    let fwd = t.read().await;
+    let mut r = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("a head within 5 s")
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()[header::CONTENT_TYPE], SSE);
+    let frame = tokio::time::timeout(Duration::from_secs(5), r.body_mut().frame())
+        .await
+        .expect("a frame within 5 s")
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert!(frame.starts_with(b":"), "{frame:?}");
+
+    let sub = fwd["id"].clone();
+    let ack = tagged(
+        "notifications/subscriptions/acknowledged",
+        &sub,
+        json!({"notifications": {}}),
+    );
+    t.write(format!("{ack}\n").as_bytes()).await;
+    let ack = next(r.body_mut()).await.unwrap();
+    assert_eq!(ack["params"]["_meta"][META_SUBSCRIPTION], "L");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let n = tagged("notifications/tools/list_changed", &sub, json!({}));
+    t.write(format!("{n}\n").as_bytes()).await;
+    let n = next(r.body_mut()).await.unwrap();
+    assert_eq!(n["params"]["_meta"][META_SUBSCRIPTION], "L");
+    assert_eq!(t.b.pending_len(), 1);
+}
+
+#[tokio::test]
+async fn tagged_notifications_never_reach_get_streams() {
+    let (mut t, sid) = scripted_session(patient()).await;
+    let mut g = t.b.handle(req(Method::GET, None, Some(&sid), BOTH)).await;
+    for sub in [json!(999), json!("x")] {
+        let n = tagged("notifications/tools/list_changed", &sub, json!({}));
+        t.write(format!("{n}\n").as_bytes()).await;
+    }
+    t.write(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n")
+        .await;
+    let n = next(g.body_mut()).await.unwrap();
+    assert_eq!(n["method"], "notifications/tools/list_changed");
+    assert!(n.pointer("/params/_meta").is_none());
+    assert!(quiet(g.body_mut(), SILENCE).await);
+}
+
+#[tokio::test]
+async fn child_exit_ends_listens_without_an_error() {
+    let (b, task) = era_fake(FakeEra::Modern);
+    let (mut l, _) = open_listen(&b, 1, json!({"toolsListChanged": true})).await;
+    let exit = stateless(tool(2, "exit", json!({"code": 3})));
+    let r = last(b.handle(post(&exit, None)).await).await;
+    assert_eq!(r["error"]["message"], STOPPED);
+    assert!(next(l.body_mut()).await.is_none());
+    assert_eq!(task.await.unwrap(), FakeEnd::Exit(3));
+}
+
+#[tokio::test]
+async fn the_childs_graceful_end_reaches_the_client_with_its_ids() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    let (mut l, _) = open_listen(&b, "s", json!({"toolsListChanged": true})).await;
+    let end = stateless(tool(2, "unlisten", json!({"mode": "result"})));
+    last(b.handle(post(&end, None)).await).await;
+    let m = next(l.body_mut()).await.unwrap();
+    assert_eq!(m["id"], "s");
+    assert_eq!(m["result"]["resultType"], "complete");
+    assert_eq!(m["result"]["_meta"][META_SUBSCRIPTION], "s");
+    assert!(next(l.body_mut()).await.is_none());
+    // Only dropping the body could make the bridge cancel it.
+    drop(l);
+    let s = modern_stats(&b).await;
+    assert_eq!(s["listens"], 0);
+    assert_eq!(s["cancelled"], json!([]));
+    assert_eq!(b.pending_len(), 0);
+}
+
+#[tokio::test]
+async fn a_child_cancelling_a_listen_ends_the_stream() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    let (mut l, _) = open_listen(&b, 1, json!({"toolsListChanged": true})).await;
+    let end = stateless(tool(2, "unlisten", json!({"mode": "cancel"})));
+    last(b.handle(post(&end, None)).await).await;
+    assert!(next(l.body_mut()).await.is_none());
+    drop(l);
+    let s = modern_stats(&b).await;
+    assert_eq!(s["cancelled"], json!([]));
+    assert_eq!(b.pending_len(), 0);
+}
+
+#[tokio::test]
+async fn listens_have_their_own_cap_and_leave_requests_room() {
+    let (b, _task) = era_fake_with(
+        FakeEra::Modern,
+        BridgeConfig {
+            max_in_flight: 1,
+            max_listens: 1,
+            ..patient()
+        },
+    );
+    let tools = json!({"toolsListChanged": true});
+    let (first, _) = open_listen(&b, 1, tools.clone()).await;
+    assert_eq!(modern_list(&b, 2).await["id"], 2);
+    let r = b.handle(post(&listen(3, tools.clone()), None)).await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"Too many subscriptions.\n");
+    drop(first);
+    for _ in 0..50 {
+        if b.pending_len() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(b.pending_len(), 0);
+    open_listen(&b, 3, tools).await;
+}
+
+#[tokio::test]
+async fn a_listen_to_a_slow_booting_child_gets_its_head_once_it_acknowledges() {
+    let cfg = BridgeConfig {
+        probe_timeout: Duration::from_secs(10),
+        head_hold: Duration::from_secs(1),
+        ..patient()
+    };
+    let bound = cfg.probe_timeout + cfg.head_hold;
+    let boot = Duration::from_millis(150);
+    let (b, _task) = era_bridge_with(
+        FakeConfig {
+            era: FakeEra::Modern,
+            boot: Some(boot),
+            ..FakeConfig::default()
+        },
+        cfg,
+    );
+    let start = Instant::now();
+    let (l, ack) = open_listen(&b, 1, json!({"toolsListChanged": true})).await;
+    let took = start.elapsed();
+    assert!(
+        took >= boot,
+        "the head went out before the child booted: {took:?}"
+    );
+    assert!(
+        took < bound,
+        "{took:?} is past the probe timeout and the hold"
+    );
+    assert_eq!(
+        ack["params"]["notifications"],
+        json!({"toolsListChanged": true})
+    );
+    drop(l);
+}
+
+#[tokio::test]
+async fn a_listen_the_child_never_acknowledges_still_gets_its_head_at_the_hold() {
+    let hold = Duration::from_millis(300);
+    let mut t = Scripted::new(BridgeConfig {
+        head_hold: hold,
+        ..patient()
+    });
+    let b = t.b.clone();
+    let msg = listen(1, json!({"toolsListChanged": true}));
+    let start = Instant::now();
+    let task = tokio::spawn(async move { b.handle(post(&msg, None)).await });
+    t.answer_probe(&["2026-07-28"]).await;
+    assert_eq!(t.read().await["method"], "subscriptions/listen");
+    let r = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("a head within 5 s")
+        .unwrap();
+    let took = start.elapsed();
+    assert!(took >= hold, "{took:?}");
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()[header::CONTENT_TYPE], SSE);
+    assert_eq!(t.b.pending_len(), 1);
+}
+
+/// What the child sends to end listen `sub`: its cancel and its result.
+fn ending(sub: &Value) -> (Value, Value) {
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":sub}});
+    let result = json!({"jsonrpc":"2.0","id":sub,
+        "result":{"resultType":"complete","_meta":{META_SUBSCRIPTION: sub}}});
+    (cancel, result)
+}
+
+/// Nothing more reaches the child for `SILENCE`.
+async fn child_hears_nothing(t: &mut Scripted) {
+    let more = tokio::time::timeout(SILENCE, t.from_bridge.next_line()).await;
+    assert!(more.is_err(), "the bridge wrote: {more:?}");
+}
+
+#[tokio::test]
+async fn bridge_ids_start_far_above_a_childs_own_ids() {
+    let mut t = Scripted::new(patient());
+    let (_r, fwd) = scripted_listen(&mut t, "L", json!({"toolsListChanged": true})).await;
+    let id = fwd["id"].as_u64().unwrap();
+    assert!(id > 1 << 30 && id <= i32::MAX as u64, "{id}");
+}
+
+#[tokio::test]
+async fn a_childs_cancel_naming_a_child_request_wins_over_a_listen_with_that_id() {
+    let (mut t, sid) = scripted_session(patient()).await;
+    let mut g = t.b.handle(req(Method::GET, None, Some(&sid), BOTH)).await;
+    let (mut l, fwd) = scripted_listen(&mut t, "L", json!({"toolsListChanged": true})).await;
+    let n = fwd["id"].clone();
+    next(l.body_mut()).await.unwrap();
+    // The contrived case: the child numbers its own request like the listen.
+    let ask = json!({"jsonrpc":"2.0","id":n,"method":"sampling/createMessage","params":{}});
+    t.write(format!("{ask}\n").as_bytes()).await;
+    let got = next(g.body_mut()).await.unwrap();
+    assert_eq!(got["method"], "sampling/createMessage");
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":n}});
+    t.write(format!("{cancel}\n").as_bytes()).await;
+    let c = next(g.body_mut()).await.unwrap();
+    assert_eq!(c["method"], "notifications/cancelled");
+    assert_eq!(c["params"]["requestId"], got["id"]);
+    let note = tagged("notifications/tools/list_changed", &n, json!({}));
+    t.write(format!("{note}\n").as_bytes()).await;
+    let m = next(l.body_mut()).await.unwrap();
+    assert_eq!(m["params"]["_meta"][META_SUBSCRIPTION], "L");
+    // The child request is gone, so the same cancel now names the listen.
+    t.write(format!("{cancel}\n").as_bytes()).await;
+    assert!(next(l.body_mut()).await.is_none());
+}
+
+#[tokio::test]
+async fn a_late_child_cancel_naming_a_small_id_does_not_close_a_listen() {
+    let (mut t, sid) = scripted_session(patient()).await;
+    let mut g = t.b.handle(req(Method::GET, None, Some(&sid), BOTH)).await;
+    let ask = json!({"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{}});
+    t.write(format!("{ask}\n").as_bytes()).await;
+    assert_eq!(
+        next(g.body_mut()).await.unwrap()["method"],
+        "sampling/createMessage"
+    );
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+    t.write(format!("{cancel}\n").as_bytes()).await;
+    assert_eq!(
+        next(g.body_mut()).await.unwrap()["method"],
+        "notifications/cancelled"
+    );
+    let (mut l, fwd) = scripted_listen(&mut t, "L", json!({"toolsListChanged": true})).await;
+    next(l.body_mut()).await.unwrap();
+    // The same cancel again, late, for a request that is long answered.
+    t.write(format!("{cancel}\n").as_bytes()).await;
+    barrier(&mut t).await;
+    assert_eq!(t.b.state().open_listens(), 1);
+    let note = tagged("notifications/tools/list_changed", &fwd["id"], json!({}));
+    t.write(format!("{note}\n").as_bytes()).await;
+    let m = next(l.body_mut()).await.unwrap();
+    assert_eq!(m["params"]["_meta"][META_SUBSCRIPTION], "L");
+}
+
+#[tokio::test]
+async fn a_tag_naming_a_plain_request_is_dropped() {
+    let mut t = Scripted::new(patient());
+    let b = t.b.clone();
+    let call = stateless(tool(5, "echo", json!({})));
+    let task = tokio::spawn(async move { b.handle(post(&call, None)).await });
+    t.answer_probe(&["2026-07-28"]).await;
+    let fwd = t.read().await;
+    let n = tagged("notifications/tools/list_changed", &fwd["id"], json!({}));
+    t.write(format!("{n}\n").as_bytes()).await;
+    barrier(&mut t).await;
+    assert_eq!(t.b.pending_len(), 1);
+    let reply =
+        json!({"jsonrpc":"2.0","id":fwd["id"],"result":{"resultType":"complete","content":[]}});
+    t.write(format!("{reply}\n").as_bytes()).await;
+    let mut r = task.await.unwrap();
+    let first = next(r.body_mut()).await.unwrap();
+    assert_eq!(first["id"], 5, "{first}");
+    assert!(next(r.body_mut()).await.is_none());
+}
+
+#[tokio::test]
+async fn no_cancel_goes_back_after_the_child_ended_a_listen_and_the_client_drops() {
+    let mut t = Scripted::new(patient());
+    let (mut r, fwd) = scripted_listen(&mut t, "L", json!({"toolsListChanged": true})).await;
+    next(r.body_mut()).await.unwrap();
+    t.write(format!("{}\n", ending(&fwd["id"]).0).as_bytes())
+        .await;
+    assert!(next(r.body_mut()).await.is_none());
+    drop(r);
+    barrier(&mut t).await;
+    child_hears_nothing(&mut t).await;
+    assert_eq!(t.b.pending_len(), 0);
+}
+
+#[tokio::test]
+async fn a_result_then_a_cancel_from_the_child_keeps_the_graceful_result() {
+    let mut t = Scripted::new(patient());
+    let (mut r, fwd) = scripted_listen(&mut t, "L", json!({"toolsListChanged": true})).await;
+    next(r.body_mut()).await.unwrap();
+    let (cancel, result) = ending(&fwd["id"]);
+    t.write(format!("{result}\n{cancel}\n").as_bytes()).await;
+    let m = next(r.body_mut()).await.unwrap();
+    assert_eq!(m["id"], "L");
+    assert_eq!(m["result"]["_meta"][META_SUBSCRIPTION], "L");
+    assert!(next(r.body_mut()).await.is_none());
+    drop(r);
+    barrier(&mut t).await;
+    child_hears_nothing(&mut t).await;
+}
+
+#[tokio::test]
+async fn a_cancel_before_the_result_ends_the_stream_without_it() {
+    let mut t = Scripted::new(patient());
+    let (mut r, fwd) = scripted_listen(&mut t, "L", json!({"toolsListChanged": true})).await;
+    next(r.body_mut()).await.unwrap();
+    let (cancel, result) = ending(&fwd["id"]);
+    t.write(format!("{cancel}\n{result}\n").as_bytes()).await;
+    assert!(next(r.body_mut()).await.is_none());
+    barrier(&mut t).await;
+    assert_eq!(t.b.pending_len(), 0);
+}
+
+#[tokio::test]
+async fn a_listen_the_child_cancels_while_the_head_is_held_gets_an_empty_200() {
+    let mut t = Scripted::new(patient());
+    let b = t.b.clone();
+    let msg = listen("L", json!({"toolsListChanged": true}));
+    let task = tokio::spawn(async move { b.handle(post(&msg, None)).await });
+    t.answer_probe(&["2026-07-28"]).await;
+    let fwd = t.read().await;
+    t.write(format!("{}\n", ending(&fwd["id"]).0).as_bytes())
+        .await;
+    let mut r = task.await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()[header::CONTENT_TYPE], SSE);
+    assert!(next(r.body_mut()).await.is_none());
+    assert_eq!(t.b.pending_len(), 0);
+}
+
+#[tokio::test]
+async fn numeric_client_ids_come_back_as_the_same_json_numbers() {
+    let mut t = Scripted::new(patient());
+    let (mut r, fwd) = scripted_listen(&mut t, 7, json!({"toolsListChanged": true})).await;
+    let sub = fwd["id"].clone();
+    assert_ne!(sub.as_u64(), Some(7));
+    let ack = next(r.body_mut()).await.unwrap();
+    assert_eq!(ack["params"]["_meta"][META_SUBSCRIPTION], json!(7));
+    assert!(ack["params"]["_meta"][META_SUBSCRIPTION].is_u64());
+
+    let n = tagged("notifications/tools/list_changed", &sub, json!({}));
+    t.write(format!("{n}\n").as_bytes()).await;
+    let n = next(r.body_mut()).await.unwrap();
+    let tag = &n["params"]["_meta"][META_SUBSCRIPTION];
+    assert_eq!((tag, tag.is_u64()), (&json!(7), true));
+
+    let (_, result) = ending(&sub);
+    t.write(format!("{result}\n").as_bytes()).await;
+    let end = next(r.body_mut()).await.unwrap();
+    assert_eq!((&end["id"], end["id"].is_u64()), (&json!(7), true));
+    let tag = &end["result"]["_meta"][META_SUBSCRIPTION];
+    assert_eq!((tag, tag.is_u64()), (&json!(7), true));
+    assert!(next(r.body_mut()).await.is_none());
+}
+
+#[tokio::test]
+async fn a_float_echo_of_the_subscription_id_is_routed_and_rewritten() {
+    let mut t = Scripted::new(patient());
+    let (mut r, fwd) = scripted_listen(&mut t, "L", json!({"toolsListChanged": true})).await;
+    next(r.body_mut()).await.unwrap();
+    let sub = fwd["id"].as_u64().unwrap();
+    let float = json!(sub as f64);
+    assert!(float.is_f64());
+
+    let n = tagged("notifications/tools/list_changed", &float, json!({}));
+    t.write(format!("{n}\n").as_bytes()).await;
+    let n = next(r.body_mut()).await.unwrap();
+    assert_eq!(n["params"]["_meta"][META_SUBSCRIPTION], "L");
+
+    let end = json!({"jsonrpc":"2.0","id":sub,
+        "result":{"resultType":"complete","_meta":{META_SUBSCRIPTION: float}}});
+    t.write(format!("{end}\n").as_bytes()).await;
+    let end = next(r.body_mut()).await.unwrap();
+    assert_eq!(end["id"], "L");
+    assert_eq!(end["result"]["_meta"][META_SUBSCRIPTION], "L");
+}
+
+#[tokio::test]
+async fn string_and_fractional_tags_are_dropped() {
+    let mut t = Scripted::new(patient());
+    let (mut r, fwd) = scripted_listen(&mut t, "L", json!({"toolsListChanged": true})).await;
+    next(r.body_mut()).await.unwrap();
+    let sub = fwd["id"].as_u64().unwrap();
+    for tag in [json!(sub.to_string()), json!(sub as f64 + 0.5)] {
+        let n = tagged("notifications/tools/list_changed", &tag, json!({}));
+        t.write(format!("{n}\n").as_bytes()).await;
+    }
+    barrier(&mut t).await;
+    assert!(quiet(r.body_mut(), SILENCE).await);
+    assert_eq!(t.b.state().open_listens(), 1);
+}
+
+#[tokio::test]
+async fn open_listens_do_not_block_initialize() {
+    let (b, _task) = era_fake_with(
+        FakeEra::Dual,
+        BridgeConfig {
+            max_in_flight: 1,
+            max_listens: 2,
+            ..patient()
+        },
+    );
+    let tools = json!({"toolsListChanged": true});
+    let (_a, _) = open_listen(&b, 1, tools.clone()).await;
+    let (_c, _) = open_listen(&b, 2, tools).await;
+    assert_eq!(b.state().open_listens(), 2);
+    init(&b, "a").await;
+}
+
+#[tokio::test]
+async fn a_2025_session_posting_listen_is_ordinary_traffic() {
+    let (mut t, sid) = scripted_session(patient()).await;
+    let b = t.b.clone();
+    let call = rpc(5, "subscriptions/listen", json!({"notifications": {}}));
+    let task = tokio::spawn(async move { b.handle(post_json(&call, Some(&sid))).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "subscriptions/listen");
+    assert!(fwd["params"].get("_meta").is_none());
+    assert_eq!(t.b.state().open_listens(), 0);
+    assert_eq!(t.b.state().requests_in_flight(), 1);
+    let reply = json!({"jsonrpc":"2.0","id":fwd["id"],
+        "error":{"code":-32601,"message":"Method not found"}});
+    t.write(format!("{reply}\n").as_bytes()).await;
+    let w = wire(task.await.unwrap()).await;
+    expect(
+        &w,
+        StatusCode::OK,
+        JSON_TYPE,
+        err(5, -32601, "Method not found"),
+    );
+}

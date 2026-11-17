@@ -1,8 +1,8 @@
 //! The pipe layer: one stdio MCP server over a byte pair, shared by every
 //! public session. Client ids are replaced with the bridge's own and
 //! restored on the way back; the first `initialize` is forwarded and its
-//! result replayed to later sessions. Only `id`, `method`, progress tokens
-//! and cancellation ids are ever looked at or rewritten.
+//! result replayed to later sessions. Only `id`, `method`, progress tokens,
+//! cancellation ids and subscription ids are ever looked at or rewritten.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,7 +25,16 @@ pub(crate) const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 pub(crate) const SESSION_HEADER: &str = "mcp-session-id";
 const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 const META_INFO: &str = "io.modelcontextprotocol/clientInfo";
+/// Where a 2026 server tags messages for a `subscriptions/listen` with that
+/// request's id.
+const META_SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
 const STOPPED: &str = "The server stopped while handling this request.";
+const LISTEN_NEEDS_SSE: &str = "subscriptions/listen is answered only as an SSE stream; Accept must include text/event-stream.";
+/// Bridge ids start here, far above the small integers a child numbers its
+/// own requests with, so a child's `notifications/cancelled` can be told
+/// from a bridge id by value. Fits an `i32` and a `u32`, which some SDKs
+/// (rmcp before 0.7) use for request ids, and leaves about 10^9 ids.
+const FIRST_ID: u64 = 1 << 30;
 /// First protocol revision without `initialize`.
 const MODERN: &str = "2026-07-28";
 
@@ -147,6 +156,10 @@ struct Pending {
     progress: Option<Value>,
     /// A 2026 request: a dropped stream is a cancellation.
     stateless: bool,
+    /// A `subscriptions/listen` (always also `stateless`): open until either
+    /// side ends it; the child tags its messages for it with the bridge id in
+    /// `_meta`.
+    listen: bool,
     init: bool,
 }
 
@@ -377,6 +390,16 @@ impl State {
             .collect()
     }
 
+    /// Open `subscriptions/listen` streams.
+    fn open_listens(&self) -> usize {
+        self.pending.values().filter(|p| p.listen).count()
+    }
+
+    /// Requests waiting on the child, listens apart.
+    fn requests_in_flight(&self) -> usize {
+        self.pending.values().filter(|p| !p.listen).count()
+    }
+
     fn next_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
@@ -426,6 +449,16 @@ fn kind(msg: &Value) -> Kind {
         }
         _ => Kind::Invalid,
     }
+}
+
+/// `v` as a bridge id: an integer, or a float with exactly that integer
+/// value (a child that echoes the tag through a double). Never a string.
+fn as_bridge_id(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.fract() == 0.0 && (0.0..9_007_199_254_740_992.0).contains(f))
+            .map(|f| f as u64)
+    })
 }
 
 fn method(msg: &Value) -> &str {
@@ -654,7 +687,7 @@ impl Bridge {
             cfg,
             state: Mutex::new(State {
                 closed: false,
-                next_id: 0,
+                next_id: FIRST_ID,
                 sessions: HashMap::new(),
                 pending: HashMap::new(),
                 child_requests: HashMap::new(),
@@ -710,8 +743,9 @@ impl Bridge {
         self.shared.input_closed.send_replace(true);
     }
 
-    /// Ends everything: in-flight requests get an error, GET streams close,
-    /// sessions and the handshake cache are dropped. Idempotent.
+    /// Ends everything: in-flight requests get an error (listens just end),
+    /// GET streams close, sessions and the handshake cache are dropped.
+    /// Idempotent.
     pub fn close(&self) {
         let mut st = self.state();
         if st.closed {
@@ -721,8 +755,9 @@ impl Bridge {
         self.stop_init(&mut st);
         for (_, p) in st.pending.drain() {
             // An `initialize` handler that still holds its head sees the
-            // stream end and says so itself.
-            if !p.init {
+            // stream end and says so itself; a listen just ends, as a
+            // subscription does when its transport closes.
+            if !p.init && !p.listen {
                 p.sink.send(&stopped_error(&p.orig_id));
             }
             p.sink.close();
@@ -825,7 +860,7 @@ impl Bridge {
         };
         match kind {
             Kind::Request if modern => self.modern_request(msg, sse, req.headers()).await,
-            Kind::Request => self.forward_request(owner, msg, sse, false).await,
+            Kind::Request => self.forward_request(owner, msg, sse, false, false).await,
             Kind::Notification => {
                 self.client_notification(owner, &mut msg).await;
                 status(StatusCode::ACCEPTED)
@@ -854,7 +889,14 @@ impl Bridge {
                     let m = format!("Missing {META_CAPS} in _meta");
                     return rpc_error_for(&msg, -32602, &m);
                 }
-                self.forward_request(Owner::Anon(0), msg, sse, true).await
+                let listen = method(&msg) == "subscriptions/listen";
+                if listen && !sse {
+                    let mut r = rpc_error_for(&msg, -32600, LISTEN_NEEDS_SSE);
+                    *r.status_mut() = StatusCode::NOT_ACCEPTABLE;
+                    return r;
+                }
+                self.forward_request(Owner::Anon(0), msg, sse, true, listen)
+                    .await
             }
         }
     }
@@ -1184,7 +1226,7 @@ impl Bridge {
                     waiters.push((orig, sink.clone()));
                 }
                 Init::None => {
-                    if st.pending.len() >= self.cfg().max_in_flight {
+                    if st.requests_in_flight() >= self.cfg().max_in_flight {
                         return plain(StatusCode::SERVICE_UNAVAILABLE, "Too many requests.");
                     }
                     let id = st.next_id();
@@ -1197,6 +1239,7 @@ impl Bridge {
                             sink: sink.clone(),
                             progress: None,
                             stateless: false,
+                            listen: false,
                             init: true,
                         },
                     );
@@ -1333,8 +1376,14 @@ impl Bridge {
         mut msg: Value,
         sse: bool,
         stateless: bool,
+        listen: bool,
     ) -> Response<Body> {
-        let (sink, stream) = Sink::new(self.cfg().post_budget, sse);
+        let budget = if listen {
+            self.cfg().get_budget
+        } else {
+            self.cfg().post_budget
+        };
+        let (sink, stream) = Sink::new(budget, sse);
         let id = {
             let mut st = self.state();
             if st.closed {
@@ -1343,7 +1392,11 @@ impl Bridge {
                     "The server is not running.",
                 );
             }
-            if st.pending.len() >= self.cfg().max_in_flight {
+            if listen {
+                if st.open_listens() >= self.cfg().max_listens {
+                    return plain(StatusCode::SERVICE_UNAVAILABLE, "Too many subscriptions.");
+                }
+            } else if st.requests_in_flight() >= self.cfg().max_in_flight {
                 return plain(StatusCode::SERVICE_UNAVAILABLE, "Too many requests.");
             }
             let id = st.next_id();
@@ -1369,6 +1422,7 @@ impl Bridge {
                     sink: sink.clone(),
                     progress,
                     stateless,
+                    listen,
                     init: false,
                 },
             );
@@ -1719,6 +1773,14 @@ impl Bridge {
             }
         }
         drop(st);
+        if p.listen
+            && let Some(tag) = msg
+                .pointer_mut("/result/_meta")
+                .and_then(|m| m.get_mut(META_SUBSCRIPTION))
+            && as_bridge_id(tag) == Some(id)
+        {
+            *tag = p.orig_id.clone();
+        }
         msg["id"] = p.orig_id;
         p.sink.send(&msg);
         p.sink.close();
@@ -1800,6 +1862,13 @@ impl Bridge {
                 if let Some(r) = cid.and_then(|cid| st.child_requests.remove(&cid)) {
                     msg["params"]["requestId"] = json!(cid);
                     r.sink.send(&msg);
+                } else if let Some(id) = target.as_ref().and_then(Value::as_u64)
+                    && st.pending.get(&id).is_some_and(|p| p.listen)
+                    && let Some(p) = st.pending.remove(&id)
+                {
+                    // The child ended the subscription; on HTTP the stream
+                    // closing says so.
+                    p.sink.close();
                 }
             }
             m => {
@@ -1815,9 +1884,31 @@ impl Bridge {
                     };
                     log = Some(format!("{level}: {}", crate::strip_ansi(&data)));
                 }
-                for s in st.sessions.values() {
-                    if let Some(g) = &s.get {
-                        g.send(&msg);
+                let tag = msg
+                    .pointer("/params/_meta")
+                    .and_then(|meta| meta.get(META_SUBSCRIPTION))
+                    .cloned();
+                match tag {
+                    None => {
+                        for s in st.sessions.values() {
+                            if let Some(g) = &s.get {
+                                g.send(&msg);
+                            }
+                        }
+                    }
+                    // A tagged message belongs to one subscription, never to
+                    // a GET stream.
+                    Some(tag) => {
+                        if let Some(id) = as_bridge_id(&tag)
+                            && let Some(p) = st.pending.get(&id).filter(|p| p.listen)
+                        {
+                            msg["params"]["_meta"][META_SUBSCRIPTION] = p.orig_id.clone();
+                            if !p.sink.send(&msg) && st.abandon(id) {
+                                cancelled = Some(id);
+                            }
+                        } else {
+                            tracing::debug!(%tag, "notification for no open listen; dropped");
+                        }
                     }
                 }
             }

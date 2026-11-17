@@ -35,8 +35,9 @@ public client ──tunnel──> relay (unchanged) ──HTTP──> stdio-brid
 
 MCP revision **2026-07-28** (current) removed protocol sessions, the GET
 stream, SSE resumability and the `initialize` handshake from Streamable HTTP;
-every request carries its version in `_meta`, and server-to-client requests
-moved inside results (MRTR). Revisions **2025-03-26 … 2025-11-25** have
+every request carries its version in `_meta`, server-to-client requests
+moved inside results (MRTR), and server notifications moved to
+`subscriptions/listen` (a POST whose SSE response stays open). Revisions **2025-03-26 … 2025-11-25** have
 `Mcp-Session-Id`, GET SSE, server requests on SSE, and `initialize`.
 Today's stdio servers (TS and Python SDKs) mostly speak the 2025 revisions;
 public clients will be mixed for a while.
@@ -45,8 +46,10 @@ Decision: the bridge is a **transport bridge, not a protocol translator**. It
 implements the 2025-06-18/2025-11-25 Streamable HTTP shape on the public side
 (sessions, GET SSE) and passes stateless 2026-style requests through
 untouched, once the child's era and the request's headers have been checked.
-It never rewrites a message of the child's except for JSON-RPC `id`s and
-progress tokens; the errors it sends itself are its own. It does learn each
+It never rewrites a message of the child's except for JSON-RPC `id`s, progress
+tokens and the subscription id
+(`_meta["io.modelcontextprotocol/subscriptionId"]`) of messages for a
+`subscriptions/listen`; the errors it sends itself are its own. It does learn each
 child process's era with a lazy `server/discover` probe (sent again after the
 first successful `initialize` if the earlier verdict was modern or only
 silence) and answers as an HTTP server of that era: a 2026 client talking to
@@ -113,6 +116,7 @@ database server is surprising).
 | Request with a known session id | Forward; touch the session. |
 | Request with an unknown session id | 404 (spec: client must re-initialize). |
 | Request with `_meta["io.modelcontextprotocol/protocolVersion"]` (2026 stateless), whatever its `Mcp-Session-Id` | The session header is ignored. After the era check (legacy child: 400 -32600) and the header and `clientCapabilities` checks (below), forward as the anonymous session. |
+| `subscriptions/listen` (2026) | Forwarded like any 2026 request, but only as SSE: `Accept` without `text/event-stream` → 406 with JSON-RPC -32600, not forwarded. At most 64 open (`max_listens`, 503 beyond), counted apart from the 256 in-flight requests, and counted once past the probe (on insertion into the pending table, before the write to stdin completes), so one waiting behind the probe holds no slot. Open until the client closes it, the child ends it, the stream overflows, or the child stops. |
 | Request without a session id, otherwise (non-initialize) | 400 "missing session". |
 | `DELETE` with a session id | Drop the session, 204. The child is untouched. |
 | Child exits | All sessions end. Next request with an old id → 404, so clients re-initialize against the new child, and the cache is rebuilt from the first new `initialize`. |
@@ -135,8 +139,18 @@ for stdio (they were built for one client).
 - **Child → client notifications:** `notifications/progress` and
   `notifications/cancelled` go to the session owning the request.
   `notifications/message` (logging) goes to all sessions and is also copied
-  to the log book. `*/list_changed` and `resources/updated` go to all
-  sessions' GET streams.
+  to the log book. `*/list_changed` and `resources/updated` without a
+  subscription id go to all sessions' GET streams.
+- **Subscriptions (2026):** the child tags its messages for a listen with the
+  bridge id in `_meta["io.modelcontextprotocol/subscriptionId"]`. The bridge
+  rewrites it to the client's id and delivers the message on that listen's
+  stream only: the acknowledgement, every notification, and the final response
+  (whose `id` and `result._meta` tag are both the client's). A tagged
+  notification for no open listen is dropped; tagged messages never reach a
+  GET stream and untagged ones never reach a listen, except a
+  `notifications/progress` carrying the listen's own progress token. Bridge
+  ids start at 2^30 (still a valid `i32` request id for older SDKs), so a child's `notifications/cancelled` for one of its own
+  small request ids cannot be taken for a listen.
 - **Child → client requests** (sampling, elicitation, roots/list): `id`
   rewritten into a second map. Routed to the POST SSE stream of the one
   in-flight request if exactly one session has requests in flight, else to
@@ -170,6 +184,14 @@ reason: a rejection is a 400 without a session. If the child has not replied
 by then, the head goes out as 200 with a provisional session, removed if the
 reply is an error and ended with an error event if the child stops first.
 
+A listen keeps the 2 s hold: its first message is normally the
+acknowledgement, which commits the 200 at once, and a child without
+`subscriptions/listen` answers -32601, a 404. Once the head is out no timer
+of the bridge ends a listen; the 15 s ping keeps it alive. Counted from the
+request's arrival, the head goes out after at most the probe timeout (15 s,
+if the child has no verdict yet) plus the 2 s hold, unless the child has
+stopped reading its stdin (the write waits for room, as for any request).
+
 On a 2026 request to a modern child the bridge validates
 `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` against the body (400
 -32020, not forwarded; `Mcp-Name` only for `tools/call`, `prompts/get` and
@@ -187,6 +209,13 @@ never reach the child (stdio has none) and `Mcp-Param-*` is ignored.
   `notifications/cancelled` to the child. For a 2025 session, disconnect is
   not a cancellation by spec: the request keeps running and its response is
   discarded.
+- Client closes a listen stream: `notifications/cancelled` to the child with
+  the listen's bridge id, as for any 2026 request.
+- The child ends a listen with a result (relayed with the client's ids, the
+  stream ends) or, as stdio servers do, with `notifications/cancelled` naming
+  the listen (not relayed; the stream just ends). If the child sends its
+  cancel before its result, the listener sees the stream end without the
+  result; result first, then cancel, delivers the result.
 
 ### Framing, size limits, backpressure
 
@@ -199,16 +228,20 @@ never reach the child (stdio has none) and `Mcp-Param-*` is ignored.
   writer task fed by a bounded channel (64). POST handlers await capacity, so
   a slow child pushes back on HTTP.
 - The stdout reader never awaits a consumer. Each sink has a byte budget:
-  8 MiB per POST stream, 1 MiB per GET stream. Over budget → that stream is
-  closed (POST: pending entry dropped; GET: client reopens). One slow client
-  cannot stall the child or other sessions.
-- Max 256 in-flight requests per bridge → 503 beyond.
+  8 MiB per POST stream, 1 MiB per GET or listen stream. Over budget → that
+  stream is closed (POST: pending entry dropped; listen: the child gets
+  `notifications/cancelled`; GET: client reopens). One slow client cannot
+  stall the child or other sessions.
+- Max 256 in-flight requests per bridge → 503 beyond; open listens are
+  counted apart, max 64.
 
 ### Process death
 
 1. Every pending client request gets a JSON-RPC error on its stream,
    `{"code":-32603,"message":"The server stopped while handling this request."}`,
-   then the stream ends.
+   then the stream ends. Listen streams just end, with no response, as a
+   subscription does when its transport closes; clients send
+   `subscriptions/listen` again.
 2. GET streams close. Pending child→client requests are dropped. Sessions
    and the initialize cache are cleared.
 3. While no child runs (restarting, crashed, installing) the bridge answers
@@ -264,7 +297,7 @@ Quit runs out of `SHUTDOWN_TIMEOUT`, the same sweep kills what is left.
 
 | | rmcp | hand-rolled |
 |---|---|---|
-| Data path | Typed models: a proxy has to implement `ServerHandler` and `ClientHandler` per method. Unknown methods and fields (vendor extensions, 2026's `server/discover`, tasks) need an rmcp release first. | `serde_json::Value` passthrough; only `id`, `method`, `progressToken` are looked at. |
+| Data path | Typed models: a proxy has to implement `ServerHandler` and `ClientHandler` per method. Unknown methods and fields (vendor extensions, 2026's `server/discover`, tasks) need an rmcp release first. | `serde_json::Value` passthrough; only `id`, `method`, `progressToken` and the subscription id are looked at. |
 | Session semantics | `StreamableHttpService` + `SessionManager` assume one handler instance per session; `legacy_session_mode` (default on) shows it is mid-move to 2026 stateless. Our model (N sessions → 1 child, cached handshake, id rewriting) fights it. | Exactly what we need, about 1.5–2k LOC. |
 | Size and deps | Pulls axum/tower, SSE helpers, schemars and macros; we already ship hyper 1 + httparse. | No new HTTP stack. |
 | Maturity | 0.x with frequent breaking changes, tracking a spec that just changed shape. | We own the churn, but it's small. |
