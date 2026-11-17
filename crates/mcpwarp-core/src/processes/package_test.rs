@@ -127,10 +127,10 @@ pub enum PackageTestResult {
 
 /// Tool names returned at most.
 pub const TOOL_NAMES: usize = 20;
-/// Start to `initialize` answer. Servers that start a web server instead
-/// never answer, so this is kept short; each request's own client timeout
-/// is 5 s past it (`probe::rpc`). A web server package gets as long to
-/// start listening.
+/// Start to first answer (`server/discover` or `initialize`). Servers that
+/// start a web server instead never answer, so this is kept short; each
+/// request's own client timeout is 5 s past it (`probe::exchange`). A web
+/// server package gets as long to start listening.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
 
 enum Outcome {

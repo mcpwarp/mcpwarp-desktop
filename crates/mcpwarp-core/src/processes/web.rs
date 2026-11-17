@@ -255,7 +255,7 @@ pub(crate) async fn listening_now(candidates: impl IntoIterator<Item = u16>) -> 
 }
 
 /// Where MCP answers at `addr`: `path` as given, or else the first of
-/// [`probe::DISCOVERY_PATHS`] that answers an `initialize`. `Err` lists
+/// [`probe::DISCOVERY_PATHS`] that answers as MCP. `Err` lists
 /// the URLs tried.
 pub(crate) async fn find_endpoint(
     addr: SocketAddr,

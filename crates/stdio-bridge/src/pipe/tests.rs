@@ -4,7 +4,7 @@ use std::time::Duration;
 use http_body_util::BodyExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-use crate::testing::{FakeConfig, FakeEnd, FakeServer};
+use crate::testing::{FakeConfig, FakeEnd, FakeEra, FakeServer};
 
 type Events = Arc<Mutex<Vec<BridgeEvent>>>;
 
@@ -933,4 +933,562 @@ async fn an_overflowing_stateless_stream_is_cancelled_at_the_child() {
     assert_eq!(cancel["method"], "notifications/cancelled");
     assert_eq!(cancel["params"]["requestId"], fwd["id"]);
     assert_eq!(t.b.pending_len(), 0);
+}
+
+// Protocol-version matrix: 2025 (`initialize`, sessions) and 2026-07-28
+// (stateless, `_meta` on every request) clients against children of each era.
+// The bridge translates nothing; these pin what each pairing does.
+
+const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
+
+/// How long to wait for a reply that is expected never to come.
+const SILENCE: Duration = Duration::from_millis(300);
+
+fn era_bridge(cfg: FakeConfig) -> (Bridge, tokio::task::JoinHandle<FakeEnd>) {
+    let (rd, wr, task) = FakeServer::pipe(cfg);
+    (
+        Bridge::new(rd, wr, BridgeConfig::default(), recorder().0),
+        task,
+    )
+}
+
+fn era_fake(era: FakeEra) -> (Bridge, tokio::task::JoinHandle<FakeEnd>) {
+    era_bridge(FakeConfig {
+        era,
+        ..FakeConfig::default()
+    })
+}
+
+/// A request as a 2026-07-28 client sends it.
+fn modern(msg: Value) -> Value {
+    let mut msg = stateless(msg);
+    msg["params"]["_meta"][META_CAPS] = json!({});
+    msg
+}
+
+/// True if no SSE message arrives within [`SILENCE`].
+async fn quiet(body: &mut Body) -> bool {
+    let deadline = tokio::time::Instant::now() + SILENCE;
+    loop {
+        match tokio::time::timeout_at(deadline, body.frame()).await {
+            Err(_) => return true,
+            Ok(None) => return false,
+            Ok(Some(frame)) => {
+                let data = frame.unwrap().into_data().unwrap();
+                if !data.starts_with(b":") {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+/// The `initialize` error of a 2026-only child: it names what it supports.
+fn init_refused(id: impl Into<Value>) -> Value {
+    json!({"jsonrpc":"2.0","id":id.into(),"error":{"code":-32601,
+        "message":"Method not found: initialize (supported versions: 2026-07-28)",
+        "data":{"supported":["2026-07-28"]}}})
+}
+
+fn post_json(body: &Value, session: Option<&str>) -> Request<Bytes> {
+    req(Method::POST, Some(body), session, "application/json")
+}
+
+/// What the HTTP client sees: status, content type, the one JSON-RPC message.
+#[derive(Debug)]
+struct Wire {
+    status: StatusCode,
+    ctype: String,
+    body: Value,
+}
+
+async fn wire(mut resp: Response<Body>) -> Wire {
+    let status = resp.status();
+    let ctype = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .map(|v| v.to_str().unwrap().to_owned())
+        .unwrap_or_default();
+    let body = if ctype == "text/event-stream" {
+        let mut msgs = Vec::new();
+        while let Some(v) = next(resp.body_mut()).await {
+            msgs.push(v);
+        }
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        msgs.remove(0)
+    } else {
+        json_body(resp).await
+    };
+    Wire {
+        status,
+        ctype,
+        body,
+    }
+}
+
+/// Both HTTP forms of one request: SSE first, then `Accept: application/json`.
+async fn both_forms(b: &Bridge, msg: &Value, session: Option<&str>) -> (Wire, Wire) {
+    let sse = wire(b.handle(post(msg, session)).await).await;
+    let json = wire(b.handle(post_json(msg, session)).await).await;
+    (sse, json)
+}
+
+fn expect(w: &Wire, status: StatusCode, ctype: &str, body: Value) {
+    assert_eq!(w.status, status, "{w:?}");
+    assert_eq!(w.ctype, ctype, "{w:?}");
+    assert_eq!(w.body, body, "{w:?}");
+}
+
+const SSE: &str = "text/event-stream";
+const JSON_TYPE: &str = "application/json";
+
+fn err(id: impl Into<Value>, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id.into(),"error":{"code":code,"message":message}})
+}
+
+async fn modern_stats(b: &Bridge) -> Value {
+    let r = last(
+        b.handle(post(&modern(tool(900, "stats", json!({}))), None))
+            .await,
+    )
+    .await;
+    r["result"]["structuredContent"].clone()
+}
+
+async fn modern_list(b: &Bridge, id: u64) -> Value {
+    last(
+        b.handle(post(&modern(rpc(id, "tools/list", json!({}))), None))
+            .await,
+    )
+    .await
+}
+
+// Cell 1: 2025 client, 2025-only child.
+
+#[tokio::test]
+async fn matrix_2025_client_on_2025_child_works() {
+    let (b, _task) = era_fake(FakeEra::Legacy);
+    let sid = init(&b, "legacy-client").await;
+    let r = last(
+        b.handle(post(&rpc(2, "tools/list", json!({})), Some(&sid)))
+            .await,
+    )
+    .await;
+    assert_eq!(r["id"], 2);
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 10);
+    assert!(r["result"].get("resultType").is_none());
+}
+
+// Cell 2: 2025 client, 2026-only child.
+
+#[tokio::test]
+async fn matrix_2025_client_on_2026_child_fails_at_initialize_inside_a_200() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    let resp = b.handle(post(&init_msg(1, "legacy-client"), None)).await;
+    // A session id is minted although the child refused the handshake.
+    let sid = resp.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
+    expect(&wire(resp).await, StatusCode::OK, SSE, init_refused(1));
+
+    // The failure isn't cached: the next initialize reaches the child again
+    // and mints another session.
+    let resp = b.handle(post(&init_msg(2, "legacy-client"), None)).await;
+    let sid2 = resp.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
+    assert_ne!(sid, sid2);
+    expect(&wire(resp).await, StatusCode::OK, SSE, init_refused(2));
+    // Two initializes and this one: all three reached the child.
+    assert_eq!(modern_stats(&b).await["requests"], 3);
+
+    // A client that ignores the error and goes on with its session.
+    let r = last(
+        b.handle(post(&rpc(3, "tools/list", json!({})), Some(&sid)))
+            .await,
+    )
+    .await;
+    assert_eq!(r, err(3, -32602, "Missing _meta protocolVersion"));
+}
+
+// Cell 3: 2026 client, 2025-only child.
+
+#[tokio::test]
+async fn matrix_2026_client_on_2025_child_gets_plain_errors_in_a_200() {
+    let (b, _task) = era_fake(FakeEra::Legacy);
+    let r = last(
+        b.handle(post(&modern(rpc(1, "server/discover", json!({}))), None))
+            .await,
+    )
+    .await;
+    assert_eq!(r, err(1, -32601, "Method not found"));
+    // Not initialized, and nobody has: the child refuses era-ambiguous calls.
+    assert_eq!(
+        modern_list(&b, 2).await,
+        err(2, -32602, "Server not initialized")
+    );
+}
+
+// Cell 4: 2026 client, 2026-only child.
+
+#[tokio::test]
+async fn matrix_2026_client_on_2026_child_works() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    let r = last(
+        b.handle(post(&modern(rpc("d", "server/discover", json!({}))), None))
+            .await,
+    )
+    .await;
+    assert_eq!(r["id"], "d");
+    assert_eq!(r["result"]["resultType"], "complete");
+    assert_eq!(r["result"]["supportedVersions"], json!(["2026-07-28"]));
+    assert_eq!(
+        r["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "fake-mcp"
+    );
+    assert_eq!(r["result"]["ttlMs"], 0);
+    assert_eq!(r["result"]["cacheScope"], "public");
+    let r = modern_list(&b, 2).await;
+    assert_eq!(r["result"]["resultType"], "complete");
+    assert_eq!(r["result"]["ttlMs"], 0);
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 10);
+    let r = last(
+        b.handle(post(&modern(tool(3, "echo", json!({"text":"hi"}))), None))
+            .await,
+    )
+    .await;
+    assert_eq!(text(&r), "hi");
+}
+
+#[tokio::test]
+async fn matrix_2026_client_dropping_its_stream_sends_the_child_a_cancellation_for_the_forwarded_id()
+ {
+    // Existing tests pin the drop-to-cancel mechanics on the lenient fake;
+    // this pins what a 2026 child receives: the request with its `_meta`
+    // intact, and a cancellation naming the id the bridge forwarded (not the
+    // client's).
+    let mut t = Scripted::new(BridgeConfig::default());
+    let held =
+        t.b.handle(post(&modern(tool(7, "slow", json!({}))), None))
+            .await;
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "tools/call");
+    assert_ne!(fwd["id"], 7);
+    assert_eq!(fwd["params"]["_meta"][META_VERSION], "2026-07-28");
+    assert_eq!(fwd["params"]["_meta"][META_CAPS], json!({}));
+    drop(held);
+    let cancel = t.read().await;
+    assert_eq!(cancel["method"], "notifications/cancelled");
+    assert_eq!(cancel["params"]["requestId"], fwd["id"]);
+    assert!(cancel["params"]["reason"].is_string());
+    assert!(cancel.get("id").is_none());
+    assert_eq!(t.b.pending_len(), 0);
+}
+
+// Cell 5: one child, a 2026 request before and after a 2025 client's handshake.
+
+#[tokio::test]
+async fn matrix_shared_2025_child_serves_2026_requests_only_once_a_2025_client_initialized_it() {
+    let (b, _task) = era_fake(FakeEra::Legacy);
+    assert_eq!(
+        modern_list(&b, 1).await,
+        err(1, -32602, "Server not initialized")
+    );
+    init(&b, "legacy-client").await;
+    let r = modern_list(&b, 2).await;
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 10);
+    // A 2025 child's result, handed to a 2026 client as it is.
+    assert!(r["result"].get("resultType").is_none());
+}
+
+#[tokio::test]
+async fn matrix_shared_2026_child_ignores_a_failed_2025_handshake() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    let before = modern_list(&b, 1).await;
+    assert_eq!(before["result"]["resultType"], "complete");
+    let resp = b.handle(post(&init_msg(2, "legacy-client"), None)).await;
+    assert_eq!(last(resp).await["error"]["code"], -32601);
+    assert_eq!(modern_list(&b, 3).await["result"], before["result"]);
+}
+
+#[tokio::test]
+async fn matrix_shared_dual_child_serves_both_eras_in_either_order() {
+    let (b, _task) = era_fake(FakeEra::Dual);
+    let before = modern_list(&b, 1).await;
+    assert_eq!(before["result"]["resultType"], "complete");
+    let sid = init(&b, "legacy-client").await;
+    let after = modern_list(&b, 2).await;
+    assert_eq!(after["result"], before["result"]);
+    // And the 2025 session still gets 2025-shaped results.
+    let r = last(
+        b.handle(post(&rpc(3, "tools/list", json!({})), Some(&sid)))
+            .await,
+    )
+    .await;
+    assert!(r["result"].get("resultType").is_none());
+    assert_eq!(r["result"]["tools"], before["result"]["tools"]);
+    let s = stats(&b, &sid).await;
+    assert_eq!(s["initialize"], 1);
+}
+
+#[tokio::test]
+async fn matrix_shared_dual_child_discovers_without_any_handshake() {
+    let (b, _task) = era_fake(FakeEra::Dual);
+    let r = last(
+        b.handle(post(&modern(rpc(1, "server/discover", json!({}))), None))
+            .await,
+    )
+    .await;
+    assert_eq!(r["result"]["resultType"], "complete");
+    assert_eq!(r["result"]["supportedVersions"], json!(["2026-07-28"]));
+}
+
+// Cell 3b: 2026 client, 2025-only child that never answers before `initialize`.
+// The bridge has no request timeout, so the request just stays open.
+
+async fn cancelled_count(b: &Bridge, sid: &str, want: usize) -> usize {
+    let mut n = 0;
+    for _ in 0..50 {
+        n = stats(b, sid).await["cancelled"].as_array().unwrap().len();
+        if n == want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    n
+}
+
+#[tokio::test]
+async fn matrix_2026_client_on_a_silent_2025_child_hangs_in_a_200_and_holds_a_slot() {
+    let (b, _task) = era_fake(FakeEra::LegacySilent);
+    // SSE: headers at once, then nothing.
+    let mut sse = b
+        .handle(post(&modern(rpc(1, "tools/list", json!({}))), None))
+        .await;
+    assert_eq!(sse.status(), StatusCode::OK);
+    assert_eq!(sse.headers()[header::CONTENT_TYPE], SSE);
+    assert!(quiet(sse.body_mut()).await);
+    assert_eq!(b.pending_len(), 1);
+
+    // JSON: no response at all.
+    let json = tokio::spawn({
+        let b = b.clone();
+        async move {
+            b.handle(post_json(
+                &modern(rpc(2, "server/discover", json!({}))),
+                None,
+            ))
+            .await
+        }
+    });
+    tokio::time::sleep(SILENCE).await;
+    assert!(!json.is_finished());
+    assert_eq!(b.pending_len(), 2);
+
+    // Walking away frees both slots and tells the child.
+    drop(sse);
+    json.abort();
+    for _ in 0..50 {
+        if b.pending_len() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(b.pending_len(), 0);
+    let sid = init(&b, "legacy-client").await;
+    assert_eq!(cancelled_count(&b, &sid, 2).await, 2);
+}
+
+#[tokio::test]
+async fn matrix_shared_silent_2025_child_answers_2026_requests_only_after_a_2025_handshake() {
+    let (b, _task) = era_fake(FakeEra::LegacySilent);
+    let mut held = b
+        .handle(post(&modern(rpc(1, "tools/list", json!({}))), None))
+        .await;
+    assert!(quiet(held.body_mut()).await);
+    init(&b, "legacy-client").await;
+    let r = modern_list(&b, 2).await;
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 10);
+    // The request sent before the handshake was swallowed for good.
+    assert!(quiet(held.body_mut()).await);
+    assert_eq!(b.pending_len(), 1);
+}
+
+// Concurrent handshakes against a 2026-only child.
+
+#[tokio::test]
+async fn concurrent_initializes_against_a_2026_child_all_get_its_error_and_each_a_session() {
+    let mut t = Scripted::new(BridgeConfig::default());
+    let first = tokio::spawn({
+        let b = t.b.clone();
+        async move { b.handle(post(&init_msg(1, "a"), None)).await }
+    });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    let second = tokio::spawn({
+        let b = t.b.clone();
+        async move { b.handle(post(&init_msg("two", "b"), None)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    t.write(format!("{}\n", init_refused(fwd["id"].clone())).as_bytes())
+        .await;
+    let (first, second) = (first.await.unwrap(), second.await.unwrap());
+    let sid = |r: &Response<Body>| r.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
+    assert_ne!(sid(&first), sid(&second));
+    expect(&wire(first).await, StatusCode::OK, SSE, init_refused(1));
+    expect(
+        &wire(second).await,
+        StatusCode::OK,
+        SSE,
+        init_refused("two"),
+    );
+
+    // Nothing is cached: the next initialize goes to the child again.
+    let third = tokio::spawn({
+        let b = t.b.clone();
+        async move { b.handle(post(&init_msg(3, "c"), None)).await }
+    });
+    assert_eq!(t.read().await["method"], "initialize");
+    third.abort();
+}
+
+#[tokio::test]
+async fn a_2026_request_with_an_unknown_session_header_is_a_404_though_a_2026_server_ignores_it() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    let msg = modern(tool(1, "echo", json!({"text":"hi"})));
+    let (sse, json) = both_forms(&b, &msg, Some("nope")).await;
+    let body = err(Value::Null, -32001, "Session not found");
+    expect(&sse, StatusCode::NOT_FOUND, JSON_TYPE, body.clone());
+    expect(&json, StatusCode::NOT_FOUND, JSON_TYPE, body);
+    // Without the header the same request is served.
+    assert_eq!(text(&last(b.handle(post(&msg, None)).await).await), "hi");
+}
+
+// HTTP status of error replies, in both response forms. The child's errors
+// always travel in a 200; only the bridge's own errors are 4xx.
+
+#[tokio::test]
+async fn http_status_a_2025_childs_error_to_a_2026_discover_is_a_200_not_a_4xx() {
+    // Legacy servers answer an unknown pre-initialize request with either
+    // -32601 or -32602. A 2026 HTTP server answers -32601 with a 404, so a
+    // client that reads the body of this 200 can take the legacy child for a
+    // modern one; -32602 doesn't look modern.
+    let msg = modern(rpc(1, "server/discover", json!({})));
+    for (pre_init_code, code, message) in [
+        (None, -32601, "Method not found"),
+        (Some(-32601), -32601, "Server not initialized"),
+        (Some(-32602), -32602, "Server not initialized"),
+    ] {
+        let (b, _task) = era_bridge(FakeConfig {
+            era: FakeEra::Legacy,
+            pre_init_code,
+            ..FakeConfig::default()
+        });
+        let (sse, json) = both_forms(&b, &msg, None).await;
+        let body = err(1, code, message);
+        expect(&sse, StatusCode::OK, SSE, body.clone());
+        expect(&json, StatusCode::OK, JSON_TYPE, body);
+    }
+}
+
+#[tokio::test]
+async fn http_status_a_2026_childs_unsupported_version_is_a_200_not_a_400() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    let mut msg = modern(rpc(1, "tools/list", json!({})));
+    msg["params"]["_meta"][META_VERSION] = json!("2025-06-18");
+    let (sse, json) = both_forms(&b, &msg, None).await;
+    let body = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32022,
+        "message":"Unsupported protocol version",
+        "data":{"supported":["2026-07-28"],"requested":"2025-06-18"}}});
+    expect(&sse, StatusCode::OK, SSE, body.clone());
+    expect(&json, StatusCode::OK, JSON_TYPE, body);
+}
+
+#[tokio::test]
+async fn http_status_a_2026_childs_missing_capabilities_error_is_a_200_not_a_400() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    let mut msg = modern(rpc(1, "tools/list", json!({})));
+    msg["params"]["_meta"]
+        .as_object_mut()
+        .unwrap()
+        .remove(META_CAPS);
+    let (sse, json) = both_forms(&b, &msg, None).await;
+    let body = err(1, -32602, "Missing _meta clientCapabilities");
+    expect(&sse, StatusCode::OK, SSE, body.clone());
+    expect(&json, StatusCode::OK, JSON_TYPE, body);
+}
+
+#[tokio::test]
+async fn http_status_a_2026_childs_rejection_of_initialize_is_a_200_with_a_session_id() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    for accept in [BOTH, "application/json"] {
+        let resp = b
+            .handle(req(
+                Method::POST,
+                Some(&init_msg(1, "legacy-client")),
+                None,
+                accept,
+            ))
+            .await;
+        assert!(resp.headers().contains_key(SESSION_HEADER));
+        let w = wire(resp).await;
+        let ctype = if accept == BOTH { SSE } else { JSON_TYPE };
+        expect(&w, StatusCode::OK, ctype, init_refused(1));
+    }
+}
+
+#[tokio::test]
+async fn http_status_a_silent_2025_child_leaves_a_200_open_or_a_json_request_hanging() {
+    let (b, _task) = era_fake(FakeEra::LegacySilent);
+    // SSE: the headers go out at once, and no message ever follows.
+    let mut sse = b
+        .handle(post(&modern(rpc(1, "server/discover", json!({}))), None))
+        .await;
+    assert_eq!(sse.status(), StatusCode::OK);
+    assert_eq!(sse.headers()[header::CONTENT_TYPE], SSE);
+    assert!(quiet(sse.body_mut()).await);
+    // JSON: no response at all, so the client sees neither status nor body.
+    let json = tokio::spawn({
+        let b = b.clone();
+        async move {
+            b.handle(post_json(&modern(rpc(2, "tools/list", json!({}))), None))
+                .await
+        }
+    });
+    tokio::time::sleep(SILENCE).await;
+    assert!(!json.is_finished());
+    assert_eq!(b.pending_len(), 2);
+    json.abort();
+}
+
+#[tokio::test]
+async fn http_status_the_bridges_own_errors_are_4xx_json_in_both_forms() {
+    let (b, _task) = era_fake(FakeEra::Modern);
+    let call = tool(1, "echo", json!({}));
+    let batch = json!([call.clone()]);
+    let cases = [
+        (
+            &call,
+            Some("nope"),
+            StatusCode::NOT_FOUND,
+            err(Value::Null, -32001, "Session not found"),
+        ),
+        (
+            &call,
+            None,
+            StatusCode::BAD_REQUEST,
+            err(Value::Null, -32600, "Bad Request: missing Mcp-Session-Id"),
+        ),
+        (
+            &batch,
+            None,
+            StatusCode::BAD_REQUEST,
+            err(
+                Value::Null,
+                -32600,
+                "Batches are not supported; send one message per request.",
+            ),
+        ),
+    ];
+    for (msg, session, status, body) in cases {
+        let (sse, json) = both_forms(&b, msg, session).await;
+        expect(&sse, status, JSON_TYPE, body.clone());
+        expect(&json, status, JSON_TYPE, body);
+    }
 }

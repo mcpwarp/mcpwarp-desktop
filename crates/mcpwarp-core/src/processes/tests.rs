@@ -2510,3 +2510,79 @@ async fn a_replaced_supervisors_late_reach_never_lands() {
     assert!(matches!(mine, Some(Reach::Down { .. })), "{mine:?}");
     pm.shutdown().await;
 }
+
+// ---- probe_tools against children of each protocol era ----
+
+/// `probe_tools` against a 3-tool fake child of `era`, through the bridge's
+/// HTTP handling.
+async fn probe_era(
+    era: stdio_bridge::testing::FakeEra,
+) -> Result<crate::probe::ToolsInfo, crate::probe::ToolsError> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (rd, wr, task) = FakeServer::pipe(FakeConfig {
+        tools: 3,
+        era,
+        ..FakeConfig::default()
+    });
+    let bridge = Bridge::new(
+        rd,
+        wr,
+        stdio_bridge::BridgeConfig::default(),
+        stdio_bridge::no_events(),
+    );
+    let b = bridge.clone();
+    let web = tokio::spawn(stdio_bridge::testing::serve_http(
+        listener,
+        "/mcp".to_owned(),
+        move |req| {
+            let b = b.clone();
+            async move { b.handle(req).await }
+        },
+    ));
+    let timeouts = crate::probe::ToolsTimeouts {
+        hello: Duration::from_secs(2),
+        list: Duration::from_secs(5),
+    };
+    let r =
+        crate::probe::probe_tools(&format!("http://127.0.0.1:{port}/mcp"), timeouts, |_| {}).await;
+    web.abort();
+    task.abort();
+    r
+}
+
+#[tokio::test]
+async fn a_modern_child_is_listed_through_discover() {
+    let t = probe_era(stdio_bridge::testing::FakeEra::Modern)
+        .await
+        .unwrap();
+    assert_eq!(t.info.protocol_version.as_deref(), Some("2026-07-28"));
+    assert!(t.tools.iter().any(|n| n == "echo"), "{:?}", t.tools);
+}
+
+#[tokio::test]
+async fn a_dual_child_is_taken_modern() {
+    let t = probe_era(stdio_bridge::testing::FakeEra::Dual)
+        .await
+        .unwrap();
+    assert_eq!(t.info.protocol_version.as_deref(), Some("2026-07-28"));
+    assert!(t.tools.iter().any(|n| n == "echo"), "{:?}", t.tools);
+}
+
+#[tokio::test]
+async fn a_legacy_child_that_errors_before_initialize_is_listed_after_fallback() {
+    let t = probe_era(stdio_bridge::testing::FakeEra::Legacy)
+        .await
+        .unwrap();
+    assert_ne!(t.info.protocol_version.as_deref(), Some("2026-07-28"));
+    assert!(t.tools.iter().any(|n| n == "echo"), "{:?}", t.tools);
+}
+
+#[tokio::test]
+async fn a_legacy_child_that_ignores_discover_is_listed_after_it_times_out() {
+    let t = probe_era(stdio_bridge::testing::FakeEra::LegacySilent)
+        .await
+        .unwrap();
+    assert_ne!(t.info.protocol_version.as_deref(), Some("2026-07-28"));
+    assert!(t.tools.iter().any(|n| n == "echo"), "{:?}", t.tools);
+}

@@ -37,7 +37,40 @@ pub struct FakeConfig {
     /// Put the client's `clientInfo` in the `initialize` result's
     /// `serverInfo.title`.
     pub echo_client_info: bool,
+    /// Which protocol era the server speaks.
+    pub era: FakeEra,
+    /// Error code a `Legacy` era answers requests before `initialize` with
+    /// (real servers use -32601 or -32602). `None`: -32602 for everything
+    /// except `server/discover`, which gets -32601 "Method not found". `Some`:
+    /// that code, with "Server not initialized", for `server/discover` too.
+    pub pre_init_code: Option<i32>,
 }
+
+/// The protocol era a [`FakeServer`] speaks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FakeEra {
+    /// Answers anything, in either style; ignores `_meta`. What the
+    /// bridge's own tests want.
+    #[default]
+    Lenient,
+    /// 2025-style: nothing but `initialize` and `ping` before `initialize`,
+    /// no `server/discover`, no `resultType`.
+    Legacy,
+    /// Like `Legacy`, but never answers a request made before `initialize`.
+    LegacySilent,
+    /// 2026-07-28: `server/discover`, `_meta` on every request, no
+    /// `initialize`, `resultType` on every result. The `sample` and
+    /// `ping_client` tools and `notify_every` still behave as in 2025, which
+    /// a 2026 server must not do.
+    Modern,
+    /// Both, concurrently: a request is modern when it carries the
+    /// protocol version in `_meta`, legacy otherwise.
+    Dual,
+}
+
+const MODERN: &str = "2026-07-28";
+const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 
 /// How a run ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +88,7 @@ struct Seen {
     cancelled: Vec<Value>,
     requests: usize,
     client_info: Value,
+    legacy_ready: bool,
 }
 
 struct Ctx {
@@ -226,10 +260,88 @@ where
     }
 }
 
-fn reply(ctx: &Ctx, id: &Value, result: Value) {
+fn is_modern(ctx: &Ctx, msg: &Value) -> bool {
+    match ctx.cfg.era {
+        FakeEra::Modern => true,
+        FakeEra::Dual => msg["params"]["_meta"][META_VERSION].is_string(),
+        FakeEra::Lenient | FakeEra::Legacy | FakeEra::LegacySilent => false,
+    }
+}
+
+fn reply_in_era(ctx: &Ctx, msg: &Value, id: &Value, mut result: Value) {
+    if is_modern(ctx, msg) && result.is_object() {
+        result["resultType"] = json!("complete");
+    }
     let _ = ctx
         .out
         .send(json!({"jsonrpc":"2.0","id":id,"result":result}));
+}
+
+fn fail(ctx: &Ctx, id: &Value, code: i32, message: &str, data: Option<Value>) {
+    let mut error = json!({"code":code,"message":message});
+    if let Some(d) = data {
+        error["data"] = d;
+    }
+    let _ = ctx.out.send(json!({"jsonrpc":"2.0","id":id,"error":error}));
+}
+
+/// The per-request `_meta` a 2026-07-28 server insists on.
+fn check_meta(ctx: &Ctx, id: &Value, msg: &Value) -> bool {
+    let meta = &msg["params"]["_meta"];
+    let Some(version) = meta[META_VERSION].as_str() else {
+        fail(ctx, id, -32602, "Missing _meta protocolVersion", None);
+        return false;
+    };
+    if version != MODERN {
+        let data = json!({"supported":[MODERN],"requested":version});
+        fail(ctx, id, -32022, "Unsupported protocol version", Some(data));
+        return false;
+    }
+    if !meta[META_CAPS].is_object() {
+        fail(ctx, id, -32602, "Missing _meta clientCapabilities", None);
+        return false;
+    }
+    true
+}
+
+/// Answers a request the era rules refuse; `false` when it may proceed.
+fn refused_by_era(ctx: &Ctx, id: &Value, method: &str, msg: &Value) -> bool {
+    let not_initialized = |ctx: &Ctx| {
+        if ctx.seen.lock().unwrap().legacy_ready {
+            return false;
+        }
+        if ctx.cfg.era != FakeEra::LegacySilent {
+            let code = ctx.cfg.pre_init_code.unwrap_or(-32602);
+            fail(ctx, id, code, "Server not initialized", None);
+        }
+        true
+    };
+    match ctx.cfg.era {
+        FakeEra::Lenient => false,
+        FakeEra::Legacy | FakeEra::LegacySilent => {
+            let answers_unknown = ctx.cfg.era == FakeEra::Legacy && ctx.cfg.pre_init_code.is_none();
+            let exempt = matches!(method, "initialize" | "ping")
+                || (method == "server/discover" && answers_unknown);
+            !exempt && not_initialized(ctx)
+        }
+        FakeEra::Modern => {
+            if method == "initialize" {
+                let message =
+                    format!("Method not found: initialize (supported versions: {MODERN})");
+                let data = json!({"supported":[MODERN]});
+                fail(ctx, id, -32601, &message, Some(data));
+                return true;
+            }
+            !check_meta(ctx, id, msg)
+        }
+        FakeEra::Dual => {
+            if msg["params"]["_meta"][META_VERSION].is_string() {
+                !check_meta(ctx, id, msg)
+            } else {
+                !matches!(method, "initialize" | "ping") && not_initialized(ctx)
+            }
+        }
+    }
 }
 
 fn text(t: impl Into<String>) -> Value {
@@ -277,10 +389,15 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
             return;
         }
     }
+    if refused_by_era(ctx, &id, &method, &msg) {
+        return;
+    }
+    let reply = |ctx: &Ctx, id: &Value, result: Value| reply_in_era(ctx, &msg, id, result);
     match method.as_str() {
         "initialize" => {
             let mut seen = ctx.seen.lock().unwrap();
             seen.initialize += 1;
+            seen.legacy_ready = true;
             seen.client_info = msg["params"]["clientInfo"].clone();
             let mut info = json!({"name":"fake-mcp","version":"1.0.0"});
             if ctx.cfg.echo_client_info {
@@ -300,6 +417,15 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
             );
         }
         "ping" => reply(ctx, &id, json!({})),
+        "server/discover" if matches!(ctx.cfg.era, FakeEra::Modern | FakeEra::Dual) => reply(
+            ctx,
+            &id,
+            json!({"supportedVersions":[MODERN],
+                   "capabilities":{"tools":{"listChanged":true},"logging":{}},
+                   "ttlMs":0,"cacheScope":"public",
+                   "_meta":{"io.modelcontextprotocol/serverInfo":
+                            {"name":"fake-mcp","version":"1.0.0"}}}),
+        ),
         "tools/list" => {
             let n = ctx.cfg.tools.max(NAMED.len());
             let tools: Vec<Value> = (0..n)
@@ -311,7 +437,12 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
                     json!({"name":name,"inputSchema":{"type":"object"}})
                 })
                 .collect();
-            reply(ctx, &id, json!({ "tools": tools }));
+            let mut result = json!({ "tools": tools });
+            if is_modern(ctx, &msg) {
+                result["ttlMs"] = json!(0);
+                result["cacheScope"] = json!("public");
+            }
+            reply(ctx, &id, result);
         }
         "tools/call" => {
             let c = ctx.clone();
@@ -344,6 +475,7 @@ async fn ask(ctx: &Ctx, method: &str, params: Value) -> Value {
 }
 
 async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
+    let reply = |ctx: &Ctx, id: &Value, result: Value| reply_in_era(ctx, msg, id, result);
     let args = &msg["params"]["arguments"];
     match msg["params"]["name"].as_str().unwrap_or("") {
         "echo" => reply(ctx, id, text(args["text"].as_str().unwrap_or(""))),

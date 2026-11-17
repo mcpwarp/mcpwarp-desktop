@@ -4,7 +4,8 @@
 //! Flags: `--tools N`, `--crash-after N`, `--exit-on-start CODE`,
 //! `--stdout-noise`, `--stderr-flood`, `--slow MS`, `--notify-every MS`,
 //! `--ignore-eof`, `--ignore-sigterm`, `--grandchild`, `--echo-client-info`,
-//! `--close-stdout` (closes stdout at once and keeps running).
+//! `--close-stdout` (closes stdout at once and keeps running),
+//! `--era legacy|legacy-silent|modern|dual` (see `FakeEra`; default answers anything).
 //! `--http` serves Streamable HTTP instead of stdio, like a package that
 //! is a web server: on `$PORT` (else any free port), at `--http-path P`
 //! (default `/mcp`); `--http-port N` listens on N whatever `$PORT` says.
@@ -19,7 +20,7 @@ mod testing;
 
 use std::time::Duration;
 
-use testing::{FakeConfig, FakeEnd, FakeServer};
+use testing::{FakeConfig, FakeEnd, FakeEra, FakeServer};
 
 const MAX_LIFE: Duration = Duration::from_secs(60);
 
@@ -88,6 +89,15 @@ fn main() {
             "--grandchild" => grandchild = true,
             "--echo-client-info" => cfg.echo_client_info = true,
             "--close-stdout" => close_stdout = true,
+            "--era" => {
+                cfg.era = match args.next().as_deref() {
+                    Some("legacy") => FakeEra::Legacy,
+                    Some("legacy-silent") => FakeEra::LegacySilent,
+                    Some("modern") => FakeEra::Modern,
+                    Some("dual") => FakeEra::Dual,
+                    _ => FakeEra::Lenient,
+                }
+            }
             "--http" => http = true,
             "--http-path" => http_path = args.next().unwrap_or_default(),
             "--http-port" => http_port = Some(num(args.next()) as u16),
