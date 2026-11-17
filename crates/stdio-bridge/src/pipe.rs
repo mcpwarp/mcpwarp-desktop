@@ -56,16 +56,20 @@ enum Probe {
         id: u64,
         stale: bool,
     },
-    /// `by_timeout`: the verdict is [`Verdict::Legacy`] only because no
-    /// answer came in time, not because the child said so. Only then are
-    /// the rest set: `late` holds the ids of the probes still outstanding
-    /// (oldest first, at most [`PROBE_IDS`]), any of whose answers may
-    /// upgrade the verdict or make it explicit; `since` is when the newest
-    /// probe that was written timed out; `reprobe` is the id of a
-    /// background probe in flight, if any.
+    /// `soft`: the verdict is [`Verdict::Legacy`] only for now, because no
+    /// answer came in time or the child answered with an error that does
+    /// not say "no such method" (see [`is_soft`]); not because it said it
+    /// does not speak 2026. Only then are the rest set: `late` holds the ids
+    /// of the probes still outstanding (oldest first, at most
+    /// [`PROBE_IDS`]), any of whose answers may upgrade the verdict or make
+    /// it explicit; `since` is when the newest probe that was written timed
+    /// out or was answered softly; `reprobe` is the id of a background probe
+    /// in flight, if any. `soft_answers` counts the soft answers since the
+    /// last timeout, which stretch the interval ([`State::reprobe_wait`]).
     Done {
         verdict: Verdict,
-        by_timeout: bool,
+        soft: bool,
+        soft_answers: u32,
         late: Vec<u64>,
         since: Instant,
         reprobe: Option<u64>,
@@ -73,11 +77,13 @@ enum Probe {
 }
 
 impl Probe {
-    /// A verdict the child gave, not one taken from its silence.
+    /// A verdict the child gave for good, not one taken from its silence or
+    /// from an error that may pass.
     fn settled(verdict: Verdict) -> Self {
         Probe::Done {
             verdict,
-            by_timeout: false,
+            soft: false,
+            soft_answers: 0,
             late: Vec::new(),
             since: Instant::now(),
             reprobe: None,
@@ -87,6 +93,9 @@ impl Probe {
 
 /// Outstanding probe ids kept for late answers.
 const PROBE_IDS: usize = 4;
+/// The longest a soft verdict waits to be asked again, however many soft
+/// answers came in a row.
+const MAX_REPROBE_WAIT: Duration = Duration::from_secs(600);
 
 fn strings(v: &Value) -> Vec<String> {
     v.as_array()
@@ -108,7 +117,7 @@ fn classify(msg: &Value) -> Verdict {
             supported: strings(v),
         };
     }
-    match msg.pointer("/error/code").and_then(Value::as_i64) {
+    match msg.pointer("/error/code").and_then(error_code) {
         Some(-32022) => Verdict::Modern {
             supported: strings(msg.pointer("/error/data/supported").unwrap_or(&Value::Null)),
         },
@@ -117,6 +126,24 @@ fn classify(msg: &Value) -> Verdict {
         },
         _ => Verdict::Legacy,
     }
+}
+
+/// How long a soft verdict waits to be asked again: `base` after silence
+/// and after the first soft answer, then doubled with each consecutive soft
+/// answer, up to [`MAX_REPROBE_WAIT`].
+fn reprobe_wait(base: Duration, soft_answers: u32) -> Duration {
+    let doublings = soft_answers.saturating_sub(1).min(20);
+    base.saturating_mul(1 << doublings)
+        .min(MAX_REPROBE_WAIT)
+        .max(base)
+}
+
+/// Whether a legacy answer to the probe may pass: an error other than -32601
+/// (a booting modern server can answer -32603 or -32602 once). A result
+/// without `supportedVersions` and -32601 are the child saying it has no
+/// `server/discover`.
+fn is_soft(msg: &Value) -> bool {
+    msg.get("error").is_some() && msg.pointer("/error/code").and_then(error_code) != Some(-32601)
 }
 
 fn verdict_note(v: &Verdict) -> String {
@@ -291,7 +318,7 @@ fn modern_only_answer(st: &State, id: &Value) -> Option<Response<Body>> {
 /// not found, an unsupported version, or a list of supported versions.
 fn looks_modern(error: &Value) -> bool {
     matches!(
-        error.get("code").and_then(Value::as_i64),
+        error.get("code").and_then(error_code),
         Some(-32601 | -32022)
     ) || error.pointer("/data/supported").is_some()
 }
@@ -310,7 +337,8 @@ impl State {
     /// the last `initialize` must have been refused in a way that says
     /// "there is no `initialize` here" ([`looks_modern`]); then it either
     /// names only modern versions itself or, naming none, the probe found no
-    /// legacy one. A legacy verdict that was only silence does not count.
+    /// legacy one. A legacy verdict that was only silence or a soft error
+    /// ([`is_soft`]) does not count.
     fn modern_only(&self) -> Option<Vec<String>> {
         match &self.probe {
             Probe::Done {
@@ -319,7 +347,7 @@ impl State {
             } if supported.iter().any(|v| v.as_str() < MODERN) => return None,
             Probe::Done {
                 verdict: Verdict::Legacy,
-                by_timeout: false,
+                soft: false,
                 ..
             } => return None,
             _ => {}
@@ -338,7 +366,7 @@ impl State {
     }
 
     /// An `initialize` rejection that names only modern versions settles a
-    /// verdict that was only silence.
+    /// verdict that was only silence or a soft error.
     fn adopt_init_evidence(&mut self) {
         let Some(supported) = self
             .init_rejected
@@ -351,7 +379,7 @@ impl State {
             self.probe,
             Probe::Done {
                 verdict: Verdict::Legacy,
-                by_timeout: true,
+                soft: true,
                 ..
             }
         ) {
@@ -359,20 +387,33 @@ impl State {
         }
     }
 
-    /// Starts a background probe for a verdict that is only silence, if none
-    /// is in flight and the last one timed out at least `wait` ago. Returns
-    /// its id, to be handed to [`Bridge::start_probe`] outside the lock.
-    fn start_reprobe(&mut self, wait: Duration) -> Option<u64> {
-        let due = matches!(
-            &self.probe,
+    /// Starts a background probe for a soft verdict, if none is in flight
+    /// and the last one timed out or was answered at least `wait` ago.
+    /// Returns its id, to be handed to [`Bridge::start_probe`] outside the
+    /// lock.
+    fn start_reprobe(&mut self, base: Duration, at_once: bool, now: Instant) -> Option<u64> {
+        let due = match &self.probe {
             Probe::Done {
                 verdict: Verdict::Legacy,
-                by_timeout: true,
+                soft: true,
                 reprobe: None,
+                soft_answers,
                 since,
                 ..
-            } if since.elapsed() >= wait
-        );
+            } => {
+                // `at_once`: a modern-looking `initialize` rejection asks
+                // without waiting, unless the child has already answered
+                // softly, which a client repeating rejected calls must not
+                // be able to turn into a probe per call.
+                let wait = if at_once && *soft_answers == 0 {
+                    Duration::ZERO
+                } else {
+                    reprobe_wait(base, *soft_answers)
+                };
+                now.saturating_duration_since(*since) >= wait
+            }
+            _ => false,
+        };
         if !due || self.closed {
             return None;
         }
@@ -507,6 +548,16 @@ fn as_bridge_id(v: &Value) -> Option<u64> {
     })
 }
 
+/// A JSON-RPC error code: an integer, or a float with exactly that integer
+/// value (`-32601.0`, from a child that went through a double).
+fn error_code(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0)
+            .map(|f| f as i64)
+    })
+}
+
 fn method(msg: &Value) -> &str {
     msg.get("method").and_then(Value::as_str).unwrap_or("")
 }
@@ -568,7 +619,7 @@ fn mapped_status(msg: &[u8]) -> StatusCode {
     if msg.get("id").is_none() {
         return StatusCode::OK;
     }
-    match msg.pointer("/error/code").and_then(Value::as_i64) {
+    match msg.pointer("/error/code").and_then(error_code) {
         Some(-32022..=-32020) => StatusCode::BAD_REQUEST,
         Some(-32601) => StatusCode::NOT_FOUND,
         _ => StatusCode::OK,
@@ -986,7 +1037,7 @@ impl Bridge {
                 // never waited for; it may start a probe in the background.
                 Probe::Done { verdict, .. } => {
                     let verdict = verdict.clone();
-                    let again = st.start_reprobe(self.cfg().probe_timeout);
+                    let again = st.start_reprobe(self.cfg().probe_timeout, false, Instant::now());
                     drop(st);
                     if let Some(id) = again {
                         self.start_probe(id);
@@ -1063,14 +1114,17 @@ impl Bridge {
                 ref mut late,
                 ref mut since,
                 ref mut reprobe,
+                ref mut soft_answers,
                 ..
             } if *reprobe == Some(id) => {
                 // A background probe went unanswered: the verdict stays as
                 // it was, and a later request may probe again. One that
-                // never left the bridge does not count as sent.
+                // never left the bridge does not count as sent. Silence
+                // ends a run of soft answers.
                 *reprobe = None;
                 if sent {
                     *since = Instant::now();
+                    *soft_answers = 0;
                 } else {
                     late.retain(|l| *l != id);
                 }
@@ -1085,7 +1139,8 @@ impl Bridge {
         } else {
             Probe::Done {
                 verdict: Verdict::Legacy,
-                by_timeout: true,
+                soft: true,
+                soft_answers: 0,
                 late: vec![id],
                 since: Instant::now(),
                 reprobe: None,
@@ -1401,7 +1456,7 @@ impl Bridge {
                 Some(id)
             } else {
                 // A verdict that is only silence is asked again.
-                st.start_reprobe(Duration::ZERO)
+                st.start_reprobe(self.cfg().probe_timeout, true, Instant::now())
             }
         };
         if let Some(id) = probe {
@@ -1826,16 +1881,15 @@ impl Bridge {
                 st.init = Init::Done(r);
                 st.init_rejected = None;
                 // A dual-era child may answer differently now: ask again.
-                // A verdict that only came from silence is as good as none,
-                // and the old probe's late answer is no longer evidence.
+                // A verdict that only came from silence or a soft error is
+                // as good as none, and the old probes' late answers are no
+                // longer evidence.
                 match &mut st.probe {
                     Probe::Done {
                         verdict: Verdict::Modern { .. },
                         ..
                     }
-                    | Probe::Done {
-                        by_timeout: true, ..
-                    } => st.probe = Probe::NotSent,
+                    | Probe::Done { soft: true, .. } => st.probe = Probe::NotSent,
                     Probe::InFlight { stale, .. } => *stale = true,
                     _ => {}
                 }
@@ -2012,16 +2066,33 @@ fn take_probe_answer(
     match st.probe {
         Probe::InFlight { id: pid, stale } if pid == id => {
             let verdict = classify(msg);
-            let note = verdict_note(&verdict);
+            let soft = verdict == Verdict::Legacy && is_soft(msg);
+            let note = if soft {
+                "The server answered server/discover with an error; taking it for a pre-2026 one for now.".to_owned()
+            } else {
+                verdict_note(&verdict)
+            };
             st.probe = if stale {
                 Probe::NotSent
+            } else if soft {
+                // The verdict is legacy at once, for whoever waits, and
+                // asked again after the interval.
+                Probe::Done {
+                    verdict: Verdict::Legacy,
+                    soft: true,
+                    soft_answers: 1,
+                    late: Vec::new(),
+                    since: Instant::now(),
+                    reprobe: None,
+                }
             } else {
                 Probe::settled(verdict.clone())
             };
             Some((Some(verdict), Some(note)))
         }
-        // Any outstanding probe's answer settles the verdict once; the
-        // others' are then no probe's answers at all.
+        // Any outstanding probe's modern or explicit answer settles the
+        // verdict once; the others' are then no probe's answers at all. A
+        // soft answer only consumes its own probe: the others stay valid.
         Probe::Done { ref late, .. } if late.contains(&id) => {
             let verdict = classify(msg);
             if matches!(verdict, Verdict::Modern { .. }) {
@@ -2029,6 +2100,23 @@ fn take_probe_answer(
                 let note =
                     format!("The server answered server/discover late; it speaks MCP {MODERN}.");
                 Some((None, Some(note)))
+            } else if is_soft(msg) {
+                if let Probe::Done {
+                    late,
+                    since,
+                    reprobe,
+                    soft_answers,
+                    ..
+                } = &mut st.probe
+                {
+                    late.retain(|l| *l != id);
+                    if *reprobe == Some(id) {
+                        *reprobe = None;
+                    }
+                    *since = Instant::now();
+                    *soft_answers = soft_answers.saturating_add(1);
+                }
+                Some((None, None))
             } else {
                 st.probe = Probe::settled(Verdict::Legacy);
                 Some((None, None))
