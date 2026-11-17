@@ -1,6 +1,7 @@
 # Lint and test on the three shipped platforms (docs/PHASE3.md §8, 3d), then
 # stage the bundled Node.js/uv and run them for real. The npm/PyPI package
-# test hits the registries, so it runs nightly or on a manual run only.
+# test and the real-SDK end-to-end test hit the registries, so they run
+# nightly or on a manual run only.
 name: ci
 
 on:
@@ -13,6 +14,10 @@ on:
     inputs:
       packages_test:
         description: "Also run the npm/PyPI package test (MCPWARP_PACKAGES_TEST=1, needs the network)"
+        type: boolean
+        default: false
+      sdk_e2e:
+        description: "Also run the real-SDK end-to-end test (MCPWARP_SDK_E2E=1, needs the network)"
         type: boolean
         default: false
 
@@ -120,12 +125,14 @@ jobs:
       - run: pnpm test
 
       - name: Stage the bundled runtimes
+        id: stage
         run: pnpm runtimes --target ${{ matrix.target }}
 
       # Windows: a user profile with a space in it, as on many real machines.
       # The staged runtimes are copied under it too, so node.exe, npm-cli.js,
       # npx.cmd, npm's cache and the working folder all sit on spaced paths.
       - name: Profile path with a space (Windows)
+        id: spaced
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -143,7 +150,7 @@ jobs:
           "SPACED_TMP=$tmp" >> $env:GITHUB_ENV
           "SPACED_STAGE=$stage" >> $env:GITHUB_ENV
 
-      # Both gated tests run in bash; on Windows they take the spaced profile.
+      # All three gated tests run in bash; on Windows they take the spaced profile.
       - name: Runtimes test
         env:
           MCPWARP_RUNTIMES_TEST: "1"
@@ -164,3 +171,15 @@ jobs:
             export TMP="$SPACED_TMP" TEMP="$SPACED_TMP" MCPWARP_RUNTIMES_DIR="$SPACED_STAGE"
           fi
           cargo test -p mcpwarp-core --test packages -- --nocapture
+
+      - name: Real-SDK end-to-end test (TypeScript + Python SDKs, network)
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' && (runner.os != 'Windows' || steps.spaced.outcome == 'success') && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.sdk_e2e)) }}
+        timeout-minutes: 15
+        env:
+          MCPWARP_SDK_E2E: "1"
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            export USERPROFILE="$SPACED_PROFILE" HOME="$SPACED_PROFILE"
+            export TMP="$SPACED_TMP" TEMP="$SPACED_TMP" MCPWARP_RUNTIMES_DIR="$SPACED_STAGE"
+          fi
+          cargo test -p mcpwarp-core --test sdk_e2e -- --nocapture

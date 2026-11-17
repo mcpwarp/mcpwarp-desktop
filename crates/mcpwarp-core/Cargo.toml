@@ -40,5 +40,5 @@ http-body = { workspace = true }
 http-body-util = { workspace = true, features = ["channel"] }
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["server", "server-auto"] }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "process"] }
 wiremock = { workspace = true }
