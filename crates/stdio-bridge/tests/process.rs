@@ -53,8 +53,39 @@ impl Client {
         }
     }
 
+    /// A 2026-07-28 request: the headers a client sends are derived from
+    /// the body.
+    async fn post_modern(&self, body: &Value) -> Response<Incoming> {
+        let mut headers = vec![
+            (
+                "mcp-protocol-version",
+                body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            ),
+            ("mcp-method", body["method"].as_str().unwrap().to_owned()),
+        ];
+        if body["method"] == "tools/call" {
+            headers.push((
+                "mcp-name",
+                body["params"]["name"].as_str().unwrap().to_owned(),
+            ));
+        }
+        self.send(body, None, &headers).await
+    }
+
     /// Response headers within [`LIMIT`].
     async fn post(&self, body: &Value, session: Option<&str>) -> Response<Incoming> {
+        self.send(body, session, &[]).await
+    }
+
+    async fn send(
+        &self,
+        body: &Value,
+        session: Option<&str>,
+        extra: &[(&str, String)],
+    ) -> Response<Incoming> {
         let send = async {
             let sock = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
                 .await
@@ -69,6 +100,9 @@ impl Client {
                 .header("accept", "application/json, text/event-stream");
             if let Some(s) = session {
                 b = b.header("mcp-session-id", s);
+            }
+            for (k, v) in extra {
+                b = b.header(*k, v);
             }
             tx.send_request(b.body(Full::new(Bytes::from(body.to_string()))).unwrap())
                 .await
@@ -242,6 +276,37 @@ async fn child_death_answers_in_flight_requests_with_an_error() {
     let r = c.post(&tool(3, "echo", json!({})), Some(&a)).await;
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(r.headers().contains_key("retry-after"));
+}
+
+/// The bridge's era verdict belongs to one child process: a respawn is
+/// probed again.
+#[tokio::test]
+async fn a_respawned_child_is_probed_again() {
+    let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
+    let (sink, _) = recorder();
+    let mut server =
+        StdioServer::start(&spec(&["--era", "modern"]), &ep, quick(), sink.clone()).unwrap();
+    let c = Client::new(&ep);
+    let modern = |id: u64, name: &str| {
+        let mut call = tool(id, name, json!({}));
+        call["params"]["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        call
+    };
+    let stats = |m: Vec<Value>| m.last().unwrap()["result"]["structuredContent"].clone();
+    let m = messages(c.post_modern(&modern(1, "stats")).await).await;
+    assert_eq!(stats(m)["discover"], 1);
+
+    messages(c.post_modern(&modern(2, "exit")).await).await;
+    tokio::time::timeout(LIMIT, server.wait()).await.unwrap();
+
+    let server =
+        StdioServer::start(&spec(&["--era", "modern"]), &ep, quick(), sink.clone()).unwrap();
+    let m = messages(c.post_modern(&modern(3, "stats")).await).await;
+    assert_eq!(stats(m)["discover"], 1, "the new child was probed too");
+    tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
 }
 
 #[cfg(unix)]

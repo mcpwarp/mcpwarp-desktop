@@ -6,7 +6,9 @@
 //! `sample` (asks the client for `sampling/createMessage`), `huge {bytes}`,
 //! `notify` (sends `notifications/tools/list_changed`), `log {text}`,
 //! `ping_client` (pings the client), `stats` (what the server has seen),
-//! `exit {code}` (dies mid-request; the bridge must answer for it).
+//! `exit {code}` (dies mid-request; the bridge must answer for it),
+//! and `fail {code, ms, steps}` (progress if asked, waits, then answers with
+//! that JSON-RPC error; callable but not listed).
 //!
 //! [`serve_http`] puts any handler on a plain loopback HTTP port, for
 //! servers that speak HTTP themselves.
@@ -44,13 +46,17 @@ pub struct FakeConfig {
     /// except `server/discover`, which gets -32601 "Method not found". `Some`:
     /// that code, with "Server not initialized", for `server/discover` too.
     pub pre_init_code: Option<i32>,
+    /// A slow start: nothing is answered until this long after the start.
+    /// What arrived meanwhile is then handled in order, except requests
+    /// the client cancelled in the meantime.
+    pub boot: Option<Duration>,
 }
 
 /// The protocol era a [`FakeServer`] speaks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FakeEra {
-    /// Answers anything, in either style; ignores `_meta`. What the
-    /// bridge's own tests want.
+    /// Answers anything, in either style, `server/discover` included;
+    /// ignores `_meta`. What the bridge's own tests want.
     #[default]
     Lenient,
     /// 2025-style: nothing but `initialize` and `ping` before `initialize`,
@@ -87,6 +93,7 @@ struct Seen {
     initialized: u64,
     cancelled: Vec<Value>,
     requests: usize,
+    discover: u64,
     client_info: Value,
     legacy_ready: bool,
 }
@@ -159,17 +166,49 @@ impl FakeServer {
             })
         });
         let mut lines = BufReader::new(rd).lines();
-        let end = loop {
-            tokio::select! {
-                code = &mut end_rx => break FakeEnd::Exit(code.unwrap_or(1)),
-                l = lines.next_line() => match l {
-                    Ok(Some(l)) => {
-                        if let Ok(msg) = serde_json::from_str::<Value>(&l) {
-                            handle(&ctx, msg);
+        let mut early_eof = false;
+        if let Some(boot) = cfg.boot {
+            let until = tokio::time::Instant::now() + boot;
+            let mut backlog = Vec::new();
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep_until(until) => break,
+                    l = lines.next_line() => match l {
+                        Ok(Some(l)) => backlog.extend(serde_json::from_str::<Value>(&l).ok()),
+                        _ => {
+                            early_eof = true;
+                            break;
                         }
-                    }
-                    _ => break FakeEnd::Eof,
-                },
+                    },
+                }
+            }
+            let cancelled: Vec<Value> = backlog
+                .iter()
+                .filter(|m| m["method"] == "notifications/cancelled")
+                .map(|m| m["params"]["requestId"].clone())
+                .collect();
+            for msg in backlog {
+                let is_request = msg.get("method").is_some() && msg.get("id").is_some();
+                if !(is_request && cancelled.contains(&msg["id"])) {
+                    handle(&ctx, msg);
+                }
+            }
+        }
+        let end = if early_eof {
+            FakeEnd::Eof
+        } else {
+            loop {
+                tokio::select! {
+                    code = &mut end_rx => break FakeEnd::Exit(code.unwrap_or(1)),
+                    l = lines.next_line() => match l {
+                        Ok(Some(l)) => {
+                            if let Ok(msg) = serde_json::from_str::<Value>(&l) {
+                                handle(&ctx, msg);
+                            }
+                        }
+                        _ => break FakeEnd::Eof,
+                    },
+                }
             }
         };
         if let Some(t) = ticker {
@@ -383,6 +422,9 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
     {
         let mut seen = ctx.seen.lock().unwrap();
         seen.requests += 1;
+        if method == "server/discover" {
+            seen.discover += 1;
+        }
         if ctx.cfg.crash_after.is_some_and(|n| seen.requests > n) {
             drop(seen);
             die(ctx, 1);
@@ -417,15 +459,28 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
             );
         }
         "ping" => reply(ctx, &id, json!({})),
-        "server/discover" if matches!(ctx.cfg.era, FakeEra::Modern | FakeEra::Dual) => reply(
-            ctx,
-            &id,
-            json!({"supportedVersions":[MODERN],
-                   "capabilities":{"tools":{"listChanged":true},"logging":{}},
-                   "ttlMs":0,"cacheScope":"public",
-                   "_meta":{"io.modelcontextprotocol/serverInfo":
-                            {"name":"fake-mcp","version":"1.0.0"}}}),
-        ),
+        "server/discover"
+            if matches!(
+                ctx.cfg.era,
+                FakeEra::Lenient | FakeEra::Modern | FakeEra::Dual
+            ) =>
+        {
+            let both = matches!(ctx.cfg.era, FakeEra::Lenient | FakeEra::Dual);
+            let supported = if both {
+                json!([MODERN, "2025-06-18"])
+            } else {
+                json!([MODERN])
+            };
+            reply(
+                ctx,
+                &id,
+                json!({"supportedVersions":supported,
+                       "capabilities":{"tools":{"listChanged":true},"logging":{}},
+                       "ttlMs":0,"cacheScope":"public","resultType":"complete",
+                       "_meta":{"io.modelcontextprotocol/serverInfo":
+                                {"name":"fake-mcp","version":"1.0.0"}}}),
+            );
+        }
         "tools/list" => {
             let n = ctx.cfg.tools.max(NAMED.len());
             let tools: Vec<Value> = (0..n)
@@ -535,7 +590,8 @@ async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
         "stats" => {
             let s = ctx.seen.lock().unwrap();
             let v = json!({"initialize":s.initialize,"initialized":s.initialized,
-                "cancelled":s.cancelled,"requests":s.requests,"client_info":s.client_info});
+                "cancelled":s.cancelled,"requests":s.requests,"discover":s.discover,
+                "client_info":s.client_info});
             drop(s);
             reply(
                 ctx,
@@ -544,6 +600,24 @@ async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
             );
         }
         "exit" => die(ctx, args["code"].as_i64().unwrap_or(1) as i32),
+        "fail" => {
+            let code = args["code"].as_i64().unwrap_or(-32603);
+            let ms = args["ms"].as_u64().unwrap_or(0);
+            let steps = args["steps"].as_u64().unwrap_or(0);
+            let token = msg["params"]["_meta"]["progressToken"].clone();
+            for i in 1..=steps {
+                if !token.is_null() {
+                    let _ = ctx
+                        .out
+                        .send(json!({"jsonrpc":"2.0","method":"notifications/progress",
+                        "params":{"progressToken":token,"progress":i,"total":steps}}));
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            let _ = ctx.out.send(json!({"jsonrpc":"2.0","id":id,
+                "error":{"code":code,"message":"failed as asked"}}));
+        }
         other => {
             let _ = ctx.out.send(json!({"jsonrpc":"2.0","id":id,
                 "error":{"code":-32602,"message":format!("Unknown tool: {other}")}}));

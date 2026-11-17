@@ -7,23 +7,106 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{self, HeaderValue};
-use http::{Method, Request, Response, StatusCode};
+use http::{HeaderMap, Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
-use crate::body::{Body, DropGuard, Sink, SseBody, Stream};
+use crate::body::{Body, DropGuard, Item, Sink, SseBody, Stream};
 use crate::stderr::LineGate;
 use crate::{BridgeConfig, BridgeEvent, EventSink, random_hex};
 
 /// Where a 2026-07-28 request carries its protocol version.
 pub(crate) const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 pub(crate) const SESSION_HEADER: &str = "mcp-session-id";
+const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_INFO: &str = "io.modelcontextprotocol/clientInfo";
 const STOPPED: &str = "The server stopped while handling this request.";
+/// First protocol revision without `initialize`.
+const MODERN: &str = "2026-07-28";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// A `DiscoverResult`, or -32020/-32021/-32022. Dual-era if any
+    /// version in `supported` sorts before [`MODERN`].
+    Modern { supported: Vec<String> },
+    /// Any other error, a result without `supportedVersions`, or no answer.
+    Legacy,
+}
+
+/// The bridge's own `server/discover` to this child process.
+enum Probe {
+    NotSent,
+    /// `stale`: the first `initialize` succeeded meanwhile, so the answer
+    /// goes to whoever waits but is not kept.
+    InFlight {
+        id: u64,
+        stale: bool,
+    },
+    /// `by_timeout`: the verdict is [`Verdict::Legacy`] only because no
+    /// answer came in time, not because the child said so. `late_id`: that
+    /// probe is still outstanding, and its answer may upgrade the verdict.
+    Done {
+        verdict: Verdict,
+        by_timeout: bool,
+        late_id: Option<u64>,
+    },
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn classify(msg: &Value) -> Verdict {
+    if let Some(v) = msg
+        .pointer("/result/supportedVersions")
+        .filter(|v| v.is_array())
+    {
+        return Verdict::Modern {
+            supported: strings(v),
+        };
+    }
+    match msg.pointer("/error/code").and_then(Value::as_i64) {
+        Some(-32022) => Verdict::Modern {
+            supported: strings(msg.pointer("/error/data/supported").unwrap_or(&Value::Null)),
+        },
+        Some(-32020 | -32021) => Verdict::Modern {
+            supported: Vec::new(),
+        },
+        _ => Verdict::Legacy,
+    }
+}
+
+fn verdict_note(v: &Verdict) -> String {
+    match v {
+        Verdict::Modern { supported } if supported.is_empty() => {
+            format!("The server speaks MCP {MODERN}.")
+        }
+        Verdict::Modern { supported } => {
+            format!("The server speaks MCP {}.", supported.join(", "))
+        }
+        Verdict::Legacy => "The server speaks a pre-2026 MCP version.".to_owned(),
+    }
+}
+
+fn probe_message(id: u64) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "server/discover",
+        "params": {"_meta": {
+            META_VERSION: MODERN,
+            META_CAPS: {},
+            META_INFO: {"name": "mcpwarp-stdio-bridge", "version": env!("CARGO_PKG_VERSION")}}}})
+}
 
 /// Cheap to clone; clones share one child.
 #[derive(Clone)]
@@ -40,6 +123,8 @@ struct Shared {
     events: EventSink,
     closed: watch::Sender<bool>,
     input_closed: watch::Sender<bool>,
+    /// `(probe id, verdict)` of the last probe to finish.
+    probe_tx: watch::Sender<Option<(u64, Verdict)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -85,8 +170,33 @@ enum Init {
     /// Later `initialize` callers wait for the first one's result.
     InFlight {
         waiters: Vec<(Value, Sink)>,
+        /// Handshakes whose head went out (past `init_hold`) with a session
+        /// before the reply; the session goes if the reply is an error.
+        provisional: Vec<Provisional>,
     },
     Done(Value),
+}
+
+/// One `initialize` caller, for handing out a provisional session.
+struct Handshake {
+    generation: u64,
+    client_id: Value,
+    sink: Sink,
+}
+
+struct Provisional {
+    sid: String,
+    /// The client's id, for the error if the child stops first.
+    id: Value,
+    sink: Sink,
+}
+
+impl Provisional {
+    /// The child stopped before replying: the stream says so.
+    fn stopped(self) {
+        self.sink.send(&stopped_error(&self.id));
+        self.sink.close();
+    }
 }
 
 struct State {
@@ -98,10 +208,126 @@ struct State {
     /// `(owner, client id, bridge id)`, oldest first.
     abandoned: VecDeque<(Owner, Value, u64)>,
     init: Init,
+    /// Counts handshakes forwarded, so a provisional session cannot join
+    /// a later one than it was handed out for.
+    init_gen: u64,
     initialized_sent: bool,
+    probe: Probe,
+    /// The child's error to the last `initialize`, while `init` is
+    /// `Init::None`.
+    init_rejected: Option<Value>,
+}
+
+/// The versions in a `data.supported` list, if there are some and all of
+/// them are 2026-07-28 or later.
+fn modern_versions(v: Option<&Value>) -> Option<Vec<String>> {
+    let v = v?;
+    let list = strings(v);
+    let all_strings = v.as_array().is_some_and(|a| a.len() == list.len());
+    (all_strings && !list.is_empty() && list.iter().all(|s| s.as_str() >= MODERN)).then_some(list)
+}
+
+/// The bridge's own refusal of 2025 traffic for a child known to speak only
+/// 2026-07-28 or later.
+fn modern_only_error(supported: &[String], id: &Value) -> Value {
+    let (noun, list) = (
+        if supported.len() == 1 {
+            "version"
+        } else {
+            "versions"
+        },
+        supported.join(", "),
+    );
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600,
+        "message": format!("This server speaks only MCP protocol {noun} {list} and has no initialize handshake."),
+        "data": {"supported": supported}}})
+}
+
+/// 400 with [`modern_only_error`], if the child is known to be modern-only.
+fn modern_only_answer(st: &State, id: &Value) -> Option<Response<Body>> {
+    let supported = st.modern_only()?;
+    Some(json_response(
+        StatusCode::BAD_REQUEST,
+        &modern_only_error(&supported, id),
+    ))
+}
+
+/// An `initialize` error that says "there is no `initialize` here": method
+/// not found, an unsupported version, or a list of supported versions.
+fn looks_modern(error: &Value) -> bool {
+    matches!(
+        error.get("code").and_then(Value::as_i64),
+        Some(-32601 | -32022)
+    ) || error.pointer("/data/supported").is_some()
+}
+
+fn with_session(mut r: Response<Body>, sid: &str) -> Response<Body> {
+    if let Ok(v) = HeaderValue::from_str(sid) {
+        r.headers_mut().insert(SESSION_HEADER, v);
+    }
+    r
 }
 
 impl State {
+    /// The versions a child supports, if it is known to be modern-only. In
+    /// order: a probe answer listing a version before 2026-07-28, or an
+    /// explicit legacy answer to it, rules it out whatever else was said;
+    /// the last `initialize` must have been refused in a way that says
+    /// "there is no `initialize` here" ([`looks_modern`]); then it either
+    /// names only modern versions itself or, naming none, the probe found no
+    /// legacy one. A legacy verdict that was only silence does not count.
+    fn modern_only(&self) -> Option<Vec<String>> {
+        match &self.probe {
+            Probe::Done {
+                verdict: Verdict::Modern { supported },
+                ..
+            } if supported.iter().any(|v| v.as_str() < MODERN) => return None,
+            Probe::Done {
+                verdict: Verdict::Legacy,
+                by_timeout: false,
+                ..
+            } => return None,
+            _ => {}
+        }
+        let rejected = self.init_rejected.as_ref().filter(|e| looks_modern(e))?;
+        if let Some(named) = rejected.pointer("/data/supported") {
+            return modern_versions(Some(named));
+        }
+        match &self.probe {
+            Probe::Done {
+                verdict: Verdict::Modern { supported },
+                ..
+            } if !supported.is_empty() => Some(supported.clone()),
+            _ => None,
+        }
+    }
+
+    /// An `initialize` rejection that names only modern versions settles a
+    /// verdict that was only silence.
+    fn adopt_init_evidence(&mut self) {
+        let Some(supported) = self
+            .init_rejected
+            .as_ref()
+            .and_then(|e| modern_versions(e.pointer("/data/supported")))
+        else {
+            return;
+        };
+        if matches!(
+            self.probe,
+            Probe::Done {
+                verdict: Verdict::Legacy,
+                by_timeout: true,
+                ..
+            }
+        ) {
+            self.probe = Probe::Done {
+                verdict: Verdict::Modern { supported },
+                by_timeout: false,
+                late_id: None,
+            };
+        }
+    }
+
     /// Forgets a request nobody reads any more, so it doesn't hold an
     /// in-flight slot until the child answers. The handshake stays: its
     /// result is still cached for everyone else. Returns `true` for a
@@ -228,14 +454,145 @@ pub(crate) fn plain(status: StatusCode, msg: &str) -> Response<Body> {
 
 /// An HTTP error whose body is a JSON-RPC error with no id.
 fn rpc_error(status: StatusCode, code: i64, msg: &str) -> Response<Body> {
-    let body = json!({"jsonrpc": "2.0", "id": null, "error": {"code": code, "message": msg}});
-    let mut r = Response::new(Body::bytes(body.to_string()));
+    json_response(
+        status,
+        &json!({"jsonrpc": "2.0", "id": null, "error": {"code": code, "message": msg}}),
+    )
+}
+
+enum Held {
+    Msg(Bytes),
+    Ended,
+    TimedOut,
+}
+
+/// The next message on `stream`, waiting at most `bound` (`None`: no limit).
+async fn hold(stream: &mut Stream, bound: Option<Duration>) -> Held {
+    let item = match bound {
+        Some(d) => match tokio::time::timeout(d, stream.recv_item()).await {
+            Ok(item) => item,
+            Err(_) => return Held::TimedOut,
+        },
+        None => stream.recv_item().await,
+    };
+    match item {
+        Some(Item::Msg(b)) => Held::Msg(b),
+        Some(Item::End) | None => Held::Ended,
+    }
+}
+
+/// 400 or 404 for the errors a 2026 HTTP server reports by status; else 200.
+fn mapped_status(msg: &[u8]) -> StatusCode {
+    let Ok(msg) = serde_json::from_slice::<Value>(msg) else {
+        return StatusCode::OK;
+    };
+    if msg.get("id").is_none() {
+        return StatusCode::OK;
+    }
+    match msg.pointer("/error/code").and_then(Value::as_i64) {
+        Some(-32022..=-32020) => StatusCode::BAD_REQUEST,
+        Some(-32601) => StatusCode::NOT_FOUND,
+        _ => StatusCode::OK,
+    }
+}
+
+fn sse_response(body: SseBody) -> Response<Body> {
+    let mut r = Response::new(Body::Sse(body));
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    r
+}
+
+fn json_response(status: StatusCode, body: &Value) -> Response<Body> {
+    json_bytes_response(status, body.to_string())
+}
+
+fn json_bytes_response(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
+    let mut r = Response::new(Body::bytes(body));
     *r.status_mut() = status;
     r.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
     r
+}
+
+/// 400 with a JSON-RPC error for `msg`, which the bridge refused itself.
+fn rpc_error_for(msg: &Value, code: i64, message: &str) -> Response<Body> {
+    json_response(
+        StatusCode::BAD_REQUEST,
+        &json!({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": code, "message": message}}),
+    )
+}
+
+/// The value `Mcp-Name` carries: plain, or `=?base64?...?=` when the client
+/// had to encode it. `None` if it is encoded wrongly.
+fn decode_header_value(raw: &str) -> Option<String> {
+    use base64::Engine;
+    match raw
+        .strip_prefix("=?base64?")
+        .and_then(|r| r.strip_suffix("?="))
+    {
+        Some(b64) => {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+            String::from_utf8(bytes).ok()
+        }
+        None => Some(raw.to_owned()),
+    }
+}
+
+/// The mirrored-header rules of 2026-07-28 Streamable HTTP; `Err` is the
+/// HeaderMismatch message.
+fn check_headers(headers: &HeaderMap, msg: &Value) -> Result<(), String> {
+    let text = |name: &str, label: &str| -> Result<String, String> {
+        let v = headers
+            .get(name)
+            .ok_or_else(|| format!("Header mismatch: {label} header is missing"))?;
+        v.to_str()
+            .map(str::to_owned)
+            .map_err(|_| format!("Header mismatch: {label} header value is not valid"))
+    };
+    let mismatch = |label: &str, h: &str, b: &str| {
+        format!("Header mismatch: {label} header value '{h}' does not match body value '{b}'")
+    };
+    let version = msg
+        .pointer("/params/_meta")
+        .and_then(|m| m.get(META_VERSION))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let h = text("mcp-protocol-version", "MCP-Protocol-Version")?;
+    if h != version {
+        return Err(mismatch("MCP-Protocol-Version", &h, version));
+    }
+    let m = method(msg);
+    let h = text("mcp-method", "Mcp-Method")?;
+    if h != m {
+        return Err(mismatch("Mcp-Method", &h, m));
+    }
+    let key = match m {
+        "tools/call" | "prompts/get" => "name",
+        "resources/read" => "uri",
+        _ => return Ok(()),
+    };
+    // A body without it is malformed; the child will say so.
+    let Some(body) = msg
+        .pointer("/params")
+        .and_then(|p| p.get(key))
+        .and_then(Value::as_str)
+    else {
+        return Ok(());
+    };
+    let raw = text("mcp-name", "Mcp-Name")?;
+    let h = decode_header_value(&raw)
+        .ok_or_else(|| "Header mismatch: Mcp-Name header value is not valid".to_owned())?;
+    if h != body {
+        return Err(mismatch("Mcp-Name", &h, body));
+    }
+    Ok(())
 }
 
 fn status(s: StatusCode) -> Response<Body> {
@@ -303,13 +660,17 @@ impl Bridge {
                 child_requests: HashMap::new(),
                 abandoned: VecDeque::new(),
                 init: Init::None,
+                init_gen: 0,
                 initialized_sent: false,
+                probe: Probe::NotSent,
+                init_rejected: None,
             }),
             writer,
             overflow: AtomicUsize::new(0),
             events,
             closed: watch::Sender::new(false),
             input_closed: watch::Sender::new(false),
+            probe_tx: watch::Sender::new(None),
         });
         tokio::spawn(write_loop(wr, rx, shared.input_closed.subscribe()));
         let bridge = Self { shared };
@@ -357,15 +718,14 @@ impl Bridge {
             return;
         }
         st.closed = true;
+        self.stop_init(&mut st);
         for (_, p) in st.pending.drain() {
-            p.sink.send(&stopped_error(&p.orig_id));
-            p.sink.close();
-        }
-        if let Init::InFlight { waiters } = std::mem::replace(&mut st.init, Init::None) {
-            for (id, sink) in waiters {
-                sink.send(&stopped_error(&id));
-                sink.close();
+            // An `initialize` handler that still holds its head sees the
+            // stream end and says so itself.
+            if !p.init {
+                p.sink.send(&stopped_error(&p.orig_id));
             }
+            p.sink.close();
         }
         for (_, s) in st.sessions.drain() {
             if let Some(g) = s.get {
@@ -432,27 +792,40 @@ impl Bridge {
         if matches!(kind, Kind::Request) && method(&msg) == "initialize" {
             return self.initialize(msg, sse).await;
         }
-        let owner = match header_str(&req, SESSION_HEADER) {
-            Some(sid) => {
-                if !self.state().touch(self.cfg(), sid) {
-                    return rpc_error(StatusCode::NOT_FOUND, -32001, "Session not found");
-                }
-                Owner::Session(sid.to_owned())
+        // 2026-07-28 has no sessions: a session header on such a message is
+        // ignored.
+        let modern = has_meta_version(&msg);
+        if !modern {
+            let id = match kind {
+                Kind::Request => msg["id"].clone(),
+                _ => Value::Null,
+            };
+            if let Some(r) = modern_only_answer(&self.state(), &id) {
+                return r;
             }
-            None if has_meta_version(&msg) => Owner::Anon(0),
-            None => {
-                return rpc_error(
-                    StatusCode::BAD_REQUEST,
-                    -32600,
-                    "Bad Request: missing Mcp-Session-Id",
-                );
+        }
+        let owner = if modern {
+            Owner::Anon(0)
+        } else {
+            match header_str(&req, SESSION_HEADER) {
+                Some(sid) => {
+                    if !self.state().touch(self.cfg(), sid) {
+                        return rpc_error(StatusCode::NOT_FOUND, -32001, "Session not found");
+                    }
+                    Owner::Session(sid.to_owned())
+                }
+                None => {
+                    return rpc_error(
+                        StatusCode::BAD_REQUEST,
+                        -32600,
+                        "Bad Request: missing Mcp-Session-Id",
+                    );
+                }
             }
         };
         match kind {
-            Kind::Request => {
-                let stateless = has_meta_version(&msg);
-                self.forward_request(owner, msg, sse, stateless).await
-            }
+            Kind::Request if modern => self.modern_request(msg, sse, req.headers()).await,
+            Kind::Request => self.forward_request(owner, msg, sse, false).await,
             Kind::Notification => {
                 self.client_notification(owner, &mut msg).await;
                 status(StatusCode::ACCEPTED)
@@ -463,6 +836,159 @@ impl Bridge {
             }
             Kind::Invalid => rpc_error(StatusCode::BAD_REQUEST, -32600, "Invalid Request"),
         }
+    }
+
+    /// A 2026-07-28 request: forwarded only to a child known to speak it,
+    /// and only if its headers and `_meta` are what the spec requires, which
+    /// the child behind the bridge cannot see (stdio has no headers).
+    async fn modern_request(&self, msg: Value, sse: bool, headers: &HeaderMap) -> Response<Body> {
+        match self.await_probe().await {
+            Err(r) => *r,
+            Ok(Verdict::Legacy) => self.legacy_refusal(&msg),
+            Ok(Verdict::Modern { .. }) => {
+                if let Err(m) = check_headers(headers, &msg) {
+                    return rpc_error_for(&msg, -32020, &m);
+                }
+                let caps = msg.pointer("/params/_meta").and_then(|m| m.get(META_CAPS));
+                if !caps.is_some_and(Value::is_object) {
+                    let m = format!("Missing {META_CAPS} in _meta");
+                    return rpc_error_for(&msg, -32602, &m);
+                }
+                self.forward_request(Owner::Anon(0), msg, sse, true).await
+            }
+        }
+    }
+
+    /// 400 with an error no 2026 server would send, so a client that can
+    /// fall back to `initialize` does.
+    fn legacy_refusal(&self, msg: &Value) -> Response<Body> {
+        let negotiated = match &self.state().init {
+            Init::Done(result) => result
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            _ => None,
+        };
+        let message = match negotiated {
+            Some(v) => format!(
+                "This MCP server needs the initialize handshake; it does not support protocol version {MODERN} (it negotiated {v})."
+            ),
+            None => format!(
+                "This MCP server needs the initialize handshake of an earlier protocol version; it does not support protocol version {MODERN}."
+            ),
+        };
+        rpc_error_for(msg, -32600, &message)
+    }
+
+    /// This child's verdict, probing it first if nobody has.
+    async fn await_probe(&self) -> Result<Verdict, Box<Response<Body>>> {
+        let not_running = || {
+            Box::new(plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The server is not running.",
+            ))
+        };
+        let (id, mut rx, start) = {
+            let mut st = self.state();
+            if st.closed {
+                return Err(not_running());
+            }
+            match &st.probe {
+                Probe::Done { verdict, .. } => return Ok(verdict.clone()),
+                Probe::InFlight { id, .. } => {
+                    let id = *id;
+                    (id, self.shared.probe_tx.subscribe(), false)
+                }
+                Probe::NotSent => {
+                    let id = st.next_id();
+                    st.probe = Probe::InFlight { id, stale: false };
+                    (id, self.shared.probe_tx.subscribe(), true)
+                }
+            }
+        };
+        if start {
+            self.start_probe(id);
+        }
+        // Ids only grow, so a result of a later probe also settles this wait.
+        let answer = async {
+            let r = rx
+                .wait_for(|v| v.as_ref().is_some_and(|(pid, _)| *pid >= id))
+                .await;
+            r.ok().and_then(|r| r.as_ref().map(|(_, v)| v.clone()))
+        };
+        tokio::select! {
+            v = answer => v.ok_or_else(not_running),
+            () = self.closed() => Err(not_running()),
+        }
+    }
+
+    /// Sends the probe and gives the child [`BridgeConfig::probe_timeout`]
+    /// to answer. Independent of the request that triggered it.
+    fn start_probe(&self, id: u64) {
+        let writer = self.shared.writer.clone();
+        let weak: Weak<Shared> = Arc::downgrade(&self.shared);
+        let probe = line(&probe_message(id));
+        let deadline = tokio::time::Instant::now() + self.cfg().probe_timeout;
+        tokio::spawn(async move {
+            let sent = matches!(
+                tokio::time::timeout_at(deadline, writer.send(probe)).await,
+                Ok(Ok(()))
+            );
+            drop(writer);
+            tokio::time::sleep_until(deadline).await;
+            if let Some(shared) = weak.upgrade() {
+                Bridge { shared }.probe_timed_out(id, sent);
+            }
+        });
+    }
+
+    /// Hands a probe's verdict to whoever waits; never replaces the result
+    /// of a newer probe.
+    fn publish_probe(&self, id: u64, verdict: Verdict) {
+        self.shared.probe_tx.send_if_modified(|cur| {
+            if cur.as_ref().is_some_and(|(newest, _)| *newest > id) {
+                return false;
+            }
+            *cur = Some((id, verdict));
+            true
+        });
+    }
+
+    fn probe_timed_out(&self, id: u64, sent: bool) {
+        let mut st = self.state();
+        if st.closed {
+            return;
+        }
+        let stale = match st.probe {
+            Probe::InFlight { id: pid, stale } if pid == id => stale,
+            _ => return,
+        };
+        // A probe that never left the bridge can never be answered late: the
+        // next request asks again.
+        st.probe = if stale || !sent {
+            Probe::NotSent
+        } else {
+            Probe::Done {
+                verdict: Verdict::Legacy,
+                by_timeout: true,
+                late_id: Some(id),
+            }
+        };
+        drop(st);
+        self.publish_probe(id, Verdict::Legacy);
+        self.event(BridgeEvent::Note(format!(
+            "No answer to server/discover within {} s; taking the server for a pre-2026 one for now.",
+            self.cfg().probe_timeout.as_secs_f64()
+        )));
+    }
+
+    #[cfg(test)]
+    fn assume(&self, verdict: Verdict) {
+        self.state().probe = Probe::Done {
+            verdict,
+            by_timeout: false,
+            late_id: None,
+        };
     }
 
     async fn write(&self, msg: &Value) -> bool {
@@ -528,40 +1054,18 @@ impl Bridge {
         }
     }
 
-    async fn finish(&self, r: SseOrJson, session: Option<&str>) -> Response<Body> {
-        let mut resp = match r {
-            SseOrJson::Sse(body) => {
-                let mut r = Response::new(Body::Sse(body));
-                r.headers_mut().insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/event-stream"),
-                );
-                r.headers_mut()
-                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-                r
-            }
+    async fn finish(&self, r: SseOrJson) -> Response<Body> {
+        match r {
+            SseOrJson::Sse(body) => sse_response(body),
             SseOrJson::Json(mut stream, guard) => {
                 let msg = stream.next().await;
                 drop(guard);
                 match msg {
-                    Some(b) => {
-                        let mut r = Response::new(Body::bytes(b));
-                        r.headers_mut().insert(
-                            header::CONTENT_TYPE,
-                            HeaderValue::from_static("application/json"),
-                        );
-                        r
-                    }
+                    Some(b) => json_bytes_response(StatusCode::OK, b),
                     None => plain(StatusCode::BAD_GATEWAY, "The server sent no response."),
                 }
             }
-        };
-        if let Some(sid) = session
-            && let Ok(v) = HeaderValue::from_str(sid)
-        {
-            resp.headers_mut().insert(SESSION_HEADER, v);
         }
-        resp
     }
 
     fn post_guard(&self, id: u64) -> DropGuard {
@@ -591,10 +1095,73 @@ impl Bridge {
         self.send_later(msgs);
     }
 
-    async fn initialize(&self, mut msg: Value, sse: bool) -> Response<Body> {
+    /// A new session, evicting the idlest ones past `max_sessions`.
+    fn mint_session(&self, st: &mut State) -> String {
+        let now = Instant::now();
+        st.sweep(self.cfg(), now);
+        while st.sessions.len() >= self.cfg().max_sessions {
+            let Some(lru) = st
+                .sessions
+                .iter()
+                .min_by_key(|(_, s)| s.last_seen)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(s) = st.sessions.remove(&lru)
+                && let Some(g) = s.get
+            {
+                g.close();
+            }
+        }
         let sid = random_hex();
-        let (sink, stream) = Sink::new(self.cfg().post_budget, sse);
+        st.sessions.insert(
+            sid.clone(),
+            Session {
+                last_seen: now,
+                get: None,
+            },
+        );
+        sid
+    }
+
+    /// 200 with a session handed out before the child has replied; it goes
+    /// again if the reply is an error. `None` if the reply came meanwhile.
+    fn commit_provisional(
+        &self,
+        handshake: &Handshake,
+        stream: Stream,
+        guard: DropGuard,
+        first: Option<Bytes>,
+    ) -> Result<Response<Body>, (Stream, DropGuard)> {
+        let mut st = self.state();
+        if !matches!(st.init, Init::InFlight { .. }) || st.init_gen != handshake.generation {
+            return Err((stream, guard));
+        }
+        let sid = self.mint_session(&mut st);
+        if let Init::InFlight { provisional, .. } = &mut st.init {
+            provisional.push(Provisional {
+                sid: sid.clone(),
+                id: handshake.client_id.clone(),
+                sink: handshake.sink.clone(),
+            });
+        }
+        drop(st);
+        let mut body = self.sse_body(stream, guard);
+        if let Some(b) = first {
+            body = body.with_first(b);
+        }
+        Ok(with_session(sse_response(body), &sid))
+    }
+
+    async fn initialize(&self, mut msg: Value, sse: bool) -> Response<Body> {
+        // The clock of `init_hold` starts here: a backed-up stdin must not
+        // push the head past the relay's own limit.
+        let init_deadline = tokio::time::Instant::now() + self.cfg().init_hold;
+        let (sink, mut stream) = Sink::new(self.cfg().post_budget, sse);
         let orig = msg["id"].take();
+        let client_id = orig.clone();
+        let generation;
         let mut forward_id = None;
         {
             let mut st = self.state();
@@ -604,29 +1171,18 @@ impl Bridge {
                     "The server is not running.",
                 );
             }
-            let now = Instant::now();
-            st.sweep(self.cfg(), now);
-            while st.sessions.len() >= self.cfg().max_sessions {
-                let Some(lru) = st
-                    .sessions
-                    .iter()
-                    .min_by_key(|(_, s)| s.last_seen)
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                if let Some(s) = st.sessions.remove(&lru)
-                    && let Some(g) = s.get
-                {
-                    g.close();
-                }
+            if let Some(r) = modern_only_answer(&st, &orig) {
+                return r;
             }
             match &mut st.init {
                 Init::Done(result) => {
                     sink.send(&json!({"jsonrpc": "2.0", "id": orig, "result": result}));
                     sink.close();
                 }
-                Init::InFlight { waiters } => waiters.push((orig, sink.clone())),
+                Init::InFlight { waiters, .. } => {
+                    waiters.retain(|(_, s)| !s.is_closed());
+                    waiters.push((orig, sink.clone()));
+                }
                 Init::None => {
                     if st.pending.len() >= self.cfg().max_in_flight {
                         return plain(StatusCode::SERVICE_UNAVAILABLE, "Too many requests.");
@@ -636,7 +1192,7 @@ impl Bridge {
                     st.pending.insert(
                         id,
                         Pending {
-                            owner: Owner::Session(sid.clone()),
+                            owner: Owner::Anon(id),
                             orig_id: orig,
                             sink: sink.clone(),
                             progress: None,
@@ -646,19 +1202,20 @@ impl Bridge {
                     );
                     st.init = Init::InFlight {
                         waiters: Vec::new(),
+                        provisional: Vec::new(),
                     };
+                    st.init_gen += 1;
                     forward_id = Some(id);
                 }
             }
-            st.sessions.insert(
-                sid.clone(),
-                Session {
-                    last_seen: now,
-                    get: None,
-                },
-            );
+            generation = st.init_gen;
         }
-        let guard = match forward_id {
+        let handshake = Handshake {
+            generation,
+            client_id,
+            sink: sink.clone(),
+        };
+        let mut guard = match forward_id {
             Some(id) => {
                 // Dropped while waiting for stdin room: the child never got
                 // it, so nobody may wait on it.
@@ -670,7 +1227,6 @@ impl Bridge {
                 });
                 if !self.write(&msg).await {
                     drop(unsent);
-                    self.state().sessions.remove(&sid);
                     return plain(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "The server is not running.",
@@ -681,8 +1237,84 @@ impl Bridge {
             }
             None => DropGuard::new(|| {}),
         };
-        let r = self.respond(sink, stream, guard);
-        self.finish(r, Some(&sid)).await
+
+        let left = init_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let mut held = hold(&mut stream, sse.then_some(left)).await;
+        if matches!(held, Held::TimedOut) {
+            match self.commit_provisional(&handshake, stream, guard, None) {
+                Ok(r) => return r,
+                // The reply came meanwhile and is queued.
+                Err((s, g)) => (stream, guard) = (s, g),
+            }
+            held = hold(&mut stream, None).await;
+        }
+        let Held::Msg(b) = held else {
+            return plain(StatusCode::SERVICE_UNAVAILABLE, STOPPED);
+        };
+        let reply: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+        if reply.get("result").is_some() {
+            let sid = self.mint_session(&mut self.state());
+            let r = if sse {
+                sse_response(self.sse_body(stream, guard).with_first(b))
+            } else {
+                drop(guard);
+                json_bytes_response(StatusCode::OK, b)
+            };
+            return with_session(r, &sid);
+        }
+        let Some(error) = reply.get("error") else {
+            // Not a reply: nothing routes anything else to this stream, but
+            // if it happens the head must not go out without a session.
+            return match self.commit_provisional(&handshake, stream, guard, Some(b)) {
+                Ok(r) => r,
+                Err(_) => plain(StatusCode::SERVICE_UNAVAILABLE, STOPPED),
+            };
+        };
+        // Rejected, and the child's error goes out as it is. If it says
+        // there is no `initialize` here but names no versions, start the probe
+        // that may show the child to be modern-only, for the next caller.
+        let probe = {
+            let mut st = self.state();
+            let wanted = !st.closed
+                && matches!(st.probe, Probe::NotSent)
+                && st.modern_only().is_none()
+                && error.pointer("/data/supported").is_none()
+                && looks_modern(error);
+            wanted.then(|| {
+                let id = st.next_id();
+                st.probe = Probe::InFlight { id, stale: false };
+                id
+            })
+        };
+        if let Some(id) = probe {
+            self.start_probe(id);
+        }
+        drop(guard);
+        json_bytes_response(StatusCode::BAD_REQUEST, b)
+    }
+
+    /// The child will not reply to the handshake in flight. Handlers still
+    /// holding their head see the stream end and answer 503; those whose
+    /// head is out get an error event and lose their provisional session.
+    fn stop_init(&self, st: &mut State) {
+        let Init::InFlight {
+            waiters,
+            provisional,
+        } = std::mem::replace(&mut st.init, Init::None)
+        else {
+            return;
+        };
+        for p in provisional {
+            if let Some(s) = st.sessions.remove(&p.sid)
+                && let Some(g) = s.get
+            {
+                g.close();
+            }
+            p.stopped();
+        }
+        for (_, sink) in waiters {
+            sink.close();
+        }
     }
 
     /// The first `initialize` never reached the child: forget it, and tell
@@ -692,12 +1324,7 @@ impl Bridge {
         if st.pending.remove(&id).is_none() {
             return;
         }
-        if let Init::InFlight { waiters } = std::mem::replace(&mut st.init, Init::None) {
-            for (wid, sink) in waiters {
-                sink.send(&stopped_error(&wid));
-                sink.close();
-            }
-        }
+        self.stop_init(&mut st);
     }
 
     async fn forward_request(
@@ -759,8 +1386,45 @@ impl Bridge {
         }
         unsent.disarm();
         let guard = self.post_guard(id);
+        if stateless {
+            return self.finish_stateless(sse, stream, guard).await;
+        }
         let r = self.respond(sink, stream, guard);
-        self.finish(r, None).await
+        self.finish(r).await
+    }
+
+    /// The answer to a 2026 request. Errors a 2026 server reports by HTTP
+    /// status get it, which needs the child's first message before the head
+    /// goes out: for SSE that wait is bounded by [`BridgeConfig::head_hold`].
+    /// The locals live on this future, so a client that disconnects while
+    /// it waits cancels the request like one that drops its stream.
+    async fn finish_stateless(
+        &self,
+        sse: bool,
+        mut stream: Stream,
+        guard: DropGuard,
+    ) -> Response<Body> {
+        let bound = sse.then_some(self.cfg().head_hold);
+        match hold(&mut stream, bound).await {
+            Held::Msg(b) => {
+                let code = mapped_status(&b);
+                if sse && code == StatusCode::OK {
+                    return sse_response(self.sse_body(stream, guard).with_first(b));
+                }
+                drop(guard);
+                json_bytes_response(code, b)
+            }
+            Held::Ended if sse => sse_response(self.sse_body(stream, guard).ended()),
+            Held::Ended => {
+                drop(guard);
+                plain(StatusCode::BAD_GATEWAY, "The server sent no response.")
+            }
+            Held::TimedOut => sse_response(self.sse_body(stream, guard)),
+        }
+    }
+
+    fn sse_body(&self, stream: Stream, guard: DropGuard) -> SseBody {
+        SseBody::new(stream, self.cfg().ping_interval, Some(guard))
     }
 
     async fn client_notification(&self, owner: Owner, msg: &mut Value) {
@@ -853,7 +1517,22 @@ impl Bridge {
         }
     }
 
+    /// 405 for GET and DELETE on a child known to be modern-only.
+    fn no_sessions(&self) -> Option<Response<Body>> {
+        self.state().modern_only()?;
+        let mut r = plain(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "This server speaks only MCP 2026-07-28 or later: no sessions, no GET stream.",
+        );
+        r.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("POST"));
+        Some(r)
+    }
+
     fn get(&self, req: &Request<Bytes>) -> Response<Body> {
+        if let Some(r) = self.no_sessions() {
+            return r;
+        }
         let sid = match self.session_of(req) {
             Ok(s) => s,
             Err(r) => return *r,
@@ -890,21 +1569,13 @@ impl Bridge {
             drop(st);
             b.refuse(dead);
         });
-        let mut r = Response::new(Body::Sse(SseBody::new(
-            stream,
-            self.cfg().ping_interval,
-            Some(guard),
-        )));
-        r.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/event-stream"),
-        );
-        r.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        r
+        sse_response(self.sse_body(stream, guard))
     }
 
     fn delete(&self, req: &Request<Bytes>) -> Response<Body> {
+        if let Some(r) = self.no_sessions() {
+            return r;
+        }
         let sid = match self.session_of(req) {
             Ok(s) => s,
             Err(r) => return *r,
@@ -988,18 +1659,57 @@ impl Bridge {
             return;
         };
         let mut st = self.state();
+        if let Some((publish, note)) = take_probe_answer(&mut st, id, &msg) {
+            drop(st);
+            if let Some(v) = publish {
+                self.publish_probe(id, v);
+            }
+            if let Some(n) = note {
+                self.event(BridgeEvent::Note(n));
+            }
+            return;
+        }
         let Some(p) = st.pending.remove(&id) else {
             tracing::debug!(id, "response to an unknown or cancelled request");
             return;
         };
         if p.init {
             let result = msg.get("result").cloned();
-            let waiters = match std::mem::replace(&mut st.init, Init::None) {
-                Init::InFlight { waiters } => waiters,
-                _ => Vec::new(),
+            let (waiters, provisional) = match std::mem::replace(&mut st.init, Init::None) {
+                Init::InFlight {
+                    waiters,
+                    provisional,
+                } => (waiters, provisional),
+                _ => (Vec::new(), Vec::new()),
             };
+            if let Some(error) = msg.get("error").cloned() {
+                st.init_rejected = Some(error);
+                for p in provisional {
+                    if let Some(s) = st.sessions.remove(&p.sid)
+                        && let Some(g) = s.get
+                    {
+                        g.close();
+                    }
+                }
+                st.adopt_init_evidence();
+            }
             if let Some(r) = result {
                 st.init = Init::Done(r);
+                st.init_rejected = None;
+                // A dual-era child may answer differently now: ask again.
+                // A verdict that only came from silence is as good as none,
+                // and the old probe's late answer is no longer evidence.
+                match &mut st.probe {
+                    Probe::Done {
+                        verdict: Verdict::Modern { .. },
+                        ..
+                    }
+                    | Probe::Done {
+                        by_timeout: true, ..
+                    } => st.probe = Probe::NotSent,
+                    Probe::InFlight { stale, .. } => *stale = true,
+                    _ => {}
+                }
             }
             for (wid, sink) in waiters {
                 let mut reply = msg.clone();
@@ -1122,6 +1832,59 @@ impl Bridge {
             self.event(BridgeEvent::ServerLog(l));
         }
         self.after_abandon(cancelled, dead);
+    }
+}
+
+/// Applies the child's answer to the bridge's own probe, if `id` is it.
+/// `Some((publish, note))`: it was; `publish` is the verdict for whoever
+/// waits, `note` a line for the log.
+fn take_probe_answer(
+    st: &mut State,
+    id: u64,
+    msg: &Value,
+) -> Option<(Option<Verdict>, Option<String>)> {
+    match st.probe {
+        Probe::InFlight { id: pid, stale } if pid == id => {
+            let verdict = classify(msg);
+            let note = verdict_note(&verdict);
+            st.probe = if stale {
+                Probe::NotSent
+            } else {
+                Probe::Done {
+                    verdict: verdict.clone(),
+                    by_timeout: false,
+                    late_id: None,
+                }
+            };
+            Some((Some(verdict), Some(note)))
+        }
+        Probe::Done {
+            late_id: Some(lid), ..
+        } if lid == id => {
+            let verdict = classify(msg);
+            if matches!(verdict, Verdict::Modern { .. }) {
+                st.probe = Probe::Done {
+                    verdict,
+                    by_timeout: false,
+                    late_id: None,
+                };
+                let note =
+                    format!("The server answered server/discover late; it speaks MCP {MODERN}.");
+                Some((None, Some(note)))
+            } else {
+                if let Probe::Done {
+                    late_id,
+                    by_timeout,
+                    ..
+                } = &mut st.probe
+                {
+                    *late_id = None;
+                    *by_timeout = false;
+                }
+                Some((None, None))
+            }
+        }
+        _ => None,
     }
 }
 

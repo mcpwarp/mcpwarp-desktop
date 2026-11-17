@@ -44,9 +44,17 @@ public clients will be mixed for a while.
 Decision: the bridge is a **transport bridge, not a protocol translator**. It
 implements the 2025-06-18/2025-11-25 Streamable HTTP shape on the public side
 (sessions, GET SSE) and passes stateless 2026-style requests through
-untouched. It never rewrites message bodies except JSON-RPC `id`s and
-progress tokens. A 2026 client talking to a 2025-only child negotiates down
-(or fails) exactly as it would against that server directly.
+untouched, once the child's era and the request's headers have been checked.
+It never rewrites a message of the child's except for JSON-RPC `id`s and
+progress tokens; the errors it sends itself are its own. It does learn each
+child process's era with a lazy `server/discover` probe (sent again after the
+first successful `initialize` if the earlier verdict was modern or only
+silence) and answers as an HTTP server of that era: a 2026 client talking to
+a 2025-only child gets a 400 that is not a modern error, so it falls back to
+`initialize` as it would against that server directly, and a 2025 client
+talking to a child known to be 2026-only gets a 400 naming the version it
+supports. The bridge names versions to 2025 clients only when it has
+evidence: the child's own error to `initialize`, or its answer to the probe.
 
 ## 1. `crates/stdio-bridge`
 
@@ -94,12 +102,17 @@ database server is surprising).
 
 | Situation | Bridge does |
 |---|---|
-| `initialize`, child not yet initialized | Forward it (id rewritten). Cache request params and result. Mint `Mcp-Session-Id` (128-bit random hex) on the response. |
-| `initialize`, child already initialized | Do not forward. Answer from the cached result with the caller's `id`; mint a new session id. |
+| `initialize`, child not yet initialized | Forward it (id rewritten). Cache request params and result. Mint `Mcp-Session-Id` (128-bit random hex) on a successful response only. A rejected `initialize` is a 400 with the child's error and no session; it is not cached. |
+| `initialize` rejected by a child that is then known to speak only 2026-07-28 or later | The rejection goes out as the child sent it (400, the client's id, no session). A child is known to be modern-only only if the rejection says "no `initialize` here" (-32601, -32022, or a `data.supported`) and either names only versions from 2026-07-28 on or, naming none, the probe found no older one; a probe that listed an older version, or answered with a legacy error, rules it out, and any other rejection (-32602, -32603, ...) is never cached. A rejection that says "no `initialize` here" but names no versions starts the probe if none has been sent, and is answered at once without waiting for it, so the next caller finds the verdict settled. A verdict that is only silence is overridden by such evidence. |
+| Any later 2025-shaped POST (`initialize` included) to a child known to be modern-only | Not forwarded: the bridge's own 400, JSON-RPC -32600 "This server speaks only MCP protocol version(s) ... and has no initialize handshake", `data.supported` listing them, no session. Notifications and responses get `id: null`. |
+| `initialize`, SSE form, no reply within 20 s | Commit 200 with a provisional session; it is removed if the reply turns out to be an error. |
+| `GET` / `DELETE` on a modern-only child | 405 `Allow: POST`. |
+| First request of a 2026 client to a child with no verdict yet | The bridge sends its own `server/discover` (15 s timeout, `DEFAULT_PROBE_TIMEOUT`) and the request waits behind it. A `DiscoverResult` or -32020/-32021/-32022 means modern; anything else, or no answer, means legacy. The probe is never cancelled; a late modern answer upgrades the verdict (a probe that never left the bridge is simply sent again by the next request). After the first successful `initialize` it is asked again, unless the earlier verdict was an explicit legacy answer. |
+| 2026 request to a legacy child | Not forwarded: 400, JSON-RPC -32600 (not a modern error), so a dual-era client falls back to `initialize`. |
 | `notifications/initialized` from a 2nd+ session | Swallow, 202. |
 | Request with a known session id | Forward; touch the session. |
 | Request with an unknown session id | 404 (spec: client must re-initialize). |
-| Request without a session id, `_meta["io.modelcontextprotocol/protocolVersion"]` present (2026 stateless) | Forward as the anonymous session. |
+| Request with `_meta["io.modelcontextprotocol/protocolVersion"]` (2026 stateless), whatever its `Mcp-Session-Id` | The session header is ignored. After the era check (legacy child: 400 -32600) and the header and `clientCapabilities` checks (below), forward as the anonymous session. |
 | Request without a session id, otherwise (non-initialize) | 400 "missing session". |
 | `DELETE` with a session id | Drop the session, 204. The child is untouched. |
 | Child exits | All sessions end. Next request with an old id → 404, so clients re-initialize against the new child, and the cache is rebuilt from the first new `initialize`. |
@@ -147,8 +160,23 @@ comment goes out every 15 s on idle streams (public proxies drop idle
 connections at ~100 s). No event ids and no `Last-Event-ID` resumption
 (optional in 2025, removed in 2026).
 
-`MCP-Protocol-Version` is passed through as is and not enforced; the child
-decides.
+2026 requests hold the SSE head for up to 2 s for the child's first message,
+so that the errors a 2026 HTTP server reports by status get it: -32020,
+-32021 and -32022 are 400, -32601 is 404; every other error, -32602
+included, stays inside the 200. A later error stays inside the 200 as well.
+The JSON form always waits for the final response and maps it. `initialize`
+holds up to 20 s (SSE form, counted from the request's arrival) for the same
+reason: a rejection is a 400 without a session. If the child has not replied
+by then, the head goes out as 200 with a provisional session, removed if the
+reply is an error and ended with an error event if the child stops first.
+
+On a 2026 request to a modern child the bridge validates
+`MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` against the body (400
+-32020, not forwarded; `Mcp-Name` only for `tools/call`, `prompts/get` and
+`resources/read`, base64 form `=?base64?...?=` decoded) and answers a
+missing `clientCapabilities` in `_meta` with 400 -32602 itself. A request to
+a legacy child gets the 400 -32600 refusal whatever its headers. The headers
+never reach the child (stdio has none) and `Mcp-Param-*` is ignored.
 
 ### Cancellation
 
@@ -844,9 +872,13 @@ Like the HTTP probe, but it installs and runs:
 1. Resolve the version (registry API).
 2. Install (as above), streaming npm/uv stderr lines as progress.
 3. Start a temporary bridge + child (not registered, not in config).
-4. Through the bridge's HTTP endpoint: `initialize` (2025-06-18, the probe's
+4. Through the bridge's HTTP endpoint: `server/discover` first (2026-07-28);
+   a server that is not modern gets `initialize` (2025-06-18, the probe's
    version), `notifications/initialized`, `tools/list` (follow
-   `nextCursor`, capped at 10 pages), `DELETE`. Extends `probe.rs` with
+   `nextCursor`, capped at 10 pages), `DELETE`; a modern one is listed
+   statelessly. A server whose `initialize` is refused after a non-modern
+   answer to discover gets `server/discover` once more (it may have been
+   slow to start). Extends `probe.rs` with
    `probe_tools(url) -> {info, tools: Vec<String>}` so it shares the
    JSON/SSE parsing.
 5. Stop the child (graceful stop), keep the install for Add.

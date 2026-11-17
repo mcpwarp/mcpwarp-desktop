@@ -12,6 +12,7 @@ license.workspace = true
 test-util = []
 
 [dependencies]
+base64 = { workspace = true }
 bytes = { workspace = true }
 getrandom = { workspace = true }
 http = { workspace = true }

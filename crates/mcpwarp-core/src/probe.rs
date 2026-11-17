@@ -200,10 +200,11 @@ enum Negotiated<T> {
 }
 
 /// `server/discover` for at most `discover_budget` (and half of `total`),
-/// then `initialize` with what is left of `total`. If discover only timed out
-/// and `initialize` is then refused with a JSON-RPC error (`init` returns
-/// whether it was), the server is alive but modern and was slow: discover once
-/// more with what is left.
+/// then `initialize` with what is left of `total`. If discover came back
+/// non-modern and `initialize` is then refused with a JSON-RPC error (`init`
+/// returns whether it was), the server is alive but may be modern and have
+/// been slow, or been taken for legacy while booting: discover once more with
+/// what is left.
 async fn negotiate<T, Fut>(
     client: &reqwest::Client,
     url: &str,
@@ -215,7 +216,7 @@ where
     Fut: Future<Output = (T, bool)>,
 {
     let deadline = Instant::now() + total;
-    let slow = match discover(client, url, discover_budget.min(total / 2)).await {
+    match discover(client, url, discover_budget.min(total / 2)).await {
         Discover::Found { info, version } => {
             return Negotiated::Modern {
                 info,
@@ -231,10 +232,10 @@ where
             };
         }
         Discover::NoConnection(detail) => return Negotiated::NoConnection(detail),
-        Discover::Legacy { timed_out } => timed_out,
-    };
+        Discover::Legacy { .. } => {}
+    }
     let (init, refused) = init(remaining(deadline)).await;
-    if !(slow && refused) {
+    if !refused {
         return Negotiated::Legacy(init);
     }
     match discover(client, url, remaining(deadline)).await {
@@ -364,7 +365,8 @@ enum Discover {
 }
 
 /// `server/discover` within `budget`. Classified by JSON-RPC error code, not
-/// HTTP status: the stdio bridge returns a child's errors inside a 200.
+/// HTTP status: the body is read whatever the status, and the stdio bridge
+/// answers 400/404 for modern errors and 400 -32600 for a legacy child.
 async fn discover(client: &reqwest::Client, url: &str, budget: Duration) -> Discover {
     let deadline = Instant::now() + budget;
     let mut version = MODERN_PROTOCOL_VERSION.to_owned();
@@ -1503,6 +1505,30 @@ mod tests {
                 assert!(matches!(o, Outcome::NotMcp(_)), "{via:?}: {o:?}");
                 assert_eq!(sent(&server).await.len(), 2);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_modern_server_refused_quickly_while_booting_is_found_by_the_second_discover() {
+        for via in BOTH {
+            let server = MockServer::start().await;
+            // Not a timeout: an answer, as the stdio bridge gives while it
+            // takes a booting child for a legacy one.
+            Mock::given(method("POST"))
+                .and(body_string_contains("\"method\":\"server/discover\""))
+                .respond_with(rpc_error(400, -32600, json!(null)))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            modern_tools(&server).await;
+            on_method(&server, "initialize", rpc_error(400, -32601, json!(null))).await;
+            let o = run(via, &url(&server)).await;
+            assert_ok(o, via, "modern", "2026-07-28", &["a", "b", "c"]);
+            let sent = sent(&server).await;
+            assert_eq!(
+                sent[..3],
+                ["server/discover", "initialize", "server/discover"]
+            );
         }
     }
 

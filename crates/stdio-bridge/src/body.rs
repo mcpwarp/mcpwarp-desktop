@@ -101,6 +101,12 @@ impl Stream {
             Some(Item::End) | None => None,
         }
     }
+
+    /// The next item as queued. The caller takes over the byte accounting:
+    /// the message stays counted until [`SseBody::with_first`] emits it.
+    pub(crate) async fn recv_item(&mut self) -> Option<Item> {
+        self.rx.recv().await
+    }
 }
 
 /// Runs a closure when dropped: tells the bridge a client went away.
@@ -130,6 +136,8 @@ pub struct SseBody {
     stream: Stream,
     ping: Interval,
     done: bool,
+    /// A message already taken off `stream`, to go out first.
+    first: Option<Bytes>,
     _guard: Option<DropGuard>,
 }
 
@@ -142,8 +150,21 @@ impl SseBody {
             stream,
             ping,
             done: false,
+            first: None,
             _guard: guard,
         }
+    }
+
+    /// Sends `msg`, taken with [`Stream::recv_item`], before anything else.
+    pub(crate) fn with_first(mut self, msg: Bytes) -> Self {
+        self.first = Some(msg);
+        self
+    }
+
+    /// A body over a stream whose end was already taken: no events at all.
+    pub(crate) fn ended(mut self) -> Self {
+        self.done = true;
+        self
     }
 }
 
@@ -182,6 +203,11 @@ impl http_body::Body for Body {
         match self.get_mut() {
             Body::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
             Body::Sse(s) => {
+                if let Some(b) = s.first.take() {
+                    s.stream.queued.fetch_sub(b.len(), Ordering::SeqCst);
+                    s.ping.reset();
+                    return Poll::Ready(Some(Ok(Frame::data(sse_event(&b)))));
+                }
                 if s.done {
                     return Poll::Ready(None);
                 }

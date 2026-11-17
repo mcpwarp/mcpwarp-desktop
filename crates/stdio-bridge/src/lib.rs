@@ -27,6 +27,11 @@ pub use process::{ChildPipes, ChildProcess, Exit, FORK_LOCK, LaunchSpec, StopTim
 pub use server::StdioServer;
 pub use stderr::strip_ansi;
 
+/// How long the bridge's own `server/discover` waits for an answer by
+/// default. Long, because a cold-starting modern child that has not answered
+/// by then is taken for a legacy one.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Limits and timings of one bridge. The defaults are the documented ones.
 #[derive(Clone, Debug)]
 pub struct BridgeConfig {
@@ -47,6 +52,14 @@ pub struct BridgeConfig {
     pub ping_interval: Duration,
     /// Lines queued for the child's stdin; POST handlers wait beyond.
     pub stdin_queue: usize,
+    /// The bridge's own `server/discover`: longest wait for an answer.
+    pub probe_timeout: Duration,
+    /// SSE answer to a stateless request: longest wait for the first message
+    /// before committing 200.
+    pub head_hold: Duration,
+    /// SSE answer to `initialize`: longest wait for the child's reply before
+    /// committing 200 with a provisional session.
+    pub init_hold: Duration,
 }
 
 impl Default for BridgeConfig {
@@ -61,6 +74,9 @@ impl Default for BridgeConfig {
             max_sessions: 32,
             ping_interval: Duration::from_secs(15),
             stdin_queue: 64,
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+            head_hold: Duration::from_secs(2),
+            init_hold: Duration::from_secs(20),
         }
     }
 }

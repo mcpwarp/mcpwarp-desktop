@@ -2523,37 +2523,65 @@ async fn a_replaced_supervisors_late_reach_never_lands() {
 async fn probe_era(
     era: stdio_bridge::testing::FakeEra,
 ) -> Result<crate::probe::ToolsInfo, crate::probe::ToolsError> {
+    probe_era_logged(
+        era,
+        None,
+        stdio_bridge::BridgeConfig::default(),
+        Duration::from_secs(2),
+    )
+    .await
+    .0
+}
+
+/// `probe_era` with a child that takes `boot` to start answering, a bridge
+/// with `bridge_cfg`, `hello` for the probe, and what reached the bridge over
+/// HTTP, in order (the HTTP method, or the JSON-RPC method of a POST).
+async fn probe_era_logged(
+    era: stdio_bridge::testing::FakeEra,
+    boot: Option<Duration>,
+    bridge_cfg: stdio_bridge::BridgeConfig,
+    hello: Duration,
+) -> (
+    Result<crate::probe::ToolsInfo, crate::probe::ToolsError>,
+    Vec<String>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (rd, wr, task) = FakeServer::pipe(FakeConfig {
         tools: 3,
         era,
+        boot,
         ..FakeConfig::default()
     });
-    let bridge = Bridge::new(
-        rd,
-        wr,
-        stdio_bridge::BridgeConfig::default(),
-        stdio_bridge::no_events(),
-    );
-    let b = bridge.clone();
+    let bridge = Bridge::new(rd, wr, bridge_cfg, stdio_bridge::no_events());
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (b, seen) = (bridge.clone(), log.clone());
     let web = tokio::spawn(stdio_bridge::testing::serve_http(
         listener,
         "/mcp".to_owned(),
         move |req| {
-            let b = b.clone();
-            async move { b.handle(req).await }
+            let (b, seen) = (b.clone(), seen.clone());
+            async move {
+                let rpc = serde_json::from_slice::<Value>(req.body())
+                    .ok()
+                    .and_then(|v| v["method"].as_str().map(str::to_owned));
+                seen.lock()
+                    .unwrap()
+                    .push(rpc.unwrap_or_else(|| req.method().to_string()));
+                b.handle(req).await
+            }
         },
     ));
     let timeouts = crate::probe::ToolsTimeouts {
-        hello: Duration::from_secs(2),
+        hello,
         list: Duration::from_secs(5),
     };
     let r =
         crate::probe::probe_tools(&format!("http://127.0.0.1:{port}/mcp"), timeouts, |_| {}).await;
     web.abort();
     task.abort();
-    r
+    let log = log.lock().unwrap().clone();
+    (r, log)
 }
 
 #[tokio::test]
@@ -2576,11 +2604,51 @@ async fn a_dual_child_is_taken_modern() {
 
 #[tokio::test]
 async fn a_legacy_child_that_errors_before_initialize_is_listed_after_fallback() {
-    let t = probe_era(stdio_bridge::testing::FakeEra::Legacy)
-        .await
-        .unwrap();
+    let (t, log) = probe_era_logged(
+        stdio_bridge::testing::FakeEra::Legacy,
+        None,
+        stdio_bridge::BridgeConfig::default(),
+        Duration::from_secs(2),
+    )
+    .await;
+    let t = t.unwrap();
     assert_ne!(t.info.protocol_version.as_deref(), Some("2026-07-28"));
     assert!(t.tools.iter().any(|n| n == "echo"), "{:?}", t.tools);
+    // Refused at once by the bridge, then the 2025 handshake, and the probe's
+    // session ended.
+    assert_eq!(
+        log,
+        [
+            "server/discover",
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "DELETE"
+        ]
+    );
+}
+
+/// A modern child that has not started answering when the bridge's own
+/// probe runs out is taken for a legacy one for now; its late answer makes
+/// it modern, and the probe retries `server/discover` once `initialize` has
+/// been turned down.
+#[tokio::test]
+async fn a_modern_child_that_boots_slowly_is_found() {
+    let (t, log) = probe_era_logged(
+        stdio_bridge::testing::FakeEra::Modern,
+        Some(Duration::from_millis(1500)),
+        stdio_bridge::BridgeConfig {
+            probe_timeout: Duration::from_millis(300),
+            ..stdio_bridge::BridgeConfig::default()
+        },
+        Duration::from_secs(8),
+    )
+    .await;
+    let t = t.unwrap();
+    assert_eq!(t.info.protocol_version.as_deref(), Some("2026-07-28"));
+    assert!(t.tools.iter().any(|n| n == "echo"), "{:?}", t.tools);
+    let discovers = log.iter().filter(|m| *m == "server/discover").count();
+    assert_eq!(discovers, 2, "{log:?}");
 }
 
 #[tokio::test]
