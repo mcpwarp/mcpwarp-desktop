@@ -16,9 +16,14 @@ const NEXT: u64 = 100;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn ctx(closed: bool) -> EraCtx {
+    ctx_for(Role::Both, closed)
+}
+
+fn ctx_for(role: Role, closed: bool) -> EraCtx {
     EraCtx {
         closed,
         probe_timeout: PROBE_TIMEOUT,
+        role,
     }
 }
 
@@ -49,6 +54,7 @@ impl Snap {
 struct Row {
     name: &'static str,
     start: Snap,
+    role: Role,
     closed: bool,
     at: u64,
     event: EraEvent,
@@ -107,9 +113,11 @@ enum EventKind {
     InitReplyOk,
     InitReplyBoth,
     InitRejectionRelayed,
+    Abandoned,
+    ModernNotification,
 }
 
-const EVENT_KINDS: [EventKind; 10] = [
+const EVENT_KINDS: [EventKind; 12] = [
     EventKind::ModernRequest,
     EventKind::Traffic2025,
     EventKind::ResponseToProbe,
@@ -120,14 +128,27 @@ const EVENT_KINDS: [EventKind; 10] = [
     EventKind::InitReplyOk,
     EventKind::InitReplyBoth,
     EventKind::InitRejectionRelayed,
+    EventKind::Abandoned,
+    EventKind::ModernNotification,
+];
+
+/// The events whose handling reads the bridge's role.
+const ROLE_EVENT_KINDS: [EventKind; 5] = [
+    EventKind::ModernRequest,
+    EventKind::Traffic2025,
+    EventKind::InitRejectionRelayed,
+    EventKind::Abandoned,
+    EventKind::ModernNotification,
 ];
 
 /// `close()` drains `pending` under the lock, so a reply to the forwarded
-/// `initialize` can no longer be matched to it: these never arrive closed.
-const NEVER_CLOSED: [EventKind; 3] = [
+/// `initialize` can no longer be matched to it, and a request can no longer
+/// be abandoned: these never arrive closed.
+const NEVER_CLOSED: [EventKind; 4] = [
     EventKind::InitReplyError,
     EventKind::InitReplyOk,
     EventKind::InitReplyBoth,
+    EventKind::Abandoned,
 ];
 
 fn state_kind(probe: &Probe) -> StateKind {
@@ -182,6 +203,8 @@ fn event_kind(probe: &Probe, event: &EraEvent) -> EventKind {
             (false, false) => panic!("the shell never sends a reply with neither"),
         },
         EraEvent::InitRejectionRelayed { .. } => EventKind::InitRejectionRelayed,
+        EraEvent::Abandoned { .. } => EventKind::Abandoned,
+        EraEvent::ModernNotification => EventKind::ModernNotification,
     }
 }
 
@@ -190,16 +213,18 @@ enum Entry {
     Trace(Trace),
     /// A cell no sequence of events can reach, and why.
     Impossible {
+        role: Role,
         state: StateKind,
         event: EventKind,
         why: &'static str,
     },
 }
 
-/// Every (state, event, closed) a row or trace runs through.
-fn visited(entry: &Entry) -> Vec<(StateKind, EventKind, bool)> {
+/// Every (role, state, event, closed) a row or trace runs through.
+fn visited(entry: &Entry) -> Vec<(Role, StateKind, EventKind, bool)> {
     match entry {
         Entry::Row(r) => vec![(
+            r.role,
             state_kind(&r.start.probe),
             event_kind(&r.start.probe, &r.event),
             r.closed,
@@ -209,6 +234,7 @@ fn visited(entry: &Entry) -> Vec<(StateKind, EventKind, bool)> {
             let mut cells = Vec::new();
             for st in &t.steps {
                 cells.push((
+                    Role::Both,
                     state_kind(&state.probe),
                     event_kind(&state.probe, &st.event),
                     st.closed,
@@ -225,7 +251,9 @@ fn name_of(entry: &Entry) -> String {
     match entry {
         Entry::Row(r) => r.name.to_owned(),
         Entry::Trace(t) => t.name.to_owned(),
-        Entry::Impossible { state, event, .. } => format!("{state:?} x {event:?}"),
+        Entry::Impossible {
+            role, state, event, ..
+        } => format!("{role:?} {state:?} x {event:?}"),
     }
 }
 
@@ -240,6 +268,7 @@ fn row(
     Entry::Row(Row {
         name,
         start,
+        role: Role::Both,
         closed: false,
         at: now,
         event,
@@ -1239,6 +1268,13 @@ fn refuse(versions: &[&str]) -> Vec<EraEffect> {
     }]
 }
 
+/// What a `Role::Modern` bridge refuses with: `None` names no version.
+fn refuse_role(versions: Option<&[&str]>) -> Vec<EraEffect> {
+    vec![EraEffect::RefuseModernRole {
+        supported: versions.map(|v| v.iter().map(|v| (*v).to_owned()).collect()),
+    }]
+}
+
 /// 2025 traffic against `probe` and the child's last rejection: the state
 /// never changes.
 fn gate(
@@ -1567,8 +1603,454 @@ fn section_impossible() -> Vec<Entry> {
     ];
     cells
         .into_iter()
-        .map(|(event, state, why)| Entry::Impossible { state, event, why })
+        .map(|(event, state, why)| Entry::Impossible {
+            role: Role::Both,
+            state,
+            event,
+            why,
+        })
         .collect()
+}
+
+fn in_role(role: Role, entry: Entry) -> Entry {
+    let Entry::Row(r) = entry else { unreachable!() };
+    Entry::Row(Row { role, ..r })
+}
+
+/// One probe state of each kind, named.
+fn state_samples() -> [(&'static str, Probe); 7] {
+    [
+        ("not_sent", ns()),
+        ("in_flight", fly(100)),
+        ("in_flight_stale", stale(100)),
+        ("settled_modern", modern(M26, 1)),
+        ("settled_legacy", explicit(1)),
+        ("soft_idle", soft(1, &[], 1, None)),
+        ("soft_probing", soft(1, &[101], 1, Some(101))),
+    ]
+}
+
+fn named(prefix: &str, state: &str) -> &'static str {
+    Box::leak(format!("{prefix}_{state}").into_boxed_str())
+}
+
+/// A row for `event` in every probe state, which it never changes.
+fn in_every_state(
+    prefix: &str,
+    role: Role,
+    event: EraEvent,
+    effects: Vec<EraEffect>,
+) -> Vec<Entry> {
+    state_samples()
+        .into_iter()
+        .map(|(state, probe)| {
+            let start = s(probe);
+            in_role(
+                role,
+                row(
+                    named(prefix, state),
+                    start.clone(),
+                    3,
+                    event.clone(),
+                    effects.clone(),
+                    start,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn section_roles() -> Vec<Entry> {
+    use EraEffect::{Answer, Cancel, Discard, Forward};
+    use Role::{Both, Legacy, Modern};
+    let abandoned = |discover| EraEvent::Abandoned { discover };
+    let mut entries = Vec::new();
+
+    // A 2025-only process is never probed: the 2026 request is refused at once.
+    entries.extend(in_every_state(
+        "legacy_role_refuses_a_2026_request",
+        Legacy,
+        EraEvent::ModernRequest,
+        vec![Answer(Verdict::Legacy)],
+    ));
+    let start = s(ns());
+    entries.push(in_role(
+        Legacy,
+        closed_row(
+            "legacy_role_closed_is_unavailable",
+            start.clone(),
+            3,
+            EraEvent::ModernRequest,
+            vec![EraEffect::Unavailable],
+            start,
+        ),
+    ));
+    // A rejection of `initialize` that looks modern asks the shared child;
+    // a 2025-only process is not asked.
+    entries.extend(
+        state_samples()
+            .into_iter()
+            .map(|(state, probe)| {
+                let start = after_rejection(probe, rej_bare());
+                in_role(
+                    Legacy,
+                    row(
+                        named("legacy_role_never_probes_after_a_rejection", state),
+                        start.clone(),
+                        3,
+                        relayed(rej_bare()),
+                        vec![],
+                        start,
+                    ),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    // A 2026 process probes first and keeps its verdict as the shared one
+    // does, background re-probe included.
+    let modern_request = |name, start: Snap, now, effects, end| {
+        in_role(
+            Modern,
+            row(name, start, now, EraEvent::ModernRequest, effects, end),
+        )
+    };
+    entries.extend([
+        modern_request(
+            "modern_role_probes_first",
+            s(ns()),
+            0,
+            vec![EraEffect::Wait { id: 101 }, send(101)],
+            snap(fly(101), None, 101),
+        ),
+        modern_request(
+            "modern_role_joins_the_probe",
+            s(fly(100)),
+            3,
+            vec![EraEffect::Wait { id: 100 }],
+            s(fly(100)),
+        ),
+        modern_request(
+            "modern_role_joins_a_stale_probe",
+            s(stale(100)),
+            3,
+            vec![EraEffect::Wait { id: 100 }],
+            s(stale(100)),
+        ),
+        modern_request(
+            "modern_role_answers_a_settled_modern_from_cache",
+            s(modern(M26, 1)),
+            3,
+            vec![Answer(modern_v(M26))],
+            s(modern(M26, 1)),
+        ),
+        modern_request(
+            "modern_role_answers_a_settled_legacy_from_cache",
+            s(explicit(1)),
+            3,
+            vec![Answer(Verdict::Legacy)],
+            s(explicit(1)),
+        ),
+        modern_request(
+            "modern_role_answers_a_soft_verdict_not_yet_due",
+            s(soft(1, &[], 1, None)),
+            3,
+            vec![Answer(Verdict::Legacy)],
+            s(soft(1, &[], 1, None)),
+        ),
+        modern_request(
+            "modern_role_answers_a_soft_verdict_and_reprobes_in_the_background",
+            s(soft(0, &[100], 0, None)),
+            15,
+            vec![Answer(Verdict::Legacy), send(101)],
+            snap(soft(0, &[100, 101], 0, Some(101)), None, 101),
+        ),
+        modern_request(
+            "modern_role_does_not_repeat_a_background_probe",
+            s(soft(1, &[101], 1, Some(101))),
+            3,
+            vec![Answer(Verdict::Legacy)],
+            s(soft(1, &[101], 1, Some(101))),
+        ),
+    ]);
+    let start = s(ns());
+    entries.push(in_role(
+        Modern,
+        closed_row(
+            "modern_role_closed_is_unavailable",
+            start.clone(),
+            3,
+            EraEvent::ModernRequest,
+            vec![EraEffect::Unavailable],
+            start,
+        ),
+    ));
+
+    // A 2026 process refuses all 2025 traffic, naming only 2026 versions,
+    // or none if its probe settled that it speaks none.
+    for (state, probe) in state_samples() {
+        let effects = match state {
+            "settled_legacy" => refuse_role(None),
+            _ => refuse_role(Some(M26)),
+        };
+        entries.push(in_role(
+            Modern,
+            gate(
+                named("modern_role_refuses_2025_traffic", state),
+                probe,
+                None,
+                effects,
+            ),
+        ));
+    }
+    entries.push(in_role(
+        Modern,
+        gate(
+            "modern_role_names_only_the_2026_versions_of_a_dual_answer",
+            modern(&["2025-06-18", "2026-07-28"], 1),
+            None,
+            refuse_role(Some(M26)),
+        ),
+    ));
+    entries.push(in_role(
+        Modern,
+        gate(
+            "modern_role_names_the_later_versions_too",
+            modern(&["2026-07-28", "2027-01-01"], 1),
+            None,
+            refuse_role(Some(&["2026-07-28", "2027-01-01"])),
+        ),
+    ));
+    entries.push(in_role(
+        Modern,
+        gate(
+            "modern_role_without_listed_versions_names_2026",
+            modern(&[], 1),
+            None,
+            refuse_role(Some(M26)),
+        ),
+    ));
+    entries.push(in_role(
+        Modern,
+        gate(
+            "modern_role_ignores_the_childs_rejection_of_initialize",
+            explicit(1),
+            Some(rej_modern()),
+            refuse_role(None),
+        ),
+    ));
+    let start = snap(ns(), Some(rej_modern()), NEXT);
+    entries.push(in_role(
+        Modern,
+        closed_row(
+            "modern_role_closed_does_not_change_the_gate",
+            start.clone(),
+            3,
+            EraEvent::Traffic2025,
+            refuse_role(Some(M26)),
+            start,
+        ),
+    ));
+
+    // A 2025 process only refuses what its child said it refuses itself.
+    for (state, probe) in state_samples() {
+        entries.push(in_role(
+            Legacy,
+            gate(
+                named("legacy_role_passes_2025_traffic", state),
+                probe,
+                None,
+                vec![],
+            ),
+        ));
+    }
+    entries.push(in_role(
+        Legacy,
+        gate(
+            "legacy_role_refuses_after_a_modern_only_rejection_not_sent",
+            ns(),
+            Some(rej_modern()),
+            refuse(M26),
+        ),
+    ));
+    entries.push(in_role(
+        Legacy,
+        gate(
+            "legacy_role_refuses_after_a_modern_only_rejection_in_flight",
+            fly(100),
+            Some(rej_modern()),
+            refuse(M26),
+        ),
+    ));
+    entries.push(in_role(
+        Legacy,
+        gate(
+            "legacy_role_refuses_after_a_modern_only_rejection_in_stale_flight",
+            stale(100),
+            Some(rej_modern()),
+            refuse(M26),
+        ),
+    ));
+    entries.push(in_role(
+        Legacy,
+        gate(
+            "legacy_role_refuses_after_a_modern_only_rejection_settled_modern",
+            modern(M26, 1),
+            Some(rej_modern()),
+            refuse(M26),
+        ),
+    ));
+    entries.push(in_role(
+        Legacy,
+        gate(
+            "legacy_role_passes_after_a_modern_only_rejection_settled_legacy",
+            explicit(1),
+            Some(rej_modern()),
+            vec![],
+        ),
+    ));
+    entries.push(in_role(
+        Legacy,
+        gate(
+            "legacy_role_refuses_after_a_modern_only_rejection_soft_idle",
+            soft(1, &[], 1, None),
+            Some(rej_modern()),
+            refuse(M26),
+        ),
+    ));
+    entries.push(in_role(
+        Legacy,
+        gate(
+            "legacy_role_refuses_after_a_modern_only_rejection_soft_probing",
+            soft(1, &[101], 1, Some(101)),
+            Some(rej_modern()),
+            refuse(M26),
+        ),
+    ));
+    let start = snap(ns(), Some(rej_modern()), NEXT);
+    entries.push(in_role(
+        Legacy,
+        closed_row(
+            "legacy_role_closed_does_not_change_the_gate",
+            start.clone(),
+            3,
+            EraEvent::Traffic2025,
+            refuse(M26),
+            start,
+        ),
+    ));
+
+    // A stateless request whose client left: cancelled the way the child's
+    // era wants it, and a forwarded `server/discover` is let finish.
+    entries.extend(in_every_state(
+        "shared_cancels_bare",
+        Both,
+        abandoned(false),
+        vec![Cancel { enveloped: false }],
+    ));
+    entries.extend(in_every_state(
+        "shared_cancels_a_discover_too",
+        Both,
+        abandoned(true),
+        vec![Cancel { enveloped: false }],
+    ));
+    entries.extend(in_every_state(
+        "modern_role_cancels_enveloped",
+        Modern,
+        abandoned(false),
+        vec![Cancel { enveloped: true }],
+    ));
+    entries.extend(in_every_state(
+        "modern_role_lets_a_discover_finish",
+        Modern,
+        abandoned(true),
+        vec![],
+    ));
+    entries.extend(in_every_state(
+        "legacy_role_cancels_bare",
+        Legacy,
+        abandoned(false),
+        vec![Cancel { enveloped: false }],
+    ));
+
+    // A 2026 notification is dropped by a 2025-only process.
+    entries.extend(in_every_state(
+        "shared_forwards_a_2026_notification",
+        Both,
+        EraEvent::ModernNotification,
+        vec![Forward],
+    ));
+    entries.extend(in_every_state(
+        "modern_role_forwards_a_2026_notification",
+        Modern,
+        EraEvent::ModernNotification,
+        vec![Forward],
+    ));
+    entries.extend(in_every_state(
+        "legacy_role_discards_a_2026_notification",
+        Legacy,
+        EraEvent::ModernNotification,
+        vec![Discard],
+    ));
+    let start = s(ns());
+    entries.push(closed_row(
+        "closed_still_forwards_a_2026_notification",
+        start.clone(),
+        3,
+        EraEvent::ModernNotification,
+        vec![Forward],
+        start.clone(),
+    ));
+    entries.push(in_role(
+        Modern,
+        closed_row(
+            "modern_role_closed_still_forwards_a_2026_notification",
+            start.clone(),
+            3,
+            EraEvent::ModernNotification,
+            vec![Forward],
+            start.clone(),
+        ),
+    ));
+    entries.push(in_role(
+        Legacy,
+        closed_row(
+            "legacy_role_closed_still_discards_a_2026_notification",
+            start.clone(),
+            3,
+            EraEvent::ModernNotification,
+            vec![Discard],
+            start,
+        ),
+    ));
+    entries.extend(in_every_state(
+        "legacy_role_cancels_a_discover_bare_too",
+        Legacy,
+        abandoned(true),
+        vec![Cancel { enveloped: false }],
+    ));
+
+    // A rejection of `initialize` is relayed only for a handshake the bridge
+    // forwarded, and a `Modern` bridge forwards none.
+    let start = after_rejection(ns(), rej_bare());
+    entries.push(in_role(
+        Legacy,
+        closed_row(
+            "legacy_role_closed_does_not_probe_after_a_rejection",
+            start.clone(),
+            3,
+            relayed(rej_bare()),
+            vec![],
+            start,
+        ),
+    ));
+    const NEVER_FORWARDED: &str = "a `Modern` bridge refuses every `initialize` without forwarding it, so no rejection comes back to relay";
+    entries.extend(STATE_KINDS.map(|state| Entry::Impossible {
+        role: Modern,
+        state,
+        event: EventKind::InitRejectionRelayed,
+        why: NEVER_FORWARDED,
+    }));
+    entries
 }
 
 fn table() -> Vec<Entry> {
@@ -1581,11 +2063,14 @@ fn table() -> Vec<Entry> {
     all.extend(section_d());
     all.extend(section_e());
     all.extend(section_f());
+    all.extend(section_roles());
     all
 }
 
 fn check_row(r: &Row) -> Option<String> {
-    let (end, fx) = r.start.run(r.event.clone(), at(r.at), &ctx(r.closed));
+    let (end, fx) = r
+        .start
+        .run(r.event.clone(), at(r.at), &ctx_for(r.role, r.closed));
     mismatch(r.name, &fx, &r.effects, &end, &r.end)
 }
 
@@ -1647,7 +2132,7 @@ fn the_table() {
 
 #[test]
 fn the_table_covers_every_state_and_event() {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     let entries = table();
     let mut names = BTreeSet::new();
@@ -1656,44 +2141,65 @@ fn the_table_covers_every_state_and_event() {
         assert!(names.insert(n.clone()), "two entries are named {n}");
     }
 
-    let mut run: BTreeSet<(StateKind, EventKind)> = BTreeSet::new();
-    let mut closed: BTreeSet<EventKind> = BTreeSet::new();
-    for (state, event, was_closed) in entries.iter().flat_map(visited) {
-        run.insert((state, event));
+    let mut run: Vec<(Role, StateKind, EventKind)> = Vec::new();
+    let mut closed: Vec<(Role, EventKind)> = Vec::new();
+    for (role, state, event, was_closed) in entries.iter().flat_map(visited) {
+        run.push((role, state, event));
         if was_closed {
-            closed.insert(event);
+            closed.push((role, event));
         }
     }
-    let impossible: BTreeMap<(StateKind, EventKind), &str> = entries
+    let impossible: Vec<(Role, StateKind, EventKind, &str)> = entries
         .iter()
         .filter_map(|e| match e {
-            Entry::Impossible { state, event, why } => Some(((*state, *event), *why)),
+            Entry::Impossible {
+                role,
+                state,
+                event,
+                why,
+            } => Some((*role, *state, *event, *why)),
             _ => None,
         })
         .collect();
+    let is_impossible = |role, state, event| {
+        impossible
+            .iter()
+            .any(|(r, s, e, _)| (*r, *s, *e) == (role, state, event))
+    };
 
     let mut problems = Vec::new();
-    for state in STATE_KINDS {
-        for event in EVENT_KINDS {
-            match (
-                run.contains(&(state, event)),
-                impossible.get(&(state, event)),
-            ) {
-                (false, None) => problems.push(format!("{state:?} x {event:?} has no entry")),
-                (true, Some(_)) => {
-                    problems.push(format!("{state:?} x {event:?} is both run and impossible"));
+    // The shared role takes every event; the others the events that read it.
+    let roles: [(Role, &[EventKind]); 3] = [
+        (Role::Both, &EVENT_KINDS),
+        (Role::Legacy, &ROLE_EVENT_KINDS),
+        (Role::Modern, &ROLE_EVENT_KINDS),
+    ];
+    for (role, events) in roles {
+        for state in STATE_KINDS {
+            for &event in events {
+                match (
+                    run.contains(&(role, state, event)),
+                    is_impossible(role, state, event),
+                ) {
+                    (false, false) => {
+                        problems.push(format!("{role:?} {state:?} x {event:?} has no entry"));
+                    }
+                    (true, true) => problems.push(format!(
+                        "{role:?} {state:?} x {event:?} is both run and impossible"
+                    )),
+                    _ => {}
                 }
-                _ => {}
+            }
+        }
+        for &event in events {
+            let unreachable = STATE_KINDS.iter().all(|&s| is_impossible(role, s, event));
+            if !NEVER_CLOSED.contains(&event) && !unreachable && !closed.contains(&(role, event)) {
+                problems.push(format!("{role:?} {event:?} has no closed entry"));
             }
         }
     }
-    for event in EVENT_KINDS {
-        if !NEVER_CLOSED.contains(&event) && !closed.contains(&event) {
-            problems.push(format!("{event:?} has no closed entry"));
-        }
-    }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
-    assert!(impossible.values().all(|why| !why.is_empty()));
+    assert!(impossible.iter().all(|(_, _, _, why)| !why.is_empty()));
 }
 
 #[test]

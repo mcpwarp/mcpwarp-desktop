@@ -4,7 +4,7 @@
 //! result replayed to later sessions. Only `id`, `method`, progress tokens,
 //! cancellation ids and subscription ids are ever looked at or rewritten.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -21,7 +21,9 @@ use crate::stderr::LineGate;
 use crate::{BridgeConfig, BridgeEvent, EventSink, random_hex};
 
 mod era;
-use era::{EraCtx, EraEffect, EraEvent, EraState, MODERN, Probe, ProbeReply, Verdict, error_code};
+use era::{
+    EraCtx, EraEffect, EraEvent, EraState, MODERN, Probe, ProbeReply, Role, Verdict, error_code,
+};
 #[cfg(test)]
 use era::{MAX_REPROBE_WAIT, PROBE_IDS, reprobe_wait};
 
@@ -40,12 +42,17 @@ const LISTEN_NEEDS_SSE: &str = "subscriptions/listen is answered only as an SSE 
 /// from a bridge id by value. Fits an `i32` and a `u32`, which some SDKs
 /// (rmcp before 0.7) use for request ids, and leaves about 10^9 ids.
 const FIRST_ID: u64 = 1 << 30;
+/// The 2026 envelope on the bridge's own messages to a 2026 process.
+fn envelope() -> Value {
+    json!({
+        META_VERSION: MODERN,
+        META_CAPS: {},
+        META_INFO: {"name": "mcpwarp-stdio-bridge", "version": env!("CARGO_PKG_VERSION")}})
+}
+
 fn probe_message(id: u64) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": "server/discover",
-        "params": {"_meta": {
-            META_VERSION: MODERN,
-            META_CAPS: {},
-            META_INFO: {"name": "mcpwarp-stdio-bridge", "version": env!("CARGO_PKG_VERSION")}}}})
+        "params": {"_meta": envelope()}})
 }
 
 /// Cheap to clone; clones share one child.
@@ -92,6 +99,14 @@ struct Pending {
     /// `_meta`.
     listen: bool,
     init: bool,
+    /// A forwarded `server/discover`.
+    discover: bool,
+}
+
+/// A cancellation for the child, for a stateless request whose client left.
+struct Cancel {
+    id: u64,
+    enveloped: bool,
 }
 
 /// A request from the child, forwarded to a client under a bridge id.
@@ -162,31 +177,87 @@ struct State {
     init_rejected: Option<Value>,
     /// [`BridgeConfig::probe_timeout`], for the era core.
     probe_timeout: Duration,
+    role: Role,
+    /// Clients (by `clientInfo` name, `None` for no name) that were noted for
+    /// sending an enveloped `initialize` to a `Role::Legacy` bridge.
+    enveloped_init_noted: HashSet<Option<String>>,
 }
 
-/// The bridge's own refusal of 2025 traffic for a child known to speak only
-/// 2026-07-28 or later.
-fn modern_only_error(supported: &[String], id: &Value) -> Value {
-    let (noun, list) = (
-        if supported.len() == 1 {
-            "version"
-        } else {
-            "versions"
-        },
-        supported.join(", "),
-    );
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600,
-        "message": format!("This server speaks only MCP protocol {noun} {list} and has no initialize handshake."),
-        "data": {"supported": supported}}})
+/// Clients remembered by [`State::enveloped_init_noted`]; once full, no new
+/// client is noted.
+const ENVELOPED_INIT_NOTED_CAP: usize = 16;
+/// How much of a client's name a note keeps.
+const NOTED_NAME_MAX: usize = 64;
+const ENVELOPED_INITIALIZE: &str =
+    "An initialize request must not carry the 2026-07-28 request metadata.";
+const MODERN_ROLE_NO_2026_SERVER: &str =
+    "This endpoint takes only MCP protocol version 2026-07-28, which its server does not speak.";
+const MODERN_ROLE_NO_SESSIONS: &str =
+    "This endpoint takes only MCP 2026-07-28 or later: no sessions, no GET stream.";
+const MODERN_ONLY_NO_SESSIONS: &str =
+    "This server speaks only MCP 2026-07-28 or later: no sessions, no GET stream.";
+
+/// The bridge's own refusal of 2025 traffic.
+enum Refusal {
+    /// The child is known to speak only 2026-07-28 or later.
+    ModernOnlyChild(Vec<String>),
+    /// The bridge serves only 2026-07-28 or later ([`Role::Modern`]);
+    /// `None`: the probe found that its server speaks no such version.
+    ModernRole(Option<Vec<String>>),
 }
 
-/// 400 with [`modern_only_error`], if the child is known to be modern-only.
+impl Refusal {
+    fn error(&self, id: &Value) -> Value {
+        let named = |supported: &[String], subject: &str, tail: &str| {
+            let noun = if supported.len() == 1 {
+                "version"
+            } else {
+                "versions"
+            };
+            format!(
+                "{subject} MCP protocol {noun} {}{tail}",
+                supported.join(", ")
+            )
+        };
+        let (message, data) = match self {
+            Refusal::ModernOnlyChild(supported) => (
+                named(
+                    supported,
+                    "This server speaks only",
+                    " and has no initialize handshake.",
+                ),
+                Some(supported),
+            ),
+            Refusal::ModernRole(None) => (MODERN_ROLE_NO_2026_SERVER.to_owned(), None),
+            Refusal::ModernRole(Some(supported)) => (
+                named(
+                    supported,
+                    "This endpoint takes only",
+                    "; it has no initialize handshake.",
+                ),
+                Some(supported),
+            ),
+        };
+        let mut error = json!({"code": -32600, "message": message});
+        if let Some(supported) = data {
+            error["data"] = json!({"supported": supported});
+        }
+        json!({"jsonrpc": "2.0", "id": id, "error": error})
+    }
+
+    /// What GET and DELETE are told.
+    fn no_sessions(&self) -> &'static str {
+        match self {
+            Refusal::ModernOnlyChild(_) => MODERN_ONLY_NO_SESSIONS,
+            Refusal::ModernRole(_) => MODERN_ROLE_NO_SESSIONS,
+        }
+    }
+}
+
+/// 400 with the [`Refusal`], if 2025 traffic is to be refused.
 fn modern_only_answer(st: &mut State, id: &Value) -> Option<Response<Body>> {
-    let supported = st.modern_only_refusal()?;
-    Some(json_response(
-        StatusCode::BAD_REQUEST,
-        &modern_only_error(&supported, id),
-    ))
+    let refusal = st.refusal()?;
+    Some(json_response(StatusCode::BAD_REQUEST, &refusal.error(id)))
 }
 
 fn with_session(mut r: Response<Body>, sid: &str) -> Response<Body> {
@@ -208,6 +279,7 @@ impl State {
             EraCtx {
                 closed: self.closed,
                 probe_timeout: self.probe_timeout,
+                role: self.role,
             },
         )
     }
@@ -220,15 +292,34 @@ impl State {
         era::step(&mut era, ev, now, &ctx)
     }
 
-    /// The versions a child supports, if 2025 traffic is to be refused
-    /// because it is known to be modern-only.
-    fn modern_only_refusal(&mut self) -> Option<Vec<String>> {
+    /// Why 2025 traffic is to be refused, if it is.
+    fn refusal(&mut self) -> Option<Refusal> {
         self.era_step(EraEvent::Traffic2025)
             .into_iter()
             .find_map(|effect| match effect {
-                EraEffect::RefuseModernOnly { supported } => Some(supported),
+                EraEffect::RefuseModernOnly { supported } => {
+                    Some(Refusal::ModernOnlyChild(supported))
+                }
+                EraEffect::RefuseModernRole { supported } => Some(Refusal::ModernRole(supported)),
                 _ => None,
             })
+    }
+
+    /// Whether an `initialize` with the 2026 envelope is refused unforwarded:
+    /// a child that locks its era on the first claim would take it for a 2026
+    /// one.
+    fn refuses_enveloped_initialize(&self) -> bool {
+        match self.role {
+            Role::Legacy => true,
+            Role::Both | Role::Modern => false,
+        }
+    }
+
+    /// `true` the first time `name` is refused for an enveloped `initialize`,
+    /// as long as the table of clients has room.
+    fn first_enveloped_initialize(&mut self, name: Option<String>) -> bool {
+        self.enveloped_init_noted.len() < ENVELOPED_INIT_NOTED_CAP
+            && self.enveloped_init_noted.insert(name)
     }
 
     #[cfg(test)]
@@ -247,28 +338,33 @@ impl State {
 
     /// Forgets a request nobody reads any more, so it doesn't hold an
     /// in-flight slot until the child answers. The handshake stays: its
-    /// result is still cached for everyone else. Returns `true` for a
-    /// stateless request: its stream closing is a cancellation, which the
-    /// caller sends to the child (outside the lock).
-    fn abandon(&mut self, id: u64) -> bool {
-        let Some(p) = self.pending.get(&id) else {
-            return false;
-        };
+    /// result is still cached for everyone else. Returns the cancellation for
+    /// a stateless request: its stream closing is one, which the caller sends
+    /// to the child (outside the lock), unless the era rules let the request
+    /// finish.
+    fn abandon(&mut self, id: u64) -> Option<Cancel> {
+        let p = self.pending.get(&id)?;
         p.sink.close();
         if p.init {
-            return false;
+            return None;
         }
-        let Some(p) = self.pending.remove(&id) else {
-            return false;
-        };
+        let p = self.pending.remove(&id)?;
         if p.stateless {
-            return true;
+            return self
+                .era_step(EraEvent::Abandoned {
+                    discover: p.discover,
+                })
+                .into_iter()
+                .find_map(|effect| match effect {
+                    EraEffect::Cancel { enveloped } => Some(Cancel { id, enveloped }),
+                    _ => None,
+                });
         }
         if self.abandoned.len() == ABANDONED_CAP {
             self.abandoned.pop_front();
         }
         self.abandoned.push_back((p.owner, p.orig_id, id));
-        false
+        None
     }
 
     /// The in-flight request whose POST stream is `sink`, if any.
@@ -562,9 +658,13 @@ fn accepts_sse(req: &Request<Bytes>) -> bool {
         })
 }
 
-fn cancellation(id: u64) -> Value {
-    json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
-        "params": {"requestId": id, "reason": "The client closed the stream."}})
+fn cancellation(c: &Cancel) -> Value {
+    let mut msg = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": c.id, "reason": "The client closed the stream."}});
+    if c.enveloped {
+        msg["params"]["_meta"] = envelope();
+    }
+    msg
 }
 
 fn refusal(child_id: Value) -> Value {
@@ -586,6 +686,22 @@ impl Bridge {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        Self::with_role(rd, wr, cfg, events, Role::Both)
+    }
+
+    /// Like [`Bridge::new`], for a child process that serves one era only
+    /// ([`Role`]).
+    pub(crate) fn with_role<R, W>(
+        rd: R,
+        wr: W,
+        cfg: BridgeConfig,
+        events: EventSink,
+        role: Role,
+    ) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let (writer, rx) = mpsc::channel(cfg.stdin_queue.max(1));
         let probe_timeout = cfg.probe_timeout;
         let shared = Arc::new(Shared {
@@ -603,6 +719,8 @@ impl Bridge {
                 probe: Probe::NotSent,
                 init_rejected: None,
                 probe_timeout,
+                role,
+                enveloped_init_noted: HashSet::new(),
             }),
             writer,
             overflow: AtomicUsize::new(0),
@@ -731,6 +849,9 @@ impl Bridge {
         let sse = accepts_sse(&req);
         let kind = kind(&msg);
         if matches!(kind, Kind::Request) && method(&msg) == "initialize" {
+            if has_meta_version(&msg) && self.state().refuses_enveloped_initialize() {
+                return self.refuse_enveloped_initialize(&msg);
+            }
             return self.initialize(msg, sse).await;
         }
         // 2026-07-28 has no sessions: a session header on such a message is
@@ -768,7 +889,14 @@ impl Bridge {
             Kind::Request if modern => self.modern_request(msg, sse, req.headers()).await,
             Kind::Request => self.forward_request(owner, msg, sse, false, false).await,
             Kind::Notification => {
-                self.client_notification(owner, &mut msg).await;
+                let forward = !modern
+                    || self
+                        .state()
+                        .era_step(EraEvent::ModernNotification)
+                        .contains(&EraEffect::Forward);
+                if forward {
+                    self.client_notification(owner, &mut msg).await;
+                }
                 status(StatusCode::ACCEPTED)
             }
             Kind::Response => {
@@ -777,6 +905,28 @@ impl Bridge {
             }
             Kind::Invalid => rpc_error(StatusCode::BAD_REQUEST, -32600, "Invalid Request"),
         }
+    }
+
+    /// 400 for an `initialize` that carries the 2026 envelope, which never
+    /// reaches the child; the first such one per client is noted.
+    fn refuse_enveloped_initialize(&self, msg: &Value) -> Response<Body> {
+        let name = msg
+            .pointer("/params/_meta")
+            .and_then(|m| m.get(META_INFO))
+            .and_then(|info| info.get("name"))
+            .and_then(Value::as_str)
+            .map(|n| n.chars().take(NOTED_NAME_MAX).collect::<String>());
+        let first = self.state().first_enveloped_initialize(name.clone());
+        if first {
+            let who = match name {
+                Some(n) => format!("The client {n:?}"),
+                None => "A client".to_owned(),
+            };
+            self.event(BridgeEvent::Note(format!(
+                "{who} sent an initialize request with the 2026-07-28 request metadata; it was refused and not forwarded."
+            )));
+        }
+        rpc_error_for(msg, -32600, ENVELOPED_INITIALIZE)
     }
 
     /// A 2026-07-28 request: forwarded only to a child known to speak it,
@@ -1020,12 +1170,12 @@ impl Bridge {
         let cancel = st.abandon(id);
         let dead = st.reap_child_requests();
         drop(st);
-        self.after_abandon(cancel.then_some(id), dead);
+        self.after_abandon(cancel, dead);
     }
 
     /// Sends what [`State::abandon`] and a reap left to tell the child.
-    fn after_abandon(&self, cancelled: Option<u64>, dead: Vec<Value>) {
-        let mut msgs: Vec<Value> = cancelled.into_iter().map(cancellation).collect();
+    fn after_abandon(&self, cancelled: Option<Cancel>, dead: Vec<Value>) {
+        let mut msgs: Vec<Value> = cancelled.iter().map(cancellation).collect();
         msgs.extend(dead.into_iter().map(refusal));
         self.send_later(msgs);
     }
@@ -1134,6 +1284,7 @@ impl Bridge {
                             stateless: false,
                             listen: false,
                             init: true,
+                            discover: false,
                         },
                     );
                     st.init = Init::InFlight {
@@ -1305,6 +1456,7 @@ impl Bridge {
                     stateless,
                     listen,
                     init: false,
+                    discover: method(&msg) == "server/discover",
                 },
             );
             id
@@ -1452,13 +1604,10 @@ impl Bridge {
         }
     }
 
-    /// 405 for GET and DELETE on a child known to be modern-only.
+    /// 405 for GET and DELETE where 2025 traffic is refused.
     fn no_sessions(&self) -> Option<Response<Body>> {
-        self.state().modern_only_refusal()?;
-        let mut r = plain(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "This server speaks only MCP 2026-07-28 or later: no sessions, no GET stream.",
-        );
+        let refusal = self.state().refusal()?;
+        let mut r = plain(StatusCode::METHOD_NOT_ALLOWED, refusal.no_sessions());
         r.headers_mut()
             .insert(header::ALLOW, HeaderValue::from_static("POST"));
         Some(r)
@@ -1679,10 +1828,8 @@ impl Bridge {
             } else {
                 // The stream just went over budget: if it was a request's
                 // POST stream, that request goes with it.
-                if let Some(id) = st.owner_of(&sink)
-                    && st.abandon(id)
-                {
-                    cancelled = Some(id);
+                if let Some(id) = st.owner_of(&sink) {
+                    cancelled = st.abandon(id);
                 }
                 msg["id"] = child_id;
                 None
@@ -1713,10 +1860,10 @@ impl Bridge {
                     && let Some(orig) = p.progress.clone()
                 {
                     msg["params"]["progressToken"] = orig;
-                    if !p.sink.send(&msg) && st.abandon(id) {
+                    if !p.sink.send(&msg) {
                         // Over budget or gone: the entry goes with the
                         // stream (a stateless one is cancelled).
-                        cancelled = Some(id);
+                        cancelled = st.abandon(id);
                     }
                 }
             }
@@ -1771,8 +1918,8 @@ impl Bridge {
                             && let Some(p) = st.pending.get(&id).filter(|p| p.listen)
                         {
                             msg["params"]["_meta"][META_SUBSCRIPTION] = p.orig_id.clone();
-                            if !p.sink.send(&msg) && st.abandon(id) {
-                                cancelled = Some(id);
+                            if !p.sink.send(&msg) {
+                                cancelled = st.abandon(id);
                             }
                         } else {
                             tracing::debug!(%tag, "notification for no open listen; dropped");

@@ -162,6 +162,28 @@ pub(super) fn error_code(v: &Value) -> Option<i64> {
     })
 }
 
+/// Which era's traffic a bridge lets through to its child process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "only tests build one-era bridges")
+)]
+pub(crate) enum Role {
+    /// Both, for a child shared by every client: the era is found out by
+    /// probing and by what `initialize` answers.
+    Both,
+    /// 2025 only (`initialize`, sessions). The first line the child sees is a
+    /// client's own `initialize`; the bridge never writes a `server/discover`
+    /// of its own, and nothing enveloped is forwarded: 2026 requests are
+    /// refused, 2026 notifications dropped, and an `initialize` carrying the
+    /// 2026 envelope is refused with a 400, since a server that locks its era
+    /// on the first claim would take it for a 2026 one.
+    Legacy,
+    /// 2026-07-28 only. Every line the bridge writes carries the 2026
+    /// envelope or is a response; 2025 traffic is refused.
+    Modern,
+}
+
 /// What [`step`] may change, borrowed out of the bridge's state.
 pub(super) struct EraState<'a> {
     pub(super) probe: &'a mut Probe,
@@ -178,6 +200,34 @@ pub(super) struct EraCtx {
     pub(super) closed: bool,
     /// The re-probe base and the figure in the timeout note.
     pub(super) probe_timeout: Duration,
+    pub(super) role: Role,
+}
+
+/// The versions a `Modern` bridge names when it refuses 2025 traffic: the
+/// 2026 ones its probe listed, else [`MODERN`]; `None` if the probe settled
+/// that the server speaks no 2026 version.
+fn modern_supported(probe: &Probe) -> Option<Vec<String>> {
+    let listed: Vec<String> = match probe {
+        Probe::Done {
+            verdict: Verdict::Legacy,
+            soft: false,
+            ..
+        } => return None,
+        Probe::Done {
+            verdict: Verdict::Modern { supported },
+            ..
+        } => supported
+            .iter()
+            .filter(|v| v.as_str() >= MODERN)
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    Some(if listed.is_empty() {
+        vec![MODERN.to_owned()]
+    } else {
+        listed
+    })
 }
 
 /// The versions a child supports, if it is known to be modern-only. In
@@ -261,6 +311,11 @@ pub(super) enum EraEvent {
     InitReply { error: Option<Value>, ok: bool },
     /// An `initialize` handler is about to relay the child's rejection.
     InitRejectionRelayed { error: Value },
+    /// The client of a forwarded 2026 request stopped reading it; `discover`:
+    /// it was a `server/discover`.
+    Abandoned { discover: bool },
+    /// A 2026 notification from a client.
+    ModernNotification,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -279,8 +334,18 @@ pub(super) enum EraEffect {
     Note(EraNote),
     /// Traffic2025 to a modern-only child: refuse.
     RefuseModernOnly { supported: Vec<String> },
+    /// Traffic2025 to a `Modern` bridge: refuse; `supported` is `None` when
+    /// the probe settled that the server speaks no 2026 version.
+    RefuseModernRole { supported: Option<Vec<String>> },
     /// Response: the id is not a probe's; route it through `pending`.
     NotAProbe,
+    /// Abandoned: send the child a `notifications/cancelled`, with the 2026
+    /// envelope if `enveloped`.
+    Cancel { enveloped: bool },
+    /// ModernNotification: pass it on.
+    Forward,
+    /// ModernNotification for a child that is not 2026's: drop it.
+    Discard,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -317,10 +382,27 @@ pub(super) fn step(
 ) -> Vec<EraEffect> {
     match ev {
         EraEvent::ModernRequest => modern_request(st, now, ctx),
-        EraEvent::Traffic2025 => modern_only(st.probe, st.init_rejected)
-            .map(|supported| EraEffect::RefuseModernOnly { supported })
-            .into_iter()
-            .collect(),
+        EraEvent::Traffic2025 => match ctx.role {
+            Role::Modern => vec![EraEffect::RefuseModernRole {
+                supported: modern_supported(st.probe),
+            }],
+            Role::Both | Role::Legacy => modern_only(st.probe, st.init_rejected)
+                .map(|supported| EraEffect::RefuseModernOnly { supported })
+                .into_iter()
+                .collect(),
+        },
+        EraEvent::Abandoned { discover } => match (ctx.role, discover) {
+            // A discover costs the child nothing worth cancelling, and a
+            // cancellation sent before the child has committed to an era is
+            // a message it does not need.
+            (Role::Modern, true) => Vec::new(),
+            (Role::Modern, false) => vec![EraEffect::Cancel { enveloped: true }],
+            (Role::Both | Role::Legacy, _) => vec![EraEffect::Cancel { enveloped: false }],
+        },
+        EraEvent::ModernNotification => match ctx.role {
+            Role::Legacy => vec![EraEffect::Discard],
+            Role::Both | Role::Modern => vec![EraEffect::Forward],
+        },
         EraEvent::Response { id, reply } => response(st, id, reply, now),
         EraEvent::ProbeDeadline { id, sent } => probe_deadline(st, id, sent, now, ctx),
         EraEvent::InitReply { error, ok } => {
@@ -347,7 +429,12 @@ pub(super) fn step(
             Vec::new()
         }
         EraEvent::InitRejectionRelayed { error } => {
+            let may_probe = match ctx.role {
+                Role::Legacy => false,
+                Role::Both | Role::Modern => true,
+            };
             let wanted = !ctx.closed
+                && may_probe
                 && modern_only(st.probe, st.init_rejected).is_none()
                 && error.pointer("/data/supported").is_none()
                 && looks_modern(&error);
@@ -372,6 +459,10 @@ pub(super) fn step(
 fn modern_request(st: &mut EraState<'_>, now: Instant, ctx: &EraCtx) -> Vec<EraEffect> {
     if ctx.closed {
         return vec![EraEffect::Unavailable];
+    }
+    match ctx.role {
+        Role::Legacy => return vec![EraEffect::Answer(Verdict::Legacy)],
+        Role::Both | Role::Modern => {}
     }
     match &*st.probe {
         // A verdict that is only silence is answered from the cache, never

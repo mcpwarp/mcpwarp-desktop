@@ -59,13 +59,28 @@ talking to a child known to be 2026-only gets a 400 naming the version it
 supports. The bridge names versions to 2025 clients only when it has
 evidence: the child's own error to `initialize`, or its answer to the probe.
 
+A bridge can also be made for a process that serves one era (`Role`, crate
+internal: `Bridge::with_role`, which only the crate's tests call so far; the
+app's bridges are `Role::Both` and behave as above). `Role::Legacy` never
+writes a probe: a 2026 request is refused at once as for a 2025-only child, a
+2026 notification is dropped, and the first line the child sees is a client's
+`initialize`. An `initialize` that carries the 2026 envelope is refused too
+(400, -32600) and not forwarded, because a stdio server that locks its era on
+the first message that makes a claim would take it for a 2026 client; the
+first one per client (by `clientInfo` name, at most 16 clients) is noted.
+Client messages are never stripped or rewritten. `Role::Modern` refuses all
+2025 traffic without forwarding it (400, -32600, 405 for GET and DELETE): it
+names the 2026 versions its probe listed (else 2026-07-28) and says it has no
+`initialize` handshake, or, once the probe settled that its server speaks no
+2026 version, says so and names none. Its first line is its own probe.
+
 ## 1. `crates/stdio-bridge`
 
 ### Layers
 
 | Layer | Type | Job |
 |---|---|---|
-| Pipe | `Bridge::new(rd: impl AsyncRead, wr: impl AsyncWrite, cfg)` | JSON-RPC framing, id mapping, sessions, HTTP endpoint. Knows nothing about processes. |
+| Pipe | `Bridge::new(rd: impl AsyncRead, wr: impl AsyncWrite, cfg)` | JSON-RPC framing, id mapping, sessions, HTTP endpoint. Knows nothing about processes. `Bridge::with_role(.., Role)` (crate internal) makes a bridge for a process that serves one era (above); `new` is `Role::Both`, which is what the app uses. |
 | Process | `ChildProcess::spawn(LaunchSpec)` | Spawn with a process group / job object, stdin/stdout/stderr pipes, graceful stop, exit status. |
 | Glue | `StdioServer::start(LaunchSpec, cfg) -> StdioServerHandle` | Pipe + Process + listener; emits `BridgeEvent`s (`Spawned{pid}`, `Exited{code, signal, uptime}`, `Stderr(line)`, `StdoutNoise(line)`). |
 
@@ -216,6 +231,13 @@ never reach the child (stdio has none) and `Mcp-Param-*` is ignored.
   discarded.
 - Client closes a listen stream: `notifications/cancelled` to the child with
   the listen's bridge id, as for any 2026 request.
+- A bridge with `Role::Modern` (opt-in; the app's bridges are `Role::Both`)
+  puts the 2026 envelope (`_meta` with the protocol version, empty
+  capabilities and the bridge's `clientInfo`) on every `notifications/cancelled`
+  it writes and never cancels a forwarded `server/discover`: it lets it finish
+  and drops the answer. A message without the envelope is the first claim a
+  TS `serveStdio` process sees if nothing else has claimed it, and it locks
+  the process to 2025.
 - The child ends a listen with a result (relayed with the client's ids, the
   stream ends) or, as stdio servers do, with `notifications/cancelled` naming
   the listen (not relayed; the stream just ends). If the child sends its

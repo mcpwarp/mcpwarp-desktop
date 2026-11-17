@@ -638,10 +638,18 @@ impl Scripted {
 
     /// `pipe` bytes fit between the bridge and a child that doesn't read.
     fn with_pipe(cfg: BridgeConfig, pipe: usize) -> Self {
+        Self::with_pipe_in(cfg, pipe, Role::Both)
+    }
+
+    fn in_role(cfg: BridgeConfig, role: Role) -> Self {
+        Self::with_pipe_in(cfg, 1 << 20, role)
+    }
+
+    fn with_pipe_in(cfg: BridgeConfig, pipe: usize, role: Role) -> Self {
         let (ours, theirs) = tokio::io::duplex(pipe);
         let (rd, wr) = tokio::io::split(ours);
         let (sink, events) = recorder();
-        let b = Bridge::new(rd, wr, cfg, sink);
+        let b = Bridge::with_role(rd, wr, cfg, sink, role);
         let (crd, cwr) = tokio::io::split(theirs);
         Self {
             b,
@@ -5093,4 +5101,694 @@ async fn a_client_response_to_a_server_request_may_echo_the_id_as_a_float() {
     assert_eq!(r.status(), StatusCode::ACCEPTED);
     let to_child = t.read().await;
     assert_eq!(to_child["id"], "s1");
+}
+
+// Bridges that serve one era (`Role`): what the child sees first, and what
+// the other era's traffic gets.
+
+fn role_fake_with(
+    cfg: FakeConfig,
+    role: Role,
+    bridge: BridgeConfig,
+) -> (Bridge, tokio::task::JoinHandle<FakeEnd>) {
+    let (rd, wr, task) = FakeServer::pipe(cfg);
+    (Bridge::with_role(rd, wr, bridge, recorder().0, role), task)
+}
+
+fn role_fake(era: FakeEra, role: Role) -> (Bridge, tokio::task::JoinHandle<FakeEnd>) {
+    let cfg = FakeConfig {
+        era,
+        ..FakeConfig::default()
+    };
+    role_fake_with(cfg, role, patient())
+}
+
+fn no_session_header(resp: &Response<Body>) {
+    assert!(!resp.headers().contains_key(SESSION_HEADER));
+}
+
+/// What a `Role::Modern` bridge answers 2025 traffic once the child is
+/// known to speak 2026-07-28.
+fn refused_by_modern_role(id: impl Into<Value>) -> Value {
+    json!({"jsonrpc":"2.0","id":id.into(),"error":{"code":-32600,
+        "message":"This endpoint takes only MCP protocol version 2026-07-28; it has no initialize handshake.",
+        "data":{"supported":["2026-07-28"]}}})
+}
+
+/// The same, once the probe found that the child speaks no 2026 version.
+fn refused_by_modern_role_without_a_2026_server(id: impl Into<Value>) -> Value {
+    err(
+        id,
+        -32600,
+        "This endpoint takes only MCP protocol version 2026-07-28, which its server does not speak.",
+    )
+}
+
+fn refused_enveloped_initialize(id: impl Into<Value>) -> Value {
+    err(
+        id,
+        -32600,
+        "An initialize request must not carry the 2026-07-28 request metadata.",
+    )
+}
+
+/// An `initialize` carrying the 2026 envelope, with `client` as its
+/// `clientInfo` name if given.
+fn enveloped_init(id: u64, client: Option<&str>) -> Value {
+    let mut meta = json!({META_VERSION: "2026-07-28", META_CAPS: {}});
+    if let Some(name) = client {
+        meta[META_INFO] = json!({"name": name, "version": "1"});
+    }
+    let mut msg = init_msg(id, "a");
+    msg["params"]["_meta"] = meta;
+    msg
+}
+
+fn notes(events: &Events) -> Vec<String> {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            BridgeEvent::Note(n) => Some(n.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn text_body(resp: Response<Body>) -> String {
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(b.to_vec()).unwrap()
+}
+
+async fn legacy_role_on_a_2025_capable_child(era: FakeEra) {
+    let (b, _task) = role_fake(era, Role::Legacy);
+    let w = post_wire(&b, &stateless(rpc(1, "tools/list", json!({})))).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+    let sid = init(&b, "legacy-client").await;
+    let w = post_wire(&b, &stateless(rpc(2, "tools/list", json!({})))).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_after_2025_handshake(2),
+    );
+    let s = stats(&b, &sid).await;
+    assert_eq!(
+        order(&s),
+        ["initialize", "notifications/initialized", "tools/call"]
+    );
+    assert_eq!(s["discover"], 0);
+    assert!(matches!(b.state().probe, Probe::NotSent));
+}
+
+#[tokio::test]
+async fn a_legacy_role_bridge_on_a_ts_style_child_sees_the_initialize_first_and_never_probes() {
+    legacy_role_on_a_2025_capable_child(FakeEra::DualTs).await;
+}
+
+#[tokio::test]
+async fn a_legacy_role_bridge_on_a_py_style_child_sees_the_initialize_first_and_never_probes() {
+    legacy_role_on_a_2025_capable_child(FakeEra::DualPy).await;
+}
+
+#[tokio::test]
+async fn a_legacy_role_bridge_on_a_2025_only_child_sees_the_initialize_first_and_never_probes() {
+    legacy_role_on_a_2025_capable_child(FakeEra::Legacy).await;
+}
+
+#[tokio::test]
+async fn a_legacy_role_bridge_on_a_2026_only_child_gets_the_childs_own_rejection_and_never_probes()
+{
+    let (b, _task) = role_fake(FakeEra::Modern, Role::Legacy);
+    let resp = b.handle(post(&init_msg(1, "legacy-client"), None)).await;
+    no_session_header(&resp);
+    expect(
+        &wire(resp).await,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        init_refused(1),
+    );
+    let resp = b.handle(post(&init_msg(2, "legacy-client"), None)).await;
+    no_session_header(&resp);
+    expect(
+        &wire(resp).await,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_modern_only(2),
+    );
+    let w = post_wire(&b, &stateless(rpc(3, "tools/list", json!({})))).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(3));
+    assert!(matches!(b.state().probe, Probe::NotSent));
+}
+
+#[tokio::test]
+async fn a_legacy_role_bridge_never_probes() {
+    let mut t = Scripted::in_role(patient(), Role::Legacy);
+    let w = post_wire(&t.b, &stateless(rpc(1, "tools/list", json!({})))).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+    let note = json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed",
+        "params":{"_meta":envelope()}});
+    let r = t.b.handle(post(&note, None)).await;
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    assert!(nothing_more(&mut t).await, "nothing reached the child");
+
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "a"), None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    assert!(fwd["params"].get("_meta").is_none());
+    let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
+        "error":{"code":-32601,"message":"Method not found"}});
+    t.write(format!("{rejection}\n").as_bytes()).await;
+    let w = wire(task.await.unwrap()).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        err(2, -32601, "Method not found"),
+    );
+    // A shared bridge would write a discover now.
+    assert!(nothing_more(&mut t).await, "no server/discover was written");
+    let w = post_wire(&t.b, &stateless(rpc(3, "tools/list", json!({})))).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(3));
+    assert!(nothing_more(&mut t).await, "no server/discover was written");
+    assert!(matches!(t.b.state().probe, Probe::NotSent));
+}
+
+#[tokio::test]
+async fn a_legacy_role_bridge_drops_a_2026_notification() {
+    let (b, _task) = role_fake(FakeEra::DualTs, Role::Legacy);
+    let note = json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed",
+        "params":{"_meta":envelope()}});
+    assert_eq!(
+        b.handle(post(&note, None)).await.status(),
+        StatusCode::ACCEPTED
+    );
+    let sid = init(&b, "legacy-client").await;
+    let s = stats(&b, &sid).await;
+    assert_eq!(
+        order(&s),
+        ["initialize", "notifications/initialized", "tools/call"]
+    );
+}
+
+#[tokio::test]
+async fn a_legacy_role_bridge_refuses_an_initialize_with_the_2026_envelope_and_notes_it_once_per_client()
+ {
+    // A TS-style child would lock to 2026 on it.
+    let (rd, wr, _task) = FakeServer::pipe(locking(FakeEra::DualTs));
+    let (sink, events) = recorder();
+    let b = Bridge::with_role(rd, wr, patient(), sink, Role::Legacy);
+
+    let w = post_wire(&b, &enveloped_init(11, Some("cursor"))).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_enveloped_initialize(11),
+    );
+    assert_eq!(notes(&events).len(), 1);
+    assert!(notes(&events)[0].contains("\"cursor\""));
+    let w = post_wire(&b, &enveloped_init(12, Some("cursor"))).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_enveloped_initialize(12),
+    );
+    assert_eq!(notes(&events).len(), 1);
+
+    post_wire(&b, &enveloped_init(13, Some("other"))).await;
+    assert_eq!(notes(&events).len(), 2);
+    post_wire(&b, &enveloped_init(14, None)).await;
+    assert_eq!(notes(&events).len(), 3);
+    post_wire(&b, &enveloped_init(15, None)).await;
+    assert_eq!(notes(&events).len(), 3);
+
+    // A plain `initialize` is served, and the child saw nothing before it.
+    let sid = init(&b, "legacy-client").await;
+    let s = stats(&b, &sid).await;
+    assert_eq!(
+        order(&s),
+        ["initialize", "notifications/initialized", "tools/call"]
+    );
+    assert_eq!(s["initialize"], 1);
+    assert_eq!(notes(&events).len(), 3);
+}
+
+#[tokio::test]
+async fn a_legacy_role_bridge_stops_noting_new_clients_at_the_cap() {
+    let mut t = Scripted::in_role(patient(), Role::Legacy);
+    for n in 0..ENVELOPED_INIT_NOTED_CAP + 4 {
+        let w = post_wire(&t.b, &enveloped_init(1, Some(&format!("client-{n}")))).await;
+        expect(
+            &w,
+            StatusCode::BAD_REQUEST,
+            JSON_TYPE,
+            refused_enveloped_initialize(1),
+        );
+    }
+    assert_eq!(notes(&t.events).len(), ENVELOPED_INIT_NOTED_CAP);
+    assert!(nothing_more(&mut t).await, "nothing reached the child");
+}
+
+/// A 2026 role bridge on a child that serves 2026: 2025 traffic of every
+/// kind is refused without reaching it, and its first line is the bridge's
+/// own probe.
+async fn modern_role_on_a_2026_capable_child(era: FakeEra) {
+    let (b, _task) = role_fake(era, Role::Modern);
+    let resp = b.handle(post(&init_msg(1, "legacy-client"), None)).await;
+    no_session_header(&resp);
+    expect(
+        &wire(resp).await,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_by_modern_role(1),
+    );
+    let w = wire(
+        b.handle(post(&rpc(2, "tools/list", json!({})), Some("made-up")))
+            .await,
+    )
+    .await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_by_modern_role(2),
+    );
+    for method in [Method::GET, Method::DELETE] {
+        let r = b.handle(req(method, None, Some("made-up"), BOTH)).await;
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(r.headers()[header::ALLOW], "POST");
+        assert_eq!(
+            text_body(r).await,
+            "This endpoint takes only MCP 2026-07-28 or later: no sessions, no GET stream.\n"
+        );
+    }
+    // An `initialize` with the 2026 envelope is still a handshake.
+    let w = post_wire(&b, &stateless(init_msg(3, "legacy-client"))).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_by_modern_role(3),
+    );
+    assert!(matches!(b.state().probe, Probe::NotSent));
+
+    let r = modern_list(&b, 4).await;
+    assert_eq!(r["result"]["resultType"], "complete");
+    let s = modern_stats(&b).await;
+    assert_eq!(order(&s), [PROBE, "tools/list", "tools/call"]);
+    assert_eq!(s["initialize"], 0);
+}
+
+#[tokio::test]
+async fn a_modern_role_bridge_on_a_ts_style_child_refuses_2025_traffic_and_probes_first() {
+    modern_role_on_a_2026_capable_child(FakeEra::DualTs).await;
+}
+
+#[tokio::test]
+async fn a_modern_role_bridge_on_a_py_style_child_refuses_2025_traffic_and_probes_first() {
+    modern_role_on_a_2026_capable_child(FakeEra::DualPy).await;
+}
+
+#[tokio::test]
+async fn a_modern_role_bridge_on_a_2026_only_child_refuses_2025_traffic_and_probes_first() {
+    modern_role_on_a_2026_capable_child(FakeEra::Modern).await;
+}
+
+#[tokio::test]
+async fn a_modern_role_bridge_on_a_2025_only_child_gets_the_probes_refusal_and_refuses_the_2026_client()
+ {
+    let (b, _task) = role_fake(FakeEra::Legacy, Role::Modern);
+    let w = post_wire(&b, &stateless(rpc(1, "tools/list", json!({})))).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+    assert!(matches!(
+        b.state().probe,
+        Probe::Done {
+            verdict: Verdict::Legacy,
+            soft: false,
+            ..
+        }
+    ));
+    // The 2025 client is told the server does not speak 2026, with no
+    // version to try.
+    let w = post_wire(&b, &init_msg(2, "a")).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_by_modern_role_without_a_2026_server(2),
+    );
+    let w = wire(
+        b.handle(post(&rpc(3, "tools/list", json!({})), Some("made-up")))
+            .await,
+    )
+    .await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_by_modern_role_without_a_2026_server(3),
+    );
+    let r = b
+        .handle(req(Method::GET, None, Some("made-up"), BOTH))
+        .await;
+    assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        text_body(r).await,
+        "This endpoint takes only MCP 2026-07-28 or later: no sessions, no GET stream.\n"
+    );
+}
+
+#[tokio::test]
+async fn a_modern_role_bridge_does_not_forward_an_initialize() {
+    let mut t = Scripted::in_role(patient(), Role::Modern);
+    let resp = t.b.handle(post(&init_msg(1, "a"), None)).await;
+    expect(
+        &wire(resp).await,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_by_modern_role(1),
+    );
+    assert!(nothing_more(&mut t).await, "nothing reached the child");
+    let b = t.b.clone();
+    let call = stateless(tool(2, "echo", json!({"text":"x"})));
+    let _task = tokio::spawn(async move { b.handle(post(&call, None)).await });
+    assert_eq!(t.read().await["method"], "server/discover");
+}
+
+#[tokio::test]
+async fn a_modern_role_bridge_refuses_an_initialize_with_the_2026_envelope_without_forwarding_it() {
+    let mut t = Scripted::in_role(patient(), Role::Modern);
+    let w = post_wire(&t.b, &enveloped_init(1, Some("cursor"))).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_by_modern_role(1),
+    );
+    assert!(nothing_more(&mut t).await, "nothing reached the child");
+    assert!(notes(&t.events).is_empty());
+}
+
+#[tokio::test]
+async fn a_modern_role_bridge_refuses_a_notification_without_the_envelope() {
+    let mut t = Scripted::in_role(patient(), Role::Modern);
+    let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    let w = post_wire(&t.b, &note).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_by_modern_role(Value::Null),
+    );
+    assert!(nothing_more(&mut t).await, "nothing reached the child");
+}
+
+#[tokio::test]
+async fn a_modern_role_bridge_names_only_the_2026_versions_it_was_told() {
+    let mut t = Scripted::in_role(patient(), Role::Modern);
+    let b = t.b.clone();
+    let call = stateless(tool(1, "echo", json!({"text":"x"})));
+    let _task = tokio::spawn(async move { b.handle(post(&call, None)).await });
+    t.answer_probe(&["2025-06-18", "2026-07-28"]).await;
+    t.read().await;
+    let w = post_wire(&t.b, &init_msg(2, "a")).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_by_modern_role(2),
+    );
+}
+
+#[tokio::test]
+async fn a_modern_role_bridge_names_several_2026_versions_in_the_plural() {
+    let mut t = Scripted::in_role(patient(), Role::Modern);
+    let b = t.b.clone();
+    let call = stateless(tool(1, "echo", json!({"text":"x"})));
+    let _task = tokio::spawn(async move { b.handle(post(&call, None)).await });
+    t.answer_probe(&["2026-07-28", "2027-01-01"]).await;
+    t.read().await;
+    let w = post_wire(&t.b, &init_msg(2, "a")).await;
+    let want = json!({"jsonrpc":"2.0","id":2,"error":{"code":-32600,
+        "message":"This endpoint takes only MCP protocol versions 2026-07-28, 2027-01-01; it has no initialize handshake.",
+        "data":{"supported":["2026-07-28","2027-01-01"]}}});
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, want);
+}
+
+// Cancellations the bridge writes itself.
+
+#[tokio::test]
+async fn a_modern_role_bridge_cancels_with_the_envelope() {
+    let mut t = Scripted::in_role(holds(), Role::Modern);
+    let b = t.b.clone();
+    let call = stateless(tool(7, "slow", json!({})));
+    let held = tokio::spawn(async move { b.handle(post(&call, None)).await });
+    t.answer_probe(&["2026-07-28"]).await;
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "tools/call");
+    drop(held.await.unwrap());
+    let cancel = t.read().await;
+    assert_eq!(cancel["method"], "notifications/cancelled");
+    assert_eq!(cancel["params"]["requestId"], fwd["id"]);
+    assert_eq!(cancel["params"]["_meta"], envelope());
+    assert!(cancel.get("id").is_none());
+    assert_eq!(t.b.pending_len(), 0);
+}
+
+#[tokio::test]
+async fn a_modern_role_bridge_does_not_cancel_a_forwarded_discover() {
+    let mut t = Scripted::in_role(holds(), Role::Modern);
+    let b = t.b.clone();
+    let discover = stateless(rpc(7, "server/discover", json!({})));
+    let held = tokio::spawn(async move { b.handle(post(&discover, None)).await });
+    t.answer_probe(&["2026-07-28"]).await;
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "server/discover");
+    drop(held.await.unwrap());
+    assert_eq!(t.b.pending_len(), 0);
+    assert!(nothing_more(&mut t).await, "no cancellation was written");
+}
+
+#[tokio::test]
+async fn a_shared_bridge_still_cancels_without_the_envelope_and_cancels_a_discover_too() {
+    let mut t = Scripted::new(holds());
+    let b = t.b.clone();
+    let call = stateless(tool(7, "slow", json!({})));
+    let held = tokio::spawn(async move { b.handle(post(&call, None)).await });
+    t.answer_probe(&["2026-07-28"]).await;
+    let fwd = t.read().await;
+    drop(held.await.unwrap());
+    let cancel = t.read().await;
+    assert_eq!(cancel["params"]["requestId"], fwd["id"]);
+    assert!(cancel["params"].get("_meta").is_none());
+
+    let b = t.b.clone();
+    let discover = stateless(rpc(8, "server/discover", json!({})));
+    let held = tokio::spawn(async move { b.handle(post(&discover, None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "server/discover");
+    drop(held.await.unwrap());
+    let cancel = t.read().await;
+    assert_eq!(cancel["params"]["requestId"], fwd["id"]);
+    assert!(cancel["params"].get("_meta").is_none());
+}
+
+fn enveloped(mut msg: Value) -> Value {
+    msg["params"]["_meta"] = envelope();
+    msg
+}
+
+fn cancel_note(id: u64) -> Value {
+    json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})
+}
+
+/// The lines written to a fake of `cfg`, then the next `replies` lines it
+/// answers with.
+async fn raw(cfg: FakeConfig, lines: &[Value], replies: usize) -> Vec<Value> {
+    let (rd, mut wr, _task) = FakeServer::pipe(cfg);
+    let mut out = tokio::io::BufReader::new(rd).lines();
+    for l in lines {
+        wr.write_all(format!("{l}\n").as_bytes()).await.unwrap();
+    }
+    wr.flush().await.unwrap();
+    let mut got = Vec::new();
+    for _ in 0..replies {
+        let l = tokio::time::timeout(Duration::from_secs(5), out.next_line())
+            .await
+            .expect("a line within 5 s")
+            .unwrap()
+            .unwrap();
+        got.push(serde_json::from_str(&l).unwrap());
+    }
+    got
+}
+
+fn locking(era: FakeEra) -> FakeConfig {
+    FakeConfig {
+        era,
+        ..FakeConfig::default()
+    }
+}
+
+fn list_2026(id: u64) -> Value {
+    stateless(rpc(id, "tools/list", json!({})))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ts_style_child_is_not_locked_2025_by_a_dropped_discover() {
+    let (b, _task) = role_fake_with(
+        FakeConfig {
+            era: FakeEra::DualTs,
+            boot: Some(Duration::from_millis(500)),
+            ..FakeConfig::default()
+        },
+        Role::Modern,
+        holds(),
+    );
+    b.assume(Verdict::Modern {
+        supported: vec![MODERN.into()],
+    });
+    let resp = b
+        .handle(post(&stateless(rpc(7, "server/discover", json!({}))), None))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+    let r = modern_list(&b, 8).await;
+    assert_eq!(r["result"]["resultType"], "complete");
+    let s = modern_stats(&b).await;
+    assert_eq!(order(&s), ["server/discover", "tools/list", "tools/call"]);
+    assert_eq!(s["cancelled"], json!([]));
+}
+
+fn discover_2026(id: u64) -> Value {
+    stateless(rpc(id, "server/discover", json!({})))
+}
+
+/// The reply with id `id` among `replies`.
+fn reply_to(replies: &[Value], id: u64) -> &Value {
+    replies
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("no reply to {id} in {replies:?}"))
+}
+
+#[tokio::test]
+async fn a_ts_style_fake_in_its_probe_phase_is_locked_2025_by_a_claimless_cancellation() {
+    let got = raw(
+        locking(FakeEra::DualTs),
+        &[discover_2026(1), cancel_note(7), list_2026(8)],
+        2,
+    )
+    .await;
+    assert_eq!(reply_to(&got, 1)["result"]["resultType"], "complete");
+    assert_eq!(reply_to(&got, 8)["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn a_ts_style_fake_in_its_probe_phase_is_not_locked_by_an_enveloped_cancellation() {
+    let got = raw(
+        locking(FakeEra::DualTs),
+        &[discover_2026(1), enveloped(cancel_note(7)), list_2026(8)],
+        2,
+    )
+    .await;
+    assert_eq!(reply_to(&got, 1)["result"]["resultType"], "complete");
+    assert_eq!(reply_to(&got, 8)["result"]["resultType"], "complete");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_request_in_a_fakes_boot_backlog_is_read_in_order_and_locks() {
+    let cfg = FakeConfig {
+        era: FakeEra::DualTs,
+        boot: Some(Duration::from_millis(500)),
+        ..FakeConfig::default()
+    };
+    // An enveloped call locks 2026 before its cancellation arrives, though
+    // the call itself is then dropped; a claim-less `initialize` is refused.
+    let call = stateless(tool(7, "slow", json!({})));
+    let got = raw(
+        cfg,
+        &[
+            call,
+            enveloped(cancel_note(7)),
+            init_msg(8, "a"),
+            stateless(tool(9, "stats", json!({}))),
+        ],
+        2,
+    )
+    .await;
+    assert_eq!(reply_to(&got, 8)["error"]["code"], -32022);
+    let seen = &reply_to(&got, 9)["result"]["structuredContent"];
+    assert_eq!(
+        order(seen),
+        [
+            "tools/call",
+            "notifications/cancelled as mcpwarp-stdio-bridge",
+            "initialize",
+            "tools/call"
+        ]
+    );
+}
+
+// The lock rules of the locking fakes.
+
+#[tokio::test]
+async fn a_ts_style_fake_is_locked_2025_by_a_claimless_notification_and_2026_by_an_enveloped_one_before_a_discover()
+ {
+    let cfg = locking(FakeEra::DualTs);
+    let got = raw(cfg.clone(), &[cancel_note(5), list_2026(1)], 1).await;
+    assert_eq!(got[0]["error"]["code"], -32602);
+    // Locked to 2026, so a handshake is refused.
+    let got = raw(
+        cfg.clone(),
+        &[enveloped(cancel_note(5)), init_msg(1, "a")],
+        1,
+    )
+    .await;
+    assert_eq!(got[0]["error"]["code"], -32022);
+    // Once locked, a notification changes nothing.
+    let got = raw(cfg, &[list_2026(1), cancel_note(5), list_2026(2)], 2).await;
+    assert_eq!(got[1]["result"]["resultType"], "complete");
+}
+
+#[tokio::test]
+async fn an_enveloped_notification_claims_nothing_from_a_ts_style_fake_in_its_probe_phase() {
+    let got = raw(
+        locking(FakeEra::DualTs),
+        &[
+            discover_2026(1),
+            enveloped(cancel_note(5)),
+            init_msg(2, "a"),
+        ],
+        2,
+    )
+    .await;
+    assert_eq!(reply_to(&got, 2)["result"]["protocolVersion"], "2025-06-18");
+}
+
+#[tokio::test]
+async fn a_py_style_fake_is_not_locked_by_notifications() {
+    let cfg = locking(FakeEra::DualPy);
+    let discover = stateless(rpc(1, "server/discover", json!({})));
+    let got = raw(cfg.clone(), &[cancel_note(5), discover], 1).await;
+    assert_eq!(got[0]["result"]["resultType"], "complete");
+    let got = raw(cfg, &[cancel_note(5), init_msg(1, "a")], 1).await;
+    assert_eq!(got[0]["result"]["protocolVersion"], "2025-06-18");
+}
+
+#[tokio::test]
+async fn an_initialize_with_the_2026_envelope_locks_ts_to_2026_and_py_to_2025() {
+    let init = stateless(init_msg(1, "a"));
+    let got = raw(locking(FakeEra::DualTs), &[init.clone(), list_2026(2)], 2).await;
+    assert_eq!(got[0]["error"]["code"], -32601);
+    assert_eq!(got[0]["error"]["message"], "Method not found");
+    assert_eq!(got[1]["result"]["resultType"], "complete");
+
+    let got = raw(locking(FakeEra::DualPy), &[init, list_2026(2)], 2).await;
+    assert_eq!(got[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(got[1]["error"]["code"], -32600);
 }
