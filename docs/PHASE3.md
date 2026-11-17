@@ -126,7 +126,11 @@ database server is surprising).
 Known limits, documented and accepted: the child sees the first client's
 `clientInfo`/capabilities and negotiated version; later sessions get that
 cached version. Servers that hold per-client state across sessions are rare
-for stdio (they were built for one client).
+for stdio (they were built for one client). A request's final response is
+dropped when earlier messages on its stream (progress, logs) are still unread
+and adding it would pass the stream's byte budget (`post_budget`, 8 MiB by
+default); the client then sees the stream end without a result. A response
+larger than the whole budget still goes out when nothing is queued ahead of it.
 
 ### Correlation and routing
 
