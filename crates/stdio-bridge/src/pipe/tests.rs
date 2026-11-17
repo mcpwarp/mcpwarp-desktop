@@ -1331,11 +1331,7 @@ async fn matrix_shared_2025_child_refuses_2026_requests_before_and_after_a_2025_
         &w,
         StatusCode::BAD_REQUEST,
         JSON_TYPE,
-        err(
-            2,
-            -32600,
-            "This MCP server needs the initialize handshake; it does not support protocol version 2026-07-28 (it negotiated 2025-06-18).",
-        ),
+        refused_after_2025_handshake(2),
     );
 }
 
@@ -1351,41 +1347,324 @@ async fn matrix_shared_2026_child_ignores_a_failed_2025_handshake() {
     assert_eq!(modern_list(&b, 3).await["result"], before["result"]);
 }
 
-#[tokio::test]
-async fn matrix_shared_dual_child_serves_both_eras_in_either_order() {
-    let (b, _task) = era_fake(FakeEra::Dual);
-    let before = modern_list(&b, 1).await;
-    assert_eq!(before["result"]["resultType"], "complete");
+// Dual-era children that lock one era for life, as the real SDKs do (see
+// `FakeEra::DualTs` and `DualPy`): what the bridge does today when a 2025 and
+// a 2026 client share one such child. Two arrival orders per style, plus a
+// 2026 client that starts with `server/discover`. One child serves one era;
+// the other era's client is refused. That is today's behaviour, expected to
+// change with one child process per era: the refused client of the other era
+// then gets served by a second process, so those refusals, and the counts and
+// `order` of what the one child saw, are the outcomes that flip.
+
+/// The bridge's refusal of a 2026 request once a 2025 client has initialized
+/// the child.
+fn refused_after_2025_handshake(id: impl Into<Value>) -> Value {
+    err(
+        id,
+        -32600,
+        "This MCP server needs the initialize handshake; it does not support protocol version 2026-07-28 (it negotiated 2025-06-18).",
+    )
+}
+
+/// The methods a locking fake saw, in arrival order, from its `stats`.
+fn order(stats: &Value) -> Vec<&str> {
+    stats["order"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect()
+}
+
+/// The bridge's own probe in [`order`].
+const PROBE: &str = "server/discover as mcpwarp-stdio-bridge";
+
+/// What a TS-style child locked to 2026 answers `init_msg`'s `initialize`.
+fn ts_locked_to_2026(id: impl Into<Value>) -> Value {
+    json!({"jsonrpc":"2.0","id":id.into(),"error":{"code":-32022,
+        "message":"Unsupported protocol version: 2025-06-18",
+        "data":{"supported":["2026-07-28"],"requested":"2025-06-18"}}})
+}
+
+/// What a Python-style child locked to 2026 answers `init_msg`'s `initialize`.
+fn py_locked_to_2026(id: impl Into<Value>) -> Value {
+    json!({"jsonrpc":"2.0","id":id.into(),"error":{"code":-32022,
+        "message":"connection is serving the 2026-07-28 protocol; the initialize handshake is not accepted",
+        "data":{"supported":["2026-07-28"],"requested":"2025-06-18"}}})
+}
+
+async fn post_wire(b: &Bridge, msg: &Value) -> Wire {
+    wire(b.handle(post(msg, None)).await).await
+}
+
+/// Whether the bridge holds a legacy verdict on the child that it will ask
+/// about again later (an error other than -32601), as opposed to for good.
+fn probe_is_soft(b: &Bridge) -> bool {
+    matches!(b.state().probe, Probe::Done { soft: true, .. })
+}
+
+/// A 2025 client first, then a 2026 client: the 2026 client gets the
+/// bridge's own 400 and the child never sees its request.
+async fn two_clients_2025_first(era: FakeEra) -> (Bridge, String) {
+    let (b, _task) = era_fake(era);
     let sid = init(&b, "legacy-client").await;
-    let after = modern_list(&b, 2).await;
-    assert_eq!(after["result"], before["result"]);
-    // And the 2025 session still gets 2025-shaped results.
+    let list = |id: u64| stateless(rpc(id, "tools/list", json!({})));
+    let w = post_wire(&b, &list(2)).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_after_2025_handshake(2),
+    );
+    let w = post_wire(&b, &list(3)).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_after_2025_handshake(3),
+    );
+    // The 2025 session is unharmed.
     let r = last(
-        b.handle(post(&rpc(3, "tools/list", json!({})), Some(&sid)))
+        b.handle(post(&rpc(4, "tools/list", json!({})), Some(&sid)))
             .await,
     )
     .await;
     assert!(r["result"].get("resultType").is_none());
-    assert_eq!(r["result"]["tools"], before["result"]["tools"]);
-    let s = stats(&b, &sid).await;
-    assert_eq!(s["initialize"], 1);
-    // Probed before the handshake and again after it.
-    assert_eq!(s["discover"], 2);
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 10);
+    (b, sid)
 }
 
 #[tokio::test]
-async fn matrix_shared_dual_child_discovers_without_any_handshake() {
-    let (b, _task) = era_fake(FakeEra::Dual);
-    let r = last(
-        b.handle(post(&stateless(rpc(1, "server/discover", json!({}))), None))
-            .await,
-    )
-    .await;
-    assert_eq!(r["result"]["resultType"], "complete");
+async fn matrix_ts_style_dual_child_2025_client_first_locks_out_the_2026_client() {
+    let (b, sid) = two_clients_2025_first(FakeEra::DualTs).await;
+    // -32601 to the bridge's probe says "no such method": settled for good.
+    assert!(!probe_is_soft(&b));
+    let s = stats(&b, &sid).await;
+    // The handshake, one probe (the second 2026 request reused its verdict),
+    // the 2025 `tools/list` and this call; no 2026 request got through.
     assert_eq!(
-        r["result"]["supportedVersions"],
-        json!(["2026-07-28", "2025-06-18"])
+        (
+            s["initialize"].clone(),
+            s["discover"].clone(),
+            s["requests"].clone()
+        ),
+        (json!(1), json!(1), json!(4))
     );
+    assert_eq!(
+        order(&s),
+        [
+            "initialize",
+            "notifications/initialized",
+            PROBE,
+            "tools/list",
+            "tools/call"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn matrix_py_style_dual_child_2025_client_first_locks_out_the_2026_client() {
+    let (b, sid) = two_clients_2025_first(FakeEra::DualPy).await;
+    // -32600 to the probe is an error other than "no such method": the
+    // bridge takes the child for a 2025 one only for now and will ask again.
+    // Today's behaviour, expected to change with one process per era.
+    assert!(probe_is_soft(&b));
+    let s = stats(&b, &sid).await;
+    assert_eq!(
+        (
+            s["initialize"].clone(),
+            s["discover"].clone(),
+            s["requests"].clone()
+        ),
+        (json!(1), json!(1), json!(4))
+    );
+    assert_eq!(
+        order(&s),
+        [
+            "initialize",
+            "notifications/initialized",
+            PROBE,
+            "tools/list",
+            "tools/call"
+        ]
+    );
+}
+
+/// A 2026 client first, then a 2025 client: the `initialize` reaches the
+/// child once and its own error comes back as the 400; after that the bridge
+/// refuses 2025 traffic itself.
+async fn two_clients_2026_first(era: FakeEra, locked_error: fn(u64) -> Value) {
+    let (b, _task) = era_fake(era);
+    let before = modern_list(&b, 1).await;
+    assert_eq!(before["result"]["resultType"], "complete");
+    let resp = b.handle(post(&init_msg(2, "legacy-client"), None)).await;
+    assert!(!resp.headers().contains_key(SESSION_HEADER));
+    expect(
+        &wire(resp).await,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        locked_error(2),
+    );
+    let resp = b.handle(post(&init_msg(3, "legacy-client"), None)).await;
+    assert!(!resp.headers().contains_key(SESSION_HEADER));
+    expect(
+        &wire(resp).await,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_modern_only(3),
+    );
+    assert!(b.state().sessions.is_empty());
+    // The 2026 client is unharmed.
+    assert_eq!(modern_list(&b, 4).await["result"], before["result"]);
+    // The probe, `tools/list` twice, the one `initialize` that reached the
+    // child, and this call.
+    let s = modern_stats(&b).await;
+    assert_eq!(
+        (
+            s["initialize"].clone(),
+            s["discover"].clone(),
+            s["requests"].clone()
+        ),
+        (json!(0), json!(1), json!(5))
+    );
+    assert_eq!(
+        order(&s),
+        [
+            PROBE,
+            "tools/list",
+            "initialize",
+            "tools/list",
+            "tools/call"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn matrix_ts_style_dual_child_2026_client_first_locks_out_the_2025_client() {
+    two_clients_2026_first(FakeEra::DualTs, ts_locked_to_2026).await;
+}
+
+#[tokio::test]
+async fn matrix_py_style_dual_child_2026_client_first_locks_out_the_2025_client() {
+    two_clients_2026_first(FakeEra::DualPy, py_locked_to_2026).await;
+}
+
+/// A 2026 client whose first request is `server/discover`, then a 2025
+/// client. The bridge's own probe goes first and the client's discover
+/// follows it, so the child sees two.
+async fn discover_first(era: FakeEra) -> Bridge {
+    let (b, _task) = era_fake(era);
+    let w = post_wire(&b, &stateless(rpc(1, "server/discover", json!({})))).await;
+    assert_eq!(w.status, StatusCode::OK, "{w:?}");
+    assert_eq!(w.ctype, SSE);
+    assert_eq!(w.body["id"], 1);
+    assert_eq!(w.body["result"]["resultType"], "complete");
+    assert_eq!(w.body["result"]["supportedVersions"], json!(["2026-07-28"]));
+    b
+}
+
+#[tokio::test]
+async fn matrix_ts_style_dual_child_discover_does_not_lock_so_the_2025_client_still_gets_in() {
+    let b = discover_first(FakeEra::DualTs).await;
+    let sid = init(&b, "legacy-client").await;
+    // Now it is locked to 2025: the verdict from before is dropped, the
+    // next 2026 request probes again and is refused. That a 2026 client which
+    // already got a discover result is refused is today's behaviour, expected
+    // to change with one process per era.
+    let w = post_wire(&b, &stateless(rpc(2, "server/discover", json!({})))).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_after_2025_handshake(2),
+    );
+    let s = stats(&b, &sid).await;
+    // Discovers: the probe, the client's, the probe again.
+    assert_eq!(
+        (s["initialize"].clone(), s["discover"].clone()),
+        (json!(1), json!(3))
+    );
+    assert_eq!(
+        order(&s),
+        [
+            PROBE,
+            "server/discover",
+            "initialize",
+            "notifications/initialized",
+            PROBE,
+            "tools/call"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn matrix_py_style_dual_child_discover_locks_it_to_2026_before_the_2025_client_arrives() {
+    let b = discover_first(FakeEra::DualPy).await;
+    let resp = b.handle(post(&init_msg(2, "legacy-client"), None)).await;
+    assert!(!resp.headers().contains_key(SESSION_HEADER));
+    expect(
+        &wire(resp).await,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        py_locked_to_2026(2),
+    );
+    let s = modern_stats(&b).await;
+    // Both discovers, the rejected `initialize`, this call.
+    assert_eq!(
+        (
+            s["initialize"].clone(),
+            s["discover"].clone(),
+            s["requests"].clone()
+        ),
+        (json!(0), json!(2), json!(4))
+    );
+    // The bridge's own probe was the child's first request, and it locked
+    // the child.
+    assert_eq!(
+        order(&s),
+        [PROBE, "server/discover", "initialize", "tools/call"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn matrix_py_style_dual_child_booting_with_both_eras_queued_serves_the_first_to_arrive() {
+    let (b, _task) = era_bridge(FakeConfig {
+        era: FakeEra::DualPy,
+        boot: Some(Duration::from_millis(300)),
+        ..FakeConfig::default()
+    });
+    // Both messages sit in the child's backlog until it boots, the
+    // `initialize` first.
+    let c = b.clone();
+    let handshake =
+        tokio::spawn(async move { c.handle(post(&init_msg(1, "legacy-client"), None)).await });
+    for _ in 0..100 {
+        if b.pending_len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(b.pending_len(), 1, "the initialize is in flight");
+    let w = post_wire(&b, &stateless(rpc(2, "tools/list", json!({})))).await;
+    // The 2026 client gets the bridge's own refusal, not the child's.
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_after_2025_handshake(2),
+    );
+    // The 2025 client gets its session.
+    let resp = handshake.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sid = resp.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
+    let r = last(resp).await;
+    assert_eq!(r["id"], 1);
+    assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
+    // The probe's answer predates the handshake's: it went to the waiter and
+    // was not kept, so the next 2026 request asks again.
+    assert!(matches!(b.state().probe, Probe::NotSent));
+    let s = stats(&b, &sid).await;
+    assert_eq!(order(&s), ["initialize", PROBE, "tools/call"]);
 }
 
 // Cell 3b: 2026 client, 2025-only child that never answers before `initialize`.
@@ -2126,7 +2405,7 @@ async fn invalid_params_stay_in_the_200() {
 
 #[tokio::test]
 async fn a_modern_request_with_a_known_session_header_is_stateless() {
-    let (b, _task) = era_fake_with(FakeEra::Dual, holds());
+    let (b, _task) = era_fake_with(FakeEra::DualConcurrent, holds());
     let sid = init(&b, "legacy-client").await;
     let call = stateless(tool(2, "slow", json!({"ms": 5000})));
     let held = b.handle(post(&call, Some(&sid))).await;
@@ -3269,7 +3548,7 @@ async fn closing_a_listen_sends_the_child_a_cancellation_for_the_forwarded_id() 
 
 #[tokio::test]
 async fn get_streams_and_listens_on_a_dual_child_each_get_only_their_own() {
-    let (b, _task) = era_fake(FakeEra::Dual);
+    let (b, _task) = era_fake(FakeEra::DualConcurrent);
     let sid = init(&b, "a").await;
     let mut g = b.handle(req(Method::GET, None, Some(&sid), BOTH)).await;
     let (mut l, _) = open_listen(&b, 9, json!({"toolsListChanged": true})).await;
@@ -3747,7 +4026,7 @@ async fn string_and_fractional_tags_are_dropped() {
 #[tokio::test]
 async fn open_listens_do_not_block_initialize() {
     let (b, _task) = era_fake_with(
-        FakeEra::Dual,
+        FakeEra::DualConcurrent,
         BridgeConfig {
             max_in_flight: 1,
             max_listens: 2,

@@ -5,7 +5,7 @@
 //! `--stdout-noise`, `--stderr-flood`, `--slow MS`, `--notify-every MS`,
 //! `--ignore-eof`, `--ignore-sigterm`, `--grandchild`, `--echo-client-info`,
 //! `--close-stdout` (closes stdout at once and keeps running),
-//! `--era legacy|legacy-silent|modern|dual` (see `FakeEra`; default answers anything).
+//! `--era legacy|legacy-silent|modern|dual-ts|dual-py` (see `FakeEra`; default answers anything).
 //! `--http` serves Streamable HTTP instead of stdio, like a package that
 //! is a web server: on `$PORT` (else any free port), at `--http-path P`
 //! (default `/mcp`); `--http-port N` listens on N whatever `$PORT` says.
@@ -94,7 +94,8 @@ fn main() {
                     Some("legacy") => FakeEra::Legacy,
                     Some("legacy-silent") => FakeEra::LegacySilent,
                     Some("modern") => FakeEra::Modern,
-                    Some("dual") => FakeEra::Dual,
+                    Some("dual-ts") => FakeEra::DualTs,
+                    Some("dual-py") => FakeEra::DualPy,
                     _ => FakeEra::Lenient,
                 }
             }

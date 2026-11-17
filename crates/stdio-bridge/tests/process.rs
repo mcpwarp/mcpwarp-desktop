@@ -309,6 +309,56 @@ async fn a_respawned_child_is_probed_again() {
     tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
 }
 
+/// A dual-era child that locks one era for life, as the real SDKs do: a 2025
+/// client first, then a 2026 request, which the bridge refuses itself.
+async fn dual_child_locked_by_a_2025_client(era: &str) {
+    let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
+    let (sink, _) = recorder();
+    let server = StdioServer::start(&spec(&["--era", era]), &ep, quick(), sink).unwrap();
+    let c = Client::new(&ep);
+    let sid = handshake(&c).await;
+    let m = messages(
+        c.post(&tool(1, "echo", json!({"text":"hi"})), Some(&sid))
+            .await,
+    )
+    .await;
+    assert_eq!(m[0]["result"]["content"][0]["text"], "hi");
+
+    let mut call = tool(2, "echo", json!({"text":"hi"}));
+    call["params"]["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let r = c.post_modern(&call).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let body = tokio::time::timeout(LIMIT, r.into_body().collect())
+        .await
+        .expect("the body")
+        .unwrap()
+        .to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["id"], 2);
+    assert_eq!(body["error"]["code"], -32600);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("needs the initialize handshake"),
+        "{body}"
+    );
+    tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_ts_style_dual_child_refuses_a_2026_request_after_a_2025_handshake() {
+    dual_child_locked_by_a_2025_client("dual-ts").await;
+}
+
+#[tokio::test]
+async fn a_py_style_dual_child_refuses_a_2026_request_after_a_2025_handshake() {
+    dual_child_locked_by_a_2025_client("dual-py").await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn ignoring_eof_gets_sigterm() {

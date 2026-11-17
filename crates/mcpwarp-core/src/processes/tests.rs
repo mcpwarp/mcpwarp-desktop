@@ -2593,13 +2593,84 @@ async fn a_modern_child_is_listed_through_discover() {
     assert!(t.tools.iter().any(|n| n == "echo"), "{:?}", t.tools);
 }
 
+/// The probe sends `server/discover` first. A dual child that locks one era
+/// (TS style here; Python's lock comes with that discover, and over HTTP the
+/// two look alike) answers it as a 2026 server and is listed as one.
 #[tokio::test]
-async fn a_dual_child_is_taken_modern() {
-    let t = probe_era(stdio_bridge::testing::FakeEra::Dual)
-        .await
-        .unwrap();
+async fn a_ts_style_dual_child_is_taken_modern() {
+    let (t, log) = probe_era_logged(
+        stdio_bridge::testing::FakeEra::DualTs,
+        None,
+        stdio_bridge::BridgeConfig::default(),
+        Duration::from_secs(2),
+    )
+    .await;
+    let t = t.unwrap();
     assert_eq!(t.info.protocol_version.as_deref(), Some("2026-07-28"));
     assert!(t.tools.iter().any(|n| n == "echo"), "{:?}", t.tools);
+    assert_eq!(log, ["server/discover", "tools/list"]);
+}
+
+/// `a_modern_child_that_boots_slowly_is_found` with a dual child that locks
+/// one era: the bridge's own discover and the probe's `initialize` queue up
+/// behind the boot and the child handles them in order.
+async fn probe_slow_dual(
+    era: stdio_bridge::testing::FakeEra,
+) -> (
+    Result<crate::probe::ToolsInfo, crate::probe::ToolsError>,
+    Vec<String>,
+) {
+    probe_era_logged(
+        era,
+        Some(Duration::from_millis(1500)),
+        stdio_bridge::BridgeConfig {
+            probe_timeout: Duration::from_millis(300),
+            ..stdio_bridge::BridgeConfig::default()
+        },
+        Duration::from_secs(8),
+    )
+    .await
+}
+
+/// The child's discover does not lock it and its `initialize` does, to 2025;
+/// the late answer to the bridge's probe says nothing more, so the listing
+/// comes from the 2025 handshake.
+#[tokio::test]
+async fn a_slow_ts_style_dual_child_is_taken_for_a_2025_one() {
+    let (t, log) = probe_slow_dual(stdio_bridge::testing::FakeEra::DualTs).await;
+    let t = t.unwrap();
+    assert_eq!(t.info.protocol_version.as_deref(), Some("2025-06-18"));
+    assert!(t.tools.iter().any(|n| n == "echo"), "{:?}", t.tools);
+    assert_eq!(
+        log,
+        [
+            "server/discover",
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "DELETE"
+        ]
+    );
+}
+
+/// The child's discover locks it to 2026, its `initialize` is turned down
+/// with -32022, and the late answer to the bridge's probe makes it modern, so
+/// the probe asks `server/discover` again.
+#[tokio::test]
+async fn a_slow_py_style_dual_child_is_taken_modern() {
+    let (t, log) = probe_slow_dual(stdio_bridge::testing::FakeEra::DualPy).await;
+    let t = t.unwrap();
+    assert_eq!(t.info.protocol_version.as_deref(), Some("2026-07-28"));
+    assert!(t.tools.iter().any(|n| n == "echo"), "{:?}", t.tools);
+    assert_eq!(
+        log,
+        [
+            "server/discover",
+            "initialize",
+            "server/discover",
+            "tools/list"
+        ]
+    );
 }
 
 #[tokio::test]

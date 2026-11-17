@@ -148,9 +148,9 @@ child first:
 
 | # | Server | Clients | Observed |
 |---|---|---|---|
-| P4 | ts2 | c2a, c1 | c2a works on 2026. c1: `initialize` 400, -32022 "Unsupported protocol version: 2025-11-25", `supported: ["2026-07-28"]`. Child log: `factory era=modern`, then `Rejected 2025-era request on a modern-only stdio connection`. 1 probe plus c2a's own discover. |
+| P4 | ts2 | c2a, c1 | c2a works on 2026. c1: `initialize` 400, -32022 "Unsupported protocol version: 2025-11-25", `supported: ["2026-07-28"]`, `requested: "2025-11-25"`. Child log: `factory era=modern`, then `Rejected 2025-era request on a modern-only stdio connection`. 1 probe plus c2a's own discover. |
 | P5 | ts2 | c1, c2a, c2a | c1 works (child pinned to 2025: `factory era=legacy`). Each c2a: `discover` 400 (-32600 "needs the initialize handshake; ... (it negotiated 2025-11-25)", from the bridge), fell back, works on 2025-11-25. Nobody gets 2026. 1 probe, sent after c1's `initialize` (under 1 s after it), answered explicitly as "no such method": note "speaks a pre-2026 MCP version", never asked again. The only asserted part of this row: exactly 1 bridge probe (regression test for "only 'no such method' settles a child as legacy for good"). |
-| P6 | py2 | c2a + listen, c1 | c2a works on 2026 including listen. c1: `initialize` 400, -32022 "connection is serving the 2026-07-28 protocol; the initialize handshake is not accepted", `supported: ["2026-07-28"]`. |
+| P6 | py2 | c2a + listen, c1 | c2a works on 2026 including listen. c1: `initialize` 400, -32022 "connection is serving the 2026-07-28 protocol; the initialize handshake is not accepted", `supported: ["2026-07-28"]`, `requested: "2025-11-25"`. |
 | P7 | py2 | c1, c2a, c2a | c1 works (pinned to 2025). Each c2a: `discover` 400, fell back, works on 2025-11-25. The one bridge probe (sent after c1's `initialize`, within about 3 s of it) got an error that the bridge takes as soft: note "answered server/discover with an error; taking it for a pre-2026 one for now" (it would be asked again with backoff). |
 
 Order decides. The ts2 and py2 children serve whichever era arrives first for
@@ -199,11 +199,12 @@ server's bridge.
 
 ## Differences from the fakes
 
-- The fake `FakeEra::Dual` child serves 2025 and 2026 at once for its whole
-  life. No real SDK stdio server does (P4 to P7). So
-  `matrix_shared_dual_child_serves_both_eras_in_either_order` and
-  `matrix_shared_dual_child_discovers_without_any_handshake` describe a server
-  that does not exist in these SDKs. Observed per SDK:
+- The fake `FakeEra::DualConcurrent` child serves 2025 and 2026 at once for
+  its whole life. No real SDK stdio server does (P4 to P7), so only tests of
+  routing and ids use it. The `matrix_ts_style_dual_child_*` and
+  `matrix_py_style_dual_child_*` tests in `pipe/tests.rs` run the bridge
+  against `FakeEra::DualTs` and `DualPy`, which lock one era for life as the
+  SDKs do. Observed per SDK:
   - TS v2 `serveStdio`: `server/discover` does not pin; the first other request
     does (an enveloped request: 2026, `initialize`: 2025).
   - Python 2.x: the first request of any kind pins, including the bridge's
@@ -214,7 +215,7 @@ server's bridge.
     c1's `initialize`.
 - A 2025 client on a child pinned to 2026 gets the child's own -32022 as a
   400, readable and naming `2026-07-28`, as the fakes expect of a 2026-only
-  child; for a dual-era fake it would have worked.
+  child; only a `FakeEra::DualConcurrent` fake would have served it.
 - Python 2.x pinned to 2025 answers the bridge's re-probe with -32600, which
   the bridge treats as soft (re-probed with backoff, never settled). TS v2
   pinned to 2025 answers -32601 (settled as legacy, asked once). TS v1
