@@ -732,14 +732,23 @@ mod tests {
                 "/b/node/bin:/b/uv:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
             )
         );
-        assert_eq!(get(&env, "npm_config_cache"), Some("/cache/npm"));
-        assert_eq!(get(&env, "npm_config_prefix"), Some("/data/npm-global"));
-        assert_eq!(get(&env, "npm_config_userconfig"), Some("/data/npmrc"));
+        assert_eq!(get(&env, "npm_config_cache"), cache.join("npm").to_str());
+        assert_eq!(
+            get(&env, "npm_config_prefix"),
+            data.join("npm-global").to_str()
+        );
+        assert_eq!(
+            get(&env, "npm_config_userconfig"),
+            data.join("npmrc").to_str()
+        );
         assert_eq!(get(&env, "npm_config_update_notifier"), Some("false"));
         assert_eq!(get(&env, "NO_UPDATE_NOTIFIER"), Some("1"));
-        assert_eq!(get(&env, "UV_CACHE_DIR"), Some("/cache/uv"));
-        assert_eq!(get(&env, "UV_PYTHON_INSTALL_DIR"), Some("/data/python"));
-        assert_eq!(get(&env, "UV_TOOL_DIR"), Some("/data/uv-tools"));
+        assert_eq!(get(&env, "UV_CACHE_DIR"), cache.join("uv").to_str());
+        assert_eq!(
+            get(&env, "UV_PYTHON_INSTALL_DIR"),
+            data.join("python").to_str()
+        );
+        assert_eq!(get(&env, "UV_TOOL_DIR"), data.join("uv-tools").to_str());
         assert_eq!(get(&env, "UV_PYTHON_PREFERENCE"), Some("only-managed"));
     }
 

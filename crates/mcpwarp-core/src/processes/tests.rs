@@ -628,7 +628,12 @@ async fn env_values_come_from_the_secret_store_and_cwd_defaults() {
             .iter()
             .all(|(k, _)| k != "STALE" && k != "MISSING")
     );
-    let npm_cache = dir.path().join("cache/npm").to_string_lossy().into_owned();
+    let npm_cache = dir
+        .path()
+        .join("cache")
+        .join("npm")
+        .to_string_lossy()
+        .into_owned();
     assert!(
         launched
             .env
