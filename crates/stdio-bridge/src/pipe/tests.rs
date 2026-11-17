@@ -1248,7 +1248,6 @@ fn expect_refused_legacy_notification(w: &Wire) {
         JSON_TYPE,
         json!({"jsonrpc":"2.0","error":error}),
     );
-    assert!(w.body.get("id").is_none(), "{w:?}");
 }
 
 async fn modern_stats(b: &Bridge) -> Value {
@@ -2349,6 +2348,56 @@ async fn a_successful_sse_initialize_does_not_wait_for_init_hold() {
         .unwrap();
     assert!(resp.headers().contains_key(SESSION_HEADER));
     assert_eq!(last(resp).await["id"], 1);
+}
+
+#[tokio::test]
+async fn an_initialize_its_client_cancels_and_leaves_is_never_cancelled_at_the_child() {
+    let mut t = Scripted::v1(quick()).await;
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post(&init_msg(1, "a"), None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    // No reply within `init_hold`: the head goes out with a session.
+    let resp = task.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sid = resp.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
+    // The session is valid, and a cancel that names nothing it may cancel
+    // is accepted and dropped.
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+    assert_eq!(
+        t.b.handle(post(&cancel, Some(&sid))).await.status(),
+        StatusCode::ACCEPTED
+    );
+    drop(resp);
+    assert!(nothing_more(&mut t).await, "no cancellation was written");
+    assert_eq!(t.b.pending_len(), 1);
+    t.write(format!("{}\n", init_ok(fwd["id"].clone())).as_bytes())
+        .await;
+    barrier(&mut t).await;
+    assert!(matches!(t.b.state().init, Init::Done(_)));
+    assert_eq!(t.b.pending_len(), 0);
+}
+
+#[tokio::test]
+async fn an_initialize_whose_client_leaves_during_the_hold_is_never_cancelled_at_the_child() {
+    let mut t = Scripted::v1(patient()).await;
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post(&init_msg(1, "a"), None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(t.b.pending_len(), 1);
+    task.abort();
+    assert!(task.await.is_err_and(|e| e.is_cancelled()));
+    assert!(nothing_more(&mut t).await, "no cancellation was written");
+    assert_eq!(t.b.pending_len(), 1);
+    assert!(matches!(t.b.state().init, Init::InFlight { .. }));
+    t.write(format!("{}\n", init_ok(fwd["id"].clone())).as_bytes())
+        .await;
+    barrier(&mut t).await;
+    assert!(matches!(t.b.state().init, Init::Done(_)));
+    assert_eq!(t.b.pending_len(), 0);
 }
 
 // Mirrored headers and `clientCapabilities` of a 2026 request.
@@ -3534,7 +3583,8 @@ fn init_bad_params(id: Value) -> Value {
 }
 
 #[tokio::test]
-async fn a_held_answer_and_a_successful_initialize_stay_legacy_and_note_once() {
+async fn a_held_answer_and_a_successful_initialize_stay_legacy_noting_the_verdict_then_the_answer()
+{
     let (mut t, first) = after_a_silent_probe(short_probe()).await;
     let task = held_answer_then_initialize(&mut t, &first, init_ok).await;
     assert_eq!(task.await.unwrap().status(), StatusCode::OK);
@@ -3569,10 +3619,12 @@ async fn a_held_answer_and_a_failed_non_qualifying_initialize_become_modern() {
     let task = tokio::spawn(async move { b.handle(post(&modern_call(3, "y"), None)).await });
     answer_echo(&mut t).await;
     assert_eq!(text(&last(task.await.unwrap()).await), "y");
-    assert!(
-        notes(&t.events)
-            .iter()
-            .any(|n| n.contains("answered late; it speaks MCP v2"))
+    assert_eq!(
+        notes(&t.events),
+        [
+            "No answer from the server within 0.4 s; serving it as MCP v1 until it answers.",
+            "The server answered late; it speaks MCP v2 (protocol 2026-07-28).",
+        ]
     );
 }
 
@@ -3624,10 +3676,12 @@ async fn a_held_answer_settles_when_the_initialize_never_reaches_the_child() {
         }
     );
     assert!(matches!(t.b.state().init, Init::None));
-    assert!(
-        notes(&t.events)
-            .iter()
-            .any(|n| n.contains("answered late; it speaks MCP v2"))
+    assert_eq!(
+        notes(&t.events),
+        [
+            "No answer from the server within 0.5 s; serving it as MCP v1 until it answers.",
+            "The server answered late; it speaks MCP v2 (protocol 2026-07-28).",
+        ]
     );
 }
 
@@ -3654,14 +3708,12 @@ async fn a_silent_child_rejecting_initialize_with_only_2026_versions_becomes_mod
     answer_echo(&mut t).await;
     assert_eq!(text(&last(task.await.unwrap()).await), "y");
     // The probe never answered, so nothing was late.
-    let said = notes(&t.events);
-    assert!(
-        said.contains(&"The server speaks MCP v2 (protocol 2026-07-28).".to_owned()),
-        "{said:?}"
-    );
-    assert!(
-        said.iter().all(|n| !n.contains("answered late")),
-        "{said:?}"
+    assert_eq!(
+        notes(&t.events),
+        [
+            "No answer from the server within 0.4 s; serving it as MCP v1 until it answers.",
+            "The server speaks MCP v2 (protocol 2026-07-28).",
+        ]
     );
 }
 
@@ -4014,16 +4066,24 @@ async fn a_v1_bridge_refuses_a_2026_notification() {
 }
 
 #[tokio::test]
-async fn a_v1_bridge_answers_an_enveloped_message_with_a_null_id_as_an_invalid_request() {
+async fn an_enveloped_message_with_a_null_id_is_an_invalid_request_on_v1_and_before_the_verdict() {
+    let msg = stateless(rpc(Value::Null, "tools/list", json!({})));
+    let want =
+        json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}});
     let mut t = Scripted::v1(patient()).await;
-    let w = post_wire(&t.b, &stateless(rpc(Value::Null, "tools/list", json!({})))).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}),
-    );
+    let w = post_wire(&t.b, &msg).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, want.clone());
     assert!(nothing_more(&mut t).await, "nothing reached the child");
+
+    // The probe still unanswered: the same answer, without waiting for it.
+    let mut t = Scripted::raw(patient());
+    t.read_probe().await;
+    let w = tokio::time::timeout(Duration::from_secs(2), post_wire(&t.b, &msg))
+        .await
+        .expect("answered without waiting for the verdict");
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, want);
+    assert!(nothing_more(&mut t).await, "nothing reached the child");
+    assert_eq!(t.b.state().probe, Probe::Asking);
 }
 
 #[tokio::test]

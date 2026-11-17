@@ -60,7 +60,8 @@ pub struct BridgeConfig {
     /// before committing 200.
     pub head_hold: Duration,
     /// SSE answer to `initialize`: longest wait for the child's reply before
-    /// committing 200 with a provisional session.
+    /// committing 200 with a provisional session. Tuned with the package
+    /// test's `HELLO_TIMEOUT` (25 s = its 5 s discover budget + the default 20 s).
     pub init_hold: Duration,
 }
 

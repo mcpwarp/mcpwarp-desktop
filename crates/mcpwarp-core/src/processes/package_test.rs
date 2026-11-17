@@ -132,7 +132,8 @@ pub const TOOL_NAMES: usize = 20;
 /// the 15 s probe deadline, which leaves the server about 10 s. The probe's
 /// own timer bounds each request; the HTTP client's timeout sits 5 s behind
 /// it as a backstop (`probe::exchange`). A web server package gets as long
-/// to start listening.
+/// to start listening. Tuned with the bridge's `BridgeConfig::init_hold`:
+/// 25 s = the 5 s discover budget + its 20 s.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(25);
 
 enum Outcome {
