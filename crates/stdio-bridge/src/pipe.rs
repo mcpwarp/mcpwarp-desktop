@@ -21,11 +21,7 @@ use crate::stderr::LineGate;
 use crate::{BridgeConfig, BridgeEvent, EventSink, random_hex};
 
 mod era;
-use era::{
-    EraCtx, EraEffect, EraEvent, EraState, MODERN, Probe, ProbeReply, Role, Verdict, error_code,
-};
-#[cfg(test)]
-use era::{MAX_REPROBE_WAIT, PROBE_IDS, reprobe_wait};
+use era::{EraCtx, EraEffect, EraEvent, EraState, MODERN, Probe, Role, Verdict, error_code};
 
 /// Where a 2026-07-28 request carries its protocol version.
 pub(crate) const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
@@ -172,9 +168,6 @@ struct State {
     init_gen: u64,
     initialized_sent: bool,
     probe: Probe,
-    /// The child's error to the last `initialize`, while `init` is
-    /// `Init::None`.
-    init_rejected: Option<Value>,
     /// [`BridgeConfig::probe_timeout`], for the era core.
     probe_timeout: Duration,
     role: Role,
@@ -194,13 +187,10 @@ const MODERN_ROLE_NO_2026_SERVER: &str =
     "This endpoint takes only MCP protocol version 2026-07-28, which its server does not speak.";
 const MODERN_ROLE_NO_SESSIONS: &str =
     "This endpoint takes only MCP 2026-07-28 or later: no sessions, no GET stream.";
-const MODERN_ONLY_NO_SESSIONS: &str =
-    "This server speaks only MCP 2026-07-28 or later: no sessions, no GET stream.";
+const LEGACY_REFUSAL: &str = "This server speaks MCP v1 (protocol 2025-11-25 and earlier) and does not accept MCP v2 requests.";
 
 /// The bridge's own refusal of 2025 traffic.
 enum Refusal {
-    /// The child is known to speak only 2026-07-28 or later.
-    ModernOnlyChild(Vec<String>),
     /// The bridge serves only 2026-07-28 or later ([`Role::Modern`]);
     /// `None`: the probe found that its server speaks no such version.
     ModernRole(Option<Vec<String>>),
@@ -220,14 +210,6 @@ impl Refusal {
             )
         };
         let (message, data) = match self {
-            Refusal::ModernOnlyChild(supported) => (
-                named(
-                    supported,
-                    "This server speaks only",
-                    " and has no initialize handshake.",
-                ),
-                Some(supported),
-            ),
             Refusal::ModernRole(None) => (MODERN_ROLE_NO_2026_SERVER.to_owned(), None),
             Refusal::ModernRole(Some(supported)) => (
                 named(
@@ -248,14 +230,13 @@ impl Refusal {
     /// What GET and DELETE are told.
     fn no_sessions(&self) -> &'static str {
         match self {
-            Refusal::ModernOnlyChild(_) => MODERN_ONLY_NO_SESSIONS,
             Refusal::ModernRole(_) => MODERN_ROLE_NO_SESSIONS,
         }
     }
 }
 
 /// 400 with the [`Refusal`], if 2025 traffic is to be refused.
-fn modern_only_answer(st: &mut State, id: &Value) -> Option<Response<Body>> {
+fn refusal_answer(st: &mut State, id: &Value) -> Option<Response<Body>> {
     let refusal = st.refusal()?;
     Some(json_response(StatusCode::BAD_REQUEST, &refusal.error(id)))
 }
@@ -273,23 +254,21 @@ impl State {
         (
             EraState {
                 probe: &mut self.probe,
-                init_rejected: &mut self.init_rejected,
                 next_id: &mut self.next_id,
             },
             EraCtx {
                 closed: self.closed,
                 probe_timeout: self.probe_timeout,
                 role: self.role,
+                init_in_flight: matches!(self.init, Init::InFlight { .. }),
             },
         )
     }
 
-    /// Runs one era event under the caller's lock; `now` is read here, after
-    /// the lock was taken.
+    /// Runs one era event under the caller's lock.
     fn era_step(&mut self, ev: EraEvent) -> Vec<EraEffect> {
-        let now = Instant::now();
         let (mut era, ctx) = self.era();
-        era::step(&mut era, ev, now, &ctx)
+        era::step(&mut era, ev, &ctx)
     }
 
     /// Why 2025 traffic is to be refused, if it is.
@@ -297,9 +276,6 @@ impl State {
         self.era_step(EraEvent::Traffic2025)
             .into_iter()
             .find_map(|effect| match effect {
-                EraEffect::RefuseModernOnly { supported } => {
-                    Some(Refusal::ModernOnlyChild(supported))
-                }
                 EraEffect::RefuseModernRole { supported } => Some(Refusal::ModernRole(supported)),
                 _ => None,
             })
@@ -320,20 +296,6 @@ impl State {
     fn first_enveloped_initialize(&mut self, name: Option<String>) -> bool {
         self.enveloped_init_noted.len() < ENVELOPED_INIT_NOTED_CAP
             && self.enveloped_init_noted.insert(name)
-    }
-
-    #[cfg(test)]
-    fn modern_only(&self) -> Option<Vec<String>> {
-        era::modern_only(&self.probe, &self.init_rejected)
-    }
-
-    /// Starts a background probe for a soft verdict, if none is in flight
-    /// and the last one timed out or was answered at least `wait` ago.
-    /// Returns its id. Test-only wrapper over the era state's reprobe step.
-    #[cfg(test)]
-    fn start_reprobe(&mut self, base: Duration, at_once: bool, now: Instant) -> Option<u64> {
-        let closed = self.closed;
-        self.era().0.reprobe(base, at_once, now, closed)
     }
 
     /// Forgets a request nobody reads any more, so it doesn't hold an
@@ -718,7 +680,6 @@ impl Bridge {
                 init_gen: 0,
                 initialized_sent: false,
                 probe: Probe::NotSent,
-                init_rejected: None,
                 probe_timeout,
                 role,
                 enveloped_init_noted: HashSet::new(),
@@ -863,7 +824,7 @@ impl Bridge {
                 Kind::Request => msg["id"].clone(),
                 _ => Value::Null,
             };
-            if let Some(r) = modern_only_answer(&mut self.state(), &id) {
+            if let Some(r) = refusal_answer(&mut self.state(), &id) {
                 return r;
             }
         }
@@ -891,7 +852,7 @@ impl Bridge {
             Kind::Request => self.forward_request(owner, msg, sse, false, false).await,
             Kind::Notification if modern => match self.await_probe().await {
                 Err(r) => *r,
-                Ok(Verdict::Legacy) => self.legacy_refusal(&msg),
+                Ok(Verdict::Legacy) => Self::legacy_refusal(&msg),
                 Ok(Verdict::Modern { .. }) => {
                     self.client_notification(owner, &mut msg).await;
                     status(StatusCode::ACCEPTED)
@@ -937,7 +898,7 @@ impl Bridge {
     async fn modern_request(&self, msg: Value, sse: bool, headers: &HeaderMap) -> Response<Body> {
         match self.await_probe().await {
             Err(r) => *r,
-            Ok(Verdict::Legacy) => self.legacy_refusal(&msg),
+            Ok(Verdict::Legacy) => Self::legacy_refusal(&msg),
             Ok(Verdict::Modern { .. }) => {
                 if let Err(m) = check_headers(headers, &msg) {
                     return rpc_error_for(&msg, -32020, &m);
@@ -961,23 +922,8 @@ impl Bridge {
 
     /// 400 with an error no 2026 server would send, so a client that can
     /// fall back to `initialize` does.
-    fn legacy_refusal(&self, msg: &Value) -> Response<Body> {
-        let negotiated = match &self.state().init {
-            Init::Done(result) => result
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            _ => None,
-        };
-        let message = match negotiated {
-            Some(v) => format!(
-                "This MCP server needs the initialize handshake; it does not support protocol version {MODERN} (it negotiated {v})."
-            ),
-            None => format!(
-                "This MCP server needs the initialize handshake of an earlier protocol version; it does not support protocol version {MODERN}."
-            ),
-        };
-        rpc_error_for(msg, -32600, &message)
+    fn legacy_refusal(msg: &Value) -> Response<Body> {
+        rpc_error_for(msg, -32600, LEGACY_REFUSAL)
     }
 
     /// This child's verdict, probing it first if nobody has.
@@ -1075,7 +1021,10 @@ impl Bridge {
 
     #[cfg(test)]
     fn assume(&self, verdict: Verdict) {
-        self.state().probe = Probe::settled_at(verdict, Instant::now());
+        self.state().probe = Probe::Settled {
+            verdict,
+            late: None,
+        };
     }
 
     async fn write(&self, msg: &Value) -> bool {
@@ -1258,7 +1207,7 @@ impl Bridge {
                     "The server is not running.",
                 );
             }
-            if let Some(r) = modern_only_answer(&mut st, &orig) {
+            if let Some(r) = refusal_answer(&mut st, &orig) {
                 return r;
             }
             match &mut st.init {
@@ -1351,21 +1300,15 @@ impl Bridge {
             };
             return with_session(r, &sid);
         }
-        let Some(error) = reply.get("error") else {
+        if reply.get("error").is_none() {
             // Not a reply: nothing routes anything else to this stream, but
             // if it happens the head must not go out without a session.
             return match self.commit_provisional(&handshake, stream, guard, Some(b)) {
                 Ok(r) => r,
                 Err(_) => plain(StatusCode::SERVICE_UNAVAILABLE, STOPPED),
             };
-        };
-        // Rejected, and the child's error goes out as it is. If it says
-        // there is no `initialize` here but names no versions, start the probe
-        // that may show the child to be modern-only, for the next caller.
-        let effects = self.state().era_step(EraEvent::InitRejectionRelayed {
-            error: error.clone(),
-        });
-        self.after_era(effects);
+        }
+        // Rejected, and the child's error goes out as it is.
         drop(guard);
         json_bytes_response(StatusCode::BAD_REQUEST, b)
     }
@@ -1402,6 +1345,9 @@ impl Bridge {
             return;
         }
         self.stop_init(&mut st);
+        let effects = st.era_step(EraEvent::InitUnsent);
+        drop(st);
+        self.after_era(effects);
     }
 
     async fn forward_request(
@@ -1762,6 +1708,7 @@ impl Bridge {
             tracing::debug!(id, "response to an unknown or cancelled request");
             return;
         };
+        let mut effects = Vec::new();
         if p.init {
             let result = msg.get("result").cloned();
             let (waiters, provisional) = match std::mem::replace(&mut st.init, Init::None) {
@@ -1782,8 +1729,7 @@ impl Bridge {
                 }
             }
             let ok = result.is_some();
-            let effects = st.era_step(EraEvent::InitReply { error, ok });
-            debug_assert!(effects.is_empty());
+            effects = st.era_step(EraEvent::InitReply { error, ok });
             if let Some(r) = result {
                 st.init = Init::Done(r);
             }
@@ -1795,6 +1741,7 @@ impl Bridge {
             }
         }
         drop(st);
+        self.after_era(effects);
         if p.listen
             && let Some(tag) = msg
                 .pointer_mut("/result/_meta")
@@ -1956,8 +1903,8 @@ fn take_probe_answer(
 ) -> Option<(Option<Verdict>, Option<String>)> {
     let mut publish = None;
     let mut note = None;
-    let reply = ProbeReply::of(msg);
-    for effect in st.era_step(EraEvent::Response { id, reply }) {
+    let verdict = era::classify(msg);
+    for effect in st.era_step(EraEvent::Response { id, verdict }) {
         match effect {
             EraEffect::NotAProbe => return None,
             EraEffect::Publish { verdict, .. } => publish = Some(verdict),

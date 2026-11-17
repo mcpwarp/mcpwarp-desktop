@@ -3,7 +3,7 @@
 //! happens to that knowledge. No I/O, locks, clock or channels; the shell
 //! that carries out the effects is `pipe.rs`.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -15,10 +15,10 @@ pub(super) const MODERN: &str = "2026-07-28";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Verdict {
-    /// A `DiscoverResult`, or -32020/-32021/-32022. Dual-era if any
-    /// version in `supported` sorts before [`MODERN`].
+    /// A `DiscoverResult` listing, or a -32022 error naming, at least one
+    /// version of 2026-07-28 or later; `supported` holds those versions only.
     Modern { supported: Vec<String> },
-    /// Any other error, a result without `supportedVersions`, or no answer.
+    /// Any other answer, or no answer in time.
     Legacy,
 }
 
@@ -26,58 +26,45 @@ pub(super) enum Verdict {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Probe {
     NotSent,
-    /// `stale`: the first `initialize` succeeded meanwhile, so the answer
-    /// goes to whoever waits but is not kept.
     InFlight {
         id: u64,
-        stale: bool,
     },
-    /// `soft`: the verdict is [`Verdict::Legacy`] only for now, because no
-    /// answer came in time or the child answered with an error that does
-    /// not say "no such method" (see [`is_soft`]); not because it said it
-    /// does not speak 2026. Only then are the rest set: `late` holds the ids
-    /// of the probes still outstanding (oldest first, at most
-    /// [`PROBE_IDS`]), any of whose answers may upgrade the verdict or make
-    /// it explicit; `since` is when the newest probe that was written timed
-    /// out or was answered softly; `reprobe` is the id of a background probe
-    /// in flight, if any. `soft_answers` counts the soft answers since the
-    /// last timeout, which stretch the interval ([`reprobe_wait`]).
-    Done {
+    /// The deadline of probe `id` passed with no answer; the child is served
+    /// as [`Verdict::Legacy`] for now. `held`: a modern answer that came
+    /// while an `initialize` was in flight, kept until that reply says which
+    /// of the two the child honours.
+    Silent {
+        id: u64,
+        held: Option<Vec<String>>,
+    },
+    /// The verdict is final. `late`: the id of a probe whose answer never
+    /// came, so that a later answer to it can be recognised.
+    Settled {
         verdict: Verdict,
-        soft: bool,
-        soft_answers: u32,
-        late: Vec<u64>,
-        since: Instant,
-        reprobe: Option<u64>,
+        late: Option<u64>,
     },
 }
 
-impl Probe {
-    /// A verdict the child gave for good, not one taken from its silence or
-    /// from an error that may pass.
-    pub(super) fn settled_at(verdict: Verdict, now: Instant) -> Self {
-        Probe::Done {
-            verdict,
-            soft: false,
-            soft_answers: 0,
-            late: Vec::new(),
-            since: now,
-            reprobe: None,
-        }
-    }
+/// Whether `v` is a `YYYY-MM-DD` date.
+fn is_date(v: &str) -> bool {
+    v.len() == 10
+        && v.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
 }
 
-/// Outstanding probe ids kept for late answers.
-pub(super) const PROBE_IDS: usize = 4;
-/// The longest a soft verdict waits to be asked again, however many soft
-/// answers came in a row.
-pub(super) const MAX_REPROBE_WAIT: Duration = Duration::from_secs(600);
+fn is_modern_version(v: &str) -> bool {
+    is_date(v) && v >= MODERN
+}
 
-fn strings(v: &Value) -> Vec<String> {
-    v.as_array()
+/// The strings in a list of versions that are dates of 2026-07-28 or later.
+fn modern_versions(list: &Value) -> Vec<String> {
+    list.as_array()
         .map(|a| {
             a.iter()
                 .filter_map(Value::as_str)
+                .filter(|v| is_modern_version(v))
                 .map(str::to_owned)
                 .collect()
         })
@@ -85,71 +72,46 @@ fn strings(v: &Value) -> Vec<String> {
 }
 
 pub(super) fn classify(msg: &Value) -> Verdict {
-    if let Some(v) = msg
-        .pointer("/result/supportedVersions")
-        .filter(|v| v.is_array())
-    {
-        return Verdict::Modern {
-            supported: strings(v),
-        };
-    }
-    match msg.pointer("/error/code").and_then(error_code) {
-        Some(-32022) => Verdict::Modern {
-            supported: strings(msg.pointer("/error/data/supported").unwrap_or(&Value::Null)),
-        },
-        Some(-32020 | -32021) => Verdict::Modern {
-            supported: Vec::new(),
-        },
-        _ => Verdict::Legacy,
+    let supported = if let Some(list) = msg.pointer("/result/supportedVersions") {
+        modern_versions(list)
+    } else if msg.pointer("/error/code").and_then(error_code) == Some(-32022) {
+        msg.pointer("/error/data/supported")
+            .map(modern_versions)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if supported.is_empty() {
+        Verdict::Legacy
+    } else {
+        Verdict::Modern { supported }
     }
 }
 
-/// How long a soft verdict waits to be asked again: `base` after silence
-/// and after the first soft answer, then doubled with each consecutive soft
-/// answer, up to [`MAX_REPROBE_WAIT`].
-pub(super) fn reprobe_wait(base: Duration, soft_answers: u32) -> Duration {
-    let doublings = soft_answers.saturating_sub(1).min(20);
-    base.saturating_mul(1 << doublings)
-        .min(MAX_REPROBE_WAIT)
-        .max(base)
-}
-
-/// Whether a legacy answer to the probe may pass: an error other than -32601
-/// (a booting modern server can answer -32603 or -32602 once). A result
-/// without `supportedVersions` and -32601 are the child saying it has no
-/// `server/discover`.
-pub(super) fn is_soft(msg: &Value) -> bool {
-    msg.get("error").is_some() && msg.pointer("/error/code").and_then(error_code) != Some(-32601)
+/// `MCP v2 (protocol 2026-07-28)`, or `(protocols a, b)` for several.
+fn protocols(supported: &[String]) -> String {
+    let noun = if supported.len() == 1 {
+        "protocol"
+    } else {
+        "protocols"
+    };
+    format!("MCP v2 ({noun} {})", supported.join(", "))
 }
 
 pub(super) fn verdict_note(v: &Verdict) -> String {
     match v {
-        Verdict::Modern { supported } if supported.is_empty() => {
-            format!("The server speaks MCP {MODERN}.")
-        }
-        Verdict::Modern { supported } => {
-            format!("The server speaks MCP {}.", supported.join(", "))
-        }
-        Verdict::Legacy => "The server speaks a pre-2026 MCP version.".to_owned(),
+        Verdict::Modern { supported } => format!("The server speaks {}.", protocols(supported)),
+        Verdict::Legacy => "The server speaks MCP v1 (protocol 2025-11-25 and earlier).".to_owned(),
     }
 }
 
-/// The versions in a `data.supported` list, if there are some and all of
-/// them are 2026-07-28 or later.
-pub(super) fn modern_versions(v: Option<&Value>) -> Option<Vec<String>> {
-    let v = v?;
-    let list = strings(v);
-    let all_strings = v.as_array().is_some_and(|a| a.len() == list.len());
-    (all_strings && !list.is_empty() && list.iter().all(|s| s.as_str() >= MODERN)).then_some(list)
-}
-
-/// An `initialize` error that says "there is no `initialize` here": method
-/// not found, an unsupported version, or a list naming only 2026 versions.
-pub(super) fn looks_modern(error: &Value) -> bool {
-    matches!(
-        error.get("code").and_then(error_code),
-        Some(-32601 | -32022)
-    ) || modern_versions(error.pointer("/data/supported")).is_some()
+/// The versions an `initialize` error names in `data.supported`, if there
+/// are some and every one is 2026-07-28 or later: the child says it has no
+/// `initialize` here.
+fn rejection_versions(error: &Value) -> Option<Vec<String>> {
+    let named = error.pointer("/data/supported")?;
+    let list = modern_versions(named);
+    (!list.is_empty() && named.as_array().is_some_and(|a| a.len() == list.len())).then_some(list)
 }
 
 /// A JSON-RPC error code: an integer, or a float with exactly that integer
@@ -187,9 +149,6 @@ pub(crate) enum Role {
 /// What [`step`] may change, borrowed out of the bridge's state.
 pub(super) struct EraState<'a> {
     pub(super) probe: &'a mut Probe,
-    /// The child's error to the last forwarded `initialize`; cleared by a
-    /// successful one.
-    pub(super) init_rejected: &'a mut Option<Value>,
     /// The bridge-wide id counter, bumped only when a probe is started.
     pub(super) next_id: &'a mut u64,
 }
@@ -198,99 +157,27 @@ pub(super) struct EraState<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EraCtx {
     pub(super) closed: bool,
-    /// The re-probe base and the figure in the timeout note.
+    /// The figure in the timeout note.
     pub(super) probe_timeout: Duration,
     pub(super) role: Role,
+    /// An `initialize` is on its way to the child or awaiting its reply.
+    pub(super) init_in_flight: bool,
 }
 
 /// The versions a `Modern` bridge names when it refuses 2025 traffic: the
 /// 2026 ones its probe listed, else [`MODERN`]; `None` if the probe settled
 /// that the server speaks no 2026 version.
 fn modern_supported(probe: &Probe) -> Option<Vec<String>> {
-    let listed: Vec<String> = match probe {
-        Probe::Done {
-            verdict: Verdict::Legacy,
-            soft: false,
-            ..
-        } => return None,
-        Probe::Done {
-            verdict: Verdict::Modern { supported },
-            ..
-        } => supported
-            .iter()
-            .filter(|v| v.as_str() >= MODERN)
-            .cloned()
-            .collect(),
-        _ => Vec::new(),
-    };
-    Some(if listed.is_empty() {
-        vec![MODERN.to_owned()]
-    } else {
-        listed
-    })
-}
-
-/// The versions a child supports, if it is known to be modern-only. In
-/// order: a probe answer listing a version before 2026-07-28, or an
-/// explicit legacy answer to it, rules it out whatever else was said;
-/// the last `initialize` must have been refused in a way that says
-/// "there is no `initialize` here" ([`looks_modern`]); then it either
-/// names only modern versions itself or, naming none, the probe found no
-/// legacy one. A legacy verdict that was only silence or a soft error
-/// ([`is_soft`]) does not count.
-pub(super) fn modern_only(probe: &Probe, init_rejected: &Option<Value>) -> Option<Vec<String>> {
     match probe {
-        Probe::Done {
-            verdict: Verdict::Modern { supported },
-            ..
-        } if supported.iter().any(|v| v.as_str() < MODERN) => return None,
-        Probe::Done {
+        Probe::Settled {
             verdict: Verdict::Legacy,
-            soft: false,
             ..
-        } => return None,
-        _ => {}
-    }
-    let rejected = init_rejected.as_ref().filter(|e| looks_modern(e))?;
-    if let Some(named) = rejected.pointer("/data/supported") {
-        return modern_versions(Some(named));
-    }
-    match probe {
-        Probe::Done {
+        } => None,
+        Probe::Settled {
             verdict: Verdict::Modern { supported },
             ..
-        } if !supported.is_empty() => Some(supported.clone()),
-        _ => None,
-    }
-}
-
-/// The child's answer to a probe id, classified.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum ProbeReply {
-    /// [`classify`] says modern, which wins over [`is_soft`].
-    Modern { supported: Vec<String> },
-    /// Legacy, and the child said it has no `server/discover`.
-    Explicit,
-    /// Legacy, but only an error that may pass.
-    Soft,
-}
-
-impl ProbeReply {
-    pub(super) fn of(msg: &Value) -> Self {
-        match classify(msg) {
-            Verdict::Modern { supported } => ProbeReply::Modern { supported },
-            Verdict::Legacy if is_soft(msg) => ProbeReply::Soft,
-            Verdict::Legacy => ProbeReply::Explicit,
-        }
-    }
-
-    fn verdict(&self) -> Verdict {
-        match self {
-            ProbeReply::Modern { supported } => Verdict::Modern {
-                supported: supported.clone(),
-            },
-            ProbeReply::Explicit | ProbeReply::Soft => Verdict::Legacy,
-        }
+        } => Some(supported.clone()),
+        _ => Some(vec![MODERN.to_owned()]),
     }
 }
 
@@ -302,18 +189,18 @@ pub(super) enum EraEvent {
     /// GET, DELETE.
     Traffic2025,
     /// A child response with bridge id `id`, before the pending table is
-    /// consulted.
-    Response { id: u64, reply: ProbeReply },
+    /// consulted; `verdict` is [`classify`] of it.
+    Response { id: u64, verdict: Verdict },
     /// A probe's deadline passed; `sent`: it reached the stdin queue in time.
     ProbeDeadline { id: u64, sent: bool },
     /// The child's reply to the forwarded `initialize`: its `error`, if any,
     /// and whether it carried a `result`.
     InitReply { error: Option<Value>, ok: bool },
-    /// An `initialize` handler is about to relay the child's rejection.
-    InitRejectionRelayed { error: Value },
     /// The client of a forwarded 2026 request stopped reading it; `discover`:
     /// it was a `server/discover`.
     Abandoned { discover: bool },
+    /// The in-flight `initialize` ended without reaching the child.
+    InitUnsent,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -330,8 +217,6 @@ pub(super) enum EraEffect {
     Publish { id: u64, verdict: Verdict },
     /// A log line.
     Note(EraNote),
-    /// Traffic2025 to a modern-only child: refuse.
-    RefuseModernOnly { supported: Vec<String> },
     /// Traffic2025 to a `Modern` bridge: refuse; `supported` is `None` when
     /// the probe settled that the server speaks no 2026 version.
     RefuseModernRole { supported: Option<Vec<String>> },
@@ -345,21 +230,35 @@ pub(super) enum EraEffect {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum EraNote {
     Verdict(Verdict),
-    SoftAnswer,
-    LateModern,
-    Timeout { after: Duration },
+    /// A silent child turned out to speak MCP v2.
+    Late {
+        supported: Vec<String>,
+    },
+    /// A child already settled as MCP v1 said it speaks MCP v2.
+    StaysLegacy {
+        supported: Vec<String>,
+    },
+    Timeout {
+        after: Duration,
+    },
 }
 
 impl EraNote {
     pub(super) fn text(&self) -> String {
         match self {
             EraNote::Verdict(v) => verdict_note(v),
-            EraNote::SoftAnswer => "The server answered server/discover with an error; taking it for a pre-2026 one for now.".to_owned(),
-            EraNote::LateModern => {
-                format!("The server answered server/discover late; it speaks MCP {MODERN}.")
+            EraNote::Late { supported } => {
+                format!(
+                    "The server answered late; it speaks {}.",
+                    protocols(supported)
+                )
             }
+            EraNote::StaysLegacy { supported } => format!(
+                "The server said it speaks {} after an MCP v1 client had connected; it stays MCP v1 until it restarts.",
+                protocols(supported)
+            ),
             EraNote::Timeout { after } => format!(
-                "No answer to server/discover within {} s; taking the server for a pre-2026 one for now.",
+                "No answer from the server within {} s; serving it as MCP v1 until it answers.",
                 after.as_secs_f64()
             ),
         }
@@ -367,23 +266,15 @@ impl EraNote {
 }
 
 /// Applies one event to the era state and says what the shell must do about
-/// it, in order. Reads no clock and takes no locks: `now` is the caller's.
-pub(super) fn step(
-    st: &mut EraState<'_>,
-    ev: EraEvent,
-    now: Instant,
-    ctx: &EraCtx,
-) -> Vec<EraEffect> {
+/// it, in order. Reads no clock and takes no locks.
+pub(super) fn step(st: &mut EraState<'_>, ev: EraEvent, ctx: &EraCtx) -> Vec<EraEffect> {
     match ev {
-        EraEvent::ModernRequest => modern_request(st, now, ctx),
+        EraEvent::ModernRequest => modern_request(st, ctx),
         EraEvent::Traffic2025 => match ctx.role {
             Role::Modern => vec![EraEffect::RefuseModernRole {
                 supported: modern_supported(st.probe),
             }],
-            Role::Both | Role::Legacy => modern_only(st.probe, st.init_rejected)
-                .map(|supported| EraEffect::RefuseModernOnly { supported })
-                .into_iter()
-                .collect(),
+            Role::Both | Role::Legacy => Vec::new(),
         },
         EraEvent::Abandoned { discover } => match (ctx.role, discover) {
             // A discover costs the child nothing worth cancelling, and a
@@ -393,60 +284,14 @@ pub(super) fn step(
             (Role::Both | Role::Modern, false) => vec![EraEffect::Cancel { enveloped: true }],
             (Role::Legacy, _) => vec![EraEffect::Cancel { enveloped: false }],
         },
-        EraEvent::Response { id, reply } => response(st, id, reply, now),
-        EraEvent::ProbeDeadline { id, sent } => probe_deadline(st, id, sent, now, ctx),
-        EraEvent::InitReply { error, ok } => {
-            if let Some(error) = error {
-                *st.init_rejected = Some(error);
-                st.adopt_init_evidence(now);
-            }
-            if ok {
-                *st.init_rejected = None;
-                // A dual-era child may answer differently now: ask again.
-                // A verdict that only came from silence or a soft error is
-                // as good as none, and the old probes' late answers are no
-                // longer evidence.
-                match &mut *st.probe {
-                    Probe::Done {
-                        verdict: Verdict::Modern { .. },
-                        ..
-                    }
-                    | Probe::Done { soft: true, .. } => *st.probe = Probe::NotSent,
-                    Probe::InFlight { stale, .. } => *stale = true,
-                    _ => {}
-                }
-            }
-            Vec::new()
-        }
-        EraEvent::InitRejectionRelayed { error } => {
-            let may_probe = match ctx.role {
-                Role::Legacy => false,
-                Role::Both | Role::Modern => true,
-            };
-            let wanted = !ctx.closed
-                && may_probe
-                && modern_only(st.probe, st.init_rejected).is_none()
-                && error.pointer("/data/supported").is_none()
-                && looks_modern(&error);
-            if !wanted {
-                return Vec::new();
-            }
-            let id = if matches!(*st.probe, Probe::NotSent) {
-                let id = st.alloc_id();
-                *st.probe = Probe::InFlight { id, stale: false };
-                Some(id)
-            } else {
-                // A verdict that is only silence is asked again.
-                st.reprobe(ctx.probe_timeout, true, now, ctx.closed)
-            };
-            id.map(|id| EraEffect::SendProbe { id })
-                .into_iter()
-                .collect()
-        }
+        EraEvent::Response { id, verdict } => response(st, id, verdict, ctx),
+        EraEvent::ProbeDeadline { id, sent } => probe_deadline(st, id, sent, ctx),
+        EraEvent::InitReply { error, ok } => init_reply(st, error.as_ref(), ok),
+        EraEvent::InitUnsent => init_unsent(st),
     }
 }
 
-fn modern_request(st: &mut EraState<'_>, now: Instant, ctx: &EraCtx) -> Vec<EraEffect> {
+fn modern_request(st: &mut EraState<'_>, ctx: &EraCtx) -> Vec<EraEffect> {
     if ctx.closed {
         return vec![EraEffect::Unavailable];
     }
@@ -455,135 +300,89 @@ fn modern_request(st: &mut EraState<'_>, now: Instant, ctx: &EraCtx) -> Vec<EraE
         Role::Both | Role::Modern => {}
     }
     match &*st.probe {
-        // A verdict that is only silence is answered from the cache, never
-        // waited for; it may start a probe in the background.
-        Probe::Done { verdict, .. } => {
-            let mut fx = vec![EraEffect::Answer(verdict.clone())];
-            if let Some(id) = st.reprobe(ctx.probe_timeout, false, now, ctx.closed) {
-                fx.push(EraEffect::SendProbe { id });
-            }
-            fx
-        }
-        Probe::InFlight { id, .. } => vec![EraEffect::Wait { id: *id }],
+        Probe::Settled { verdict, .. } => vec![EraEffect::Answer(verdict.clone())],
+        Probe::Silent { .. } => vec![EraEffect::Answer(Verdict::Legacy)],
+        Probe::InFlight { id } => vec![EraEffect::Wait { id: *id }],
         Probe::NotSent => {
             let id = st.alloc_id();
-            *st.probe = Probe::InFlight { id, stale: false };
+            *st.probe = Probe::InFlight { id };
             vec![EraEffect::Wait { id }, EraEffect::SendProbe { id }]
         }
     }
 }
 
-fn response(st: &mut EraState<'_>, id: u64, reply: ProbeReply, now: Instant) -> Vec<EraEffect> {
-    match &*st.probe {
-        Probe::InFlight { id: pid, stale } if *pid == id => {
-            let stale = *stale;
-            let verdict = reply.verdict();
-            let soft = reply == ProbeReply::Soft;
-            let note = if soft {
-                EraNote::SoftAnswer
-            } else {
-                EraNote::Verdict(verdict.clone())
-            };
-            *st.probe = if stale {
-                Probe::NotSent
-            } else if soft {
-                // The verdict is legacy at once, for whoever waits, and
-                // asked again after the interval.
-                Probe::Done {
-                    verdict: Verdict::Legacy,
-                    soft: true,
-                    soft_answers: 1,
-                    late: Vec::new(),
-                    since: now,
-                    reprobe: None,
-                }
-            } else {
-                Probe::settled_at(verdict.clone(), now)
+fn response(st: &mut EraState<'_>, id: u64, verdict: Verdict, ctx: &EraCtx) -> Vec<EraEffect> {
+    match std::mem::replace(st.probe, Probe::NotSent) {
+        Probe::InFlight { id: pid } if pid == id => {
+            let note = EraNote::Verdict(verdict.clone());
+            *st.probe = Probe::Settled {
+                verdict: verdict.clone(),
+                late: None,
             };
             vec![EraEffect::Publish { id, verdict }, EraEffect::Note(note)]
         }
-        // Any outstanding probe's modern or explicit answer settles the
-        // verdict once; the others' are then no probe's answers at all. A
-        // soft answer only consumes its own probe: the others stay valid.
-        Probe::Done { late, .. } if late.contains(&id) => match reply {
-            ProbeReply::Modern { supported } => {
-                *st.probe = Probe::settled_at(Verdict::Modern { supported }, now);
-                vec![EraEffect::Note(EraNote::LateModern)]
-            }
-            ProbeReply::Soft => {
-                if let Probe::Done {
-                    late,
-                    since,
-                    reprobe,
-                    soft_answers,
-                    ..
-                } = &mut *st.probe
-                {
-                    late.retain(|l| *l != id);
-                    if *reprobe == Some(id) {
-                        *reprobe = None;
-                    }
-                    *since = now;
-                    *soft_answers = soft_answers.saturating_add(1);
-                }
+        Probe::Silent { id: pid, .. } if pid == id => match verdict {
+            Verdict::Modern { supported } if ctx.init_in_flight => {
+                *st.probe = Probe::Silent {
+                    id: pid,
+                    held: Some(supported),
+                };
                 Vec::new()
             }
-            ProbeReply::Explicit => {
-                *st.probe = Probe::settled_at(Verdict::Legacy, now);
+            Verdict::Modern { supported } => {
+                let note = EraNote::Late {
+                    supported: supported.clone(),
+                };
+                *st.probe = Probe::Settled {
+                    verdict: Verdict::Modern { supported },
+                    late: None,
+                };
+                vec![EraEffect::Note(note)]
+            }
+            Verdict::Legacy => {
+                *st.probe = Probe::Settled {
+                    verdict: Verdict::Legacy,
+                    late: None,
+                };
                 Vec::new()
             }
         },
-        _ => vec![EraEffect::NotAProbe],
+        Probe::Settled {
+            verdict: settled,
+            late: Some(late),
+        } if late == id => {
+            let fx = match (&settled, verdict) {
+                (Verdict::Legacy, Verdict::Modern { supported }) => {
+                    vec![EraEffect::Note(EraNote::StaysLegacy { supported })]
+                }
+                _ => Vec::new(),
+            };
+            *st.probe = Probe::Settled {
+                verdict: settled,
+                late: None,
+            };
+            fx
+        }
+        other => {
+            *st.probe = other;
+            vec![EraEffect::NotAProbe]
+        }
     }
 }
 
-fn probe_deadline(
-    st: &mut EraState<'_>,
-    id: u64,
-    sent: bool,
-    now: Instant,
-    ctx: &EraCtx,
-) -> Vec<EraEffect> {
+fn probe_deadline(st: &mut EraState<'_>, id: u64, sent: bool, ctx: &EraCtx) -> Vec<EraEffect> {
     if ctx.closed {
         return Vec::new();
     }
-    let stale = match &mut *st.probe {
-        Probe::InFlight { id: pid, stale } if *pid == id => *stale,
-        Probe::Done {
-            late,
-            since,
-            reprobe,
-            soft_answers,
-            ..
-        } if *reprobe == Some(id) => {
-            // A background probe went unanswered: the verdict stays as it
-            // was, and a later request may probe again. One that never left
-            // the bridge does not count as sent. Silence ends a run of soft
-            // answers.
-            *reprobe = None;
-            if sent {
-                *since = now;
-                *soft_answers = 0;
-            } else {
-                late.retain(|l| *l != id);
-            }
-            return Vec::new();
-        }
-        _ => return Vec::new(),
-    };
+    if !matches!(&*st.probe, Probe::InFlight { id: pid } if *pid == id) {
+        return Vec::new();
+    }
     // A probe that never left the bridge can never be answered late: the
     // next request asks again.
-    *st.probe = if stale || !sent {
-        Probe::NotSent
+    *st.probe = if sent {
+        Probe::Silent { id, held: None }
     } else {
-        Probe::Done {
-            verdict: Verdict::Legacy,
-            soft: true,
-            soft_answers: 0,
-            late: vec![id],
-            since: now,
-            reprobe: None,
-        }
+        Probe::NotSent
     };
     vec![
         EraEffect::Publish {
@@ -596,77 +395,87 @@ fn probe_deadline(
     ]
 }
 
+/// The child's reply to the forwarded `initialize`. A probe in flight is left
+/// to its own answer; a silent child is settled by what the reply shows; a
+/// settled verdict never changes.
+fn init_reply(st: &mut EraState<'_>, error: Option<&Value>, ok: bool) -> Vec<EraEffect> {
+    match std::mem::replace(st.probe, Probe::NotSent) {
+        Probe::Silent { id, held } => {
+            if ok {
+                return match held {
+                    Some(supported) => {
+                        *st.probe = Probe::Settled {
+                            verdict: Verdict::Legacy,
+                            late: None,
+                        };
+                        vec![EraEffect::Note(EraNote::StaysLegacy { supported })]
+                    }
+                    None => {
+                        *st.probe = Probe::Settled {
+                            verdict: Verdict::Legacy,
+                            late: Some(id),
+                        };
+                        Vec::new()
+                    }
+                };
+            }
+            // Without a held answer the probe has not answered, late or not.
+            let answered = held.is_some();
+            let supported = match (error.and_then(rejection_versions), held) {
+                (Some(named), _) => named,
+                (None, Some(held)) => held,
+                (None, None) => {
+                    *st.probe = Probe::Silent { id, held: None };
+                    return Vec::new();
+                }
+            };
+            let verdict = Verdict::Modern {
+                supported: supported.clone(),
+            };
+            let note = if answered {
+                EraNote::Late { supported }
+            } else {
+                EraNote::Verdict(verdict.clone())
+            };
+            *st.probe = Probe::Settled {
+                verdict,
+                late: (!answered).then_some(id),
+            };
+            vec![EraEffect::Note(note)]
+        }
+        other => {
+            *st.probe = other;
+            Vec::new()
+        }
+    }
+}
+
+/// The in-flight `initialize` never reached the child, so no reply will
+/// settle a held answer: it settles itself.
+fn init_unsent(st: &mut EraState<'_>) -> Vec<EraEffect> {
+    match std::mem::replace(st.probe, Probe::NotSent) {
+        Probe::Silent {
+            held: Some(supported),
+            ..
+        } => {
+            *st.probe = Probe::Settled {
+                verdict: Verdict::Modern {
+                    supported: supported.clone(),
+                },
+                late: None,
+            };
+            vec![EraEffect::Note(EraNote::Late { supported })]
+        }
+        other => {
+            *st.probe = other;
+            Vec::new()
+        }
+    }
+}
+
 impl EraState<'_> {
     fn alloc_id(&mut self) -> u64 {
         *self.next_id += 1;
         *self.next_id
-    }
-
-    /// An `initialize` rejection that names only modern versions settles a
-    /// verdict that was only silence or a soft error.
-    fn adopt_init_evidence(&mut self, now: Instant) {
-        let Some(supported) = self
-            .init_rejected
-            .as_ref()
-            .and_then(|e| modern_versions(e.pointer("/data/supported")))
-        else {
-            return;
-        };
-        if matches!(
-            *self.probe,
-            Probe::Done {
-                verdict: Verdict::Legacy,
-                soft: true,
-                ..
-            }
-        ) {
-            *self.probe = Probe::settled_at(Verdict::Modern { supported }, now);
-        }
-    }
-
-    /// Starts a background probe for a soft verdict, if none is in flight
-    /// and the last one timed out or was answered at least `wait` ago.
-    /// Returns its id, to be sent outside the lock.
-    pub(super) fn reprobe(
-        &mut self,
-        base: Duration,
-        at_once: bool,
-        now: Instant,
-        closed: bool,
-    ) -> Option<u64> {
-        let due = match &*self.probe {
-            Probe::Done {
-                verdict: Verdict::Legacy,
-                soft: true,
-                reprobe: None,
-                soft_answers,
-                since,
-                ..
-            } => {
-                // `at_once`: a modern-looking `initialize` rejection asks
-                // without waiting, unless the child has already answered
-                // softly, which a client repeating rejected calls must not
-                // be able to turn into a probe per call.
-                let wait = if at_once && *soft_answers == 0 {
-                    Duration::ZERO
-                } else {
-                    reprobe_wait(base, *soft_answers)
-                };
-                now.saturating_duration_since(*since) >= wait
-            }
-            _ => false,
-        };
-        if !due || closed {
-            return None;
-        }
-        let id = self.alloc_id();
-        if let Probe::Done { late, reprobe, .. } = &mut *self.probe {
-            if late.len() >= PROBE_IDS {
-                late.remove(0);
-            }
-            late.push(id);
-            *reprobe = Some(id);
-        }
-        Some(id)
     }
 }

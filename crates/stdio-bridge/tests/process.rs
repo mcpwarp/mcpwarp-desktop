@@ -343,7 +343,7 @@ async fn dual_child_locked_by_a_2025_client(era: &str) {
         body["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("needs the initialize handshake"),
+            .contains("does not accept MCP v2 requests"),
         "{body}"
     );
     tokio::time::timeout(LIMIT, server.stop()).await.unwrap();

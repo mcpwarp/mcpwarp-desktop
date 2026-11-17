@@ -49,8 +49,6 @@ const STDERR_TAIL: usize = 20;
 const STOP_EOF_GRACE: Duration = Duration::from_secs(8);
 const BRIDGE_PROBE_NAME: &str = "mcpwarp-stdio-bridge";
 const MODERN: &str = "2026-07-28";
-/// P13's own `probe_timeout`, so the backoff doubles within the run.
-const SOAK_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn stage() -> PathBuf {
     if let Some(d) = std::env::var_os("MCPWARP_RUNTIMES_DIR").filter(|v| !v.is_empty()) {
@@ -589,11 +587,7 @@ async fn run_case(env: Arc<Env>, id: &'static str, server: Server, steps: Vec<St
         let tail: &VecDeque<String> = &stderr_tail.lock().unwrap();
         tail.iter().cloned().collect::<Vec<_>>().join("\n")
     };
-    let mut cfg = BridgeConfig::default();
-    if id == "P13" {
-        cfg.probe_timeout = SOAK_PROBE_TIMEOUT;
-    }
-    let endpoint = Endpoint::bind(cfg).await.unwrap();
+    let endpoint = Endpoint::bind(BridgeConfig::default()).await.unwrap();
     let timings = StopTimings {
         eof_grace: STOP_EOF_GRACE,
         ..StopTimings::default()
@@ -879,9 +873,9 @@ fn check(case: &Case) -> Vec<String> {
             c.that(clients[0].fell_back() && clients[1].fell_back(), || {
                 "a 2026 client did not fall back".into()
             });
-            // The first `initialize` resets the soft verdict, so the second
-            // c2a probes afresh; c1 sends no discover.
-            c.that(case.bridge_probes().len() == 2, || {
+            // The one probe settled the verdict for every client after it;
+            // c1 sends no discover.
+            c.that(case.bridge_probes().len() == 1, || {
                 format!("bridge probes {:?}", case.bridge_probes())
             });
             c.that(case.client_discovers() == 0, || {
@@ -987,29 +981,11 @@ fn check(case: &Case) -> Vec<String> {
             c.that(case.client_discovers() == 0, || {
                 "a client discover reached a 2025 child".into()
             });
-            // Probe 1 gets a soft answer; the first `initialize` resets that
-            // verdict, so probe 2 is fresh. From there each soft answer is
-            // followed by a wait of probe_timeout x 1, 2, 4 before a client
-            // request may probe again. Only lower bounds on the gaps: how
-            // late a client arrives after the wait is timing. With a client
-            // period of at least 2 s the last request is at about 19 periods,
-            // later than the fifth probe is due (about 4 periods + 21 s), and
-            // the sixth is due 8T after the fifth.
-            let at = case.bridge_probes();
-            let t = SOAK_PROBE_TIMEOUT.as_millis() as u64;
-            c.that((5..=7).contains(&at.len()), || {
-                format!("expected 5 to 7 bridge probes, got {at:?}")
+            // The probe's -32602 settles the verdict for good: one probe for
+            // all five clients.
+            c.that(case.bridge_probes().len() == 1, || {
+                format!("bridge probes {:?}", case.bridge_probes())
             });
-            for (i, factor) in [(1, 1), (2, 2), (3, 4)] {
-                let gap = at.get(i).zip(at.get(i + 1)).map(|(a, b)| b - a);
-                c.that(gap.is_some_and(|g| g >= factor * t), || {
-                    format!(
-                        "probes {} and {} less than {factor} x {t} ms apart: {at:?}",
-                        i + 1,
-                        i + 2
-                    )
-                });
-            }
         }
         "P5" => c.that(case.bridge_probes().len() == 1, || {
             format!("bridge probes {:?}", case.bridge_probes())
@@ -1158,7 +1134,7 @@ async fn real_sdk_servers_and_clients_through_the_bridge_and_the_probe() {
     use Client::{C1, C2a, C2aListen, C2l, C2p, Cpy};
     use Server::{Py1, Py2, Ts1, Ts2, Ts2x};
     let c = Step::Client;
-    let mut soak: Vec<Step> = (0..20)
+    let mut soak: Vec<Step> = (0..5)
         .flat_map(|_| [c(C2a), Step::Wait(Duration::from_secs(2))])
         .collect();
     soak.pop();

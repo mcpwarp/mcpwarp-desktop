@@ -1148,22 +1148,13 @@ fn err(id: impl Into<Value>, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id.into(),"error":{"code":code,"message":message}})
 }
 
-/// What the bridge answers a 2026 request for a child it took for a 2025 one
-/// that has not negotiated anything.
+/// What the bridge answers a 2026 request for a child it took for a 2025 one.
 fn refused_legacy(id: impl Into<Value>) -> Value {
     err(
         id,
         -32600,
-        "This MCP server needs the initialize handshake of an earlier protocol version; it does not support protocol version 2026-07-28.",
+        "This server speaks MCP v1 (protocol 2025-11-25 and earlier) and does not accept MCP v2 requests.",
     )
-}
-
-/// What the bridge itself answers 2025 traffic for a child known to speak
-/// only 2026-07-28.
-fn refused_modern_only(id: impl Into<Value>) -> Value {
-    json!({"jsonrpc":"2.0","id":id.into(),"error":{"code":-32600,
-        "message":"This server speaks only MCP protocol version 2026-07-28 and has no initialize handshake.",
-        "data":{"supported":["2026-07-28"]}}})
 }
 
 async fn modern_stats(b: &Bridge) -> Value {
@@ -1213,32 +1204,18 @@ async fn matrix_2025_client_on_2026_child_gets_a_400_naming_its_versions_and_no_
         init_refused(1),
     );
 
-    // Known to be modern-only now: the next initialize is answered without
-    // reaching the child.
+    // The bridge remembers nothing of it: the next initialize reaches the
+    // child and gets the child's own refusal.
     let resp = b.handle(post(&init_msg(2, "legacy-client"), None)).await;
     assert!(!resp.headers().contains_key(SESSION_HEADER));
     expect(
         &wire(resp).await,
         StatusCode::BAD_REQUEST,
         JSON_TYPE,
-        refused_modern_only(2),
+        init_refused(2),
     );
-    // The one initialize, the bridge's probe and this call reached the child.
-    assert_eq!(modern_stats(&b).await["requests"], 3);
-
-    // A client that ignores the error and goes on with a session of its own
-    // making gets the same answer.
-    let w = wire(
-        b.handle(post(&rpc(3, "tools/list", json!({})), Some("made-up")))
-            .await,
-    )
-    .await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_modern_only(3),
-    );
+    // Both initializes, the bridge's probe and this call reached the child.
+    assert_eq!(modern_stats(&b).await["requests"], 4);
     assert!(b.state().sessions.is_empty());
 }
 
@@ -1335,12 +1312,7 @@ async fn matrix_shared_2025_child_refuses_2026_requests_before_and_after_a_2025_
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
     init(&b, "legacy-client").await;
     let w = wire(b.handle(post(&list(2), None)).await).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_after_2025_handshake(2),
-    );
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
 }
 
 #[tokio::test]
@@ -1363,16 +1335,6 @@ async fn matrix_shared_2026_child_ignores_a_failed_2025_handshake() {
 // change with one child process per era: the refused client of the other era
 // then gets served by a second process, so those refusals, and the counts and
 // `order` of what the one child saw, are the outcomes that flip.
-
-/// The bridge's refusal of a 2026 request once a 2025 client has initialized
-/// the child.
-fn refused_after_2025_handshake(id: impl Into<Value>) -> Value {
-    err(
-        id,
-        -32600,
-        "This MCP server needs the initialize handshake; it does not support protocol version 2026-07-28 (it negotiated 2025-06-18).",
-    )
-}
 
 /// The methods a locking fake saw, in arrival order, from its `stats`.
 fn order(stats: &Value) -> Vec<&str> {
@@ -1405,10 +1367,16 @@ async fn post_wire(b: &Bridge, msg: &Value) -> Wire {
     wire(b.handle(post(msg, None)).await).await
 }
 
-/// Whether the bridge holds a legacy verdict on the child that it will ask
-/// about again later (an error other than -32601), as opposed to for good.
-fn probe_is_soft(b: &Bridge) -> bool {
-    matches!(b.state().probe, Probe::Done { soft: true, .. })
+/// Whether the verdict on the child is settled legacy, whatever the child
+/// answered the probe with.
+fn is_settled_legacy(b: &Bridge) -> bool {
+    matches!(
+        b.state().probe,
+        Probe::Settled {
+            verdict: Verdict::Legacy,
+            ..
+        }
+    )
 }
 
 /// A 2025 client first, then a 2026 client: the 2026 client gets the
@@ -1418,19 +1386,9 @@ async fn two_clients_2025_first(era: FakeEra) -> (Bridge, String) {
     let sid = init(&b, "legacy-client").await;
     let list = |id: u64| stateless(rpc(id, "tools/list", json!({})));
     let w = post_wire(&b, &list(2)).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_after_2025_handshake(2),
-    );
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
     let w = post_wire(&b, &list(3)).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_after_2025_handshake(3),
-    );
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(3));
     // The 2025 session is unharmed.
     let r = last(
         b.handle(post(&rpc(4, "tools/list", json!({})), Some(&sid)))
@@ -1445,8 +1403,8 @@ async fn two_clients_2025_first(era: FakeEra) -> (Bridge, String) {
 #[tokio::test]
 async fn matrix_ts_style_dual_child_2025_client_first_locks_out_the_2026_client() {
     let (b, sid) = two_clients_2025_first(FakeEra::DualTs).await;
-    // -32601 to the bridge's probe says "no such method": settled for good.
-    assert!(!probe_is_soft(&b));
+    // -32601 to the bridge's probe: settled legacy.
+    assert!(is_settled_legacy(&b));
     let s = stats(&b, &sid).await;
     // The handshake, one probe (the second 2026 request reused its verdict),
     // the 2025 `tools/list` and this call; no 2026 request got through.
@@ -1473,10 +1431,8 @@ async fn matrix_ts_style_dual_child_2025_client_first_locks_out_the_2026_client(
 #[tokio::test]
 async fn matrix_py_style_dual_child_2025_client_first_locks_out_the_2026_client() {
     let (b, sid) = two_clients_2025_first(FakeEra::DualPy).await;
-    // -32600 to the probe is an error other than "no such method": the
-    // bridge takes the child for a 2025 one only for now and will ask again.
-    // Today's behaviour, expected to change with one process per era.
-    assert!(probe_is_soft(&b));
+    // -32600 to the probe: settled legacy all the same.
+    assert!(is_settled_legacy(&b));
     let s = stats(&b, &sid).await;
     assert_eq!(
         (
@@ -1498,9 +1454,8 @@ async fn matrix_py_style_dual_child_2025_client_first_locks_out_the_2026_client(
     );
 }
 
-/// A 2026 client first, then a 2025 client: the `initialize` reaches the
-/// child once and its own error comes back as the 400; after that the bridge
-/// refuses 2025 traffic itself.
+/// A 2026 client first, then a 2025 client: every `initialize` reaches the
+/// child and its own error comes back as the 400.
 async fn two_clients_2026_first(era: FakeEra, locked_error: fn(u64) -> Value) {
     let (b, _task) = era_fake(era);
     let before = modern_list(&b, 1).await;
@@ -1519,13 +1474,12 @@ async fn two_clients_2026_first(era: FakeEra, locked_error: fn(u64) -> Value) {
         &wire(resp).await,
         StatusCode::BAD_REQUEST,
         JSON_TYPE,
-        refused_modern_only(3),
+        locked_error(3),
     );
     assert!(b.state().sessions.is_empty());
     // The 2026 client is unharmed.
     assert_eq!(modern_list(&b, 4).await["result"], before["result"]);
-    // The probe, `tools/list` twice, the one `initialize` that reached the
-    // child, and this call.
+    // The probe, `tools/list` twice, both `initialize` calls, and this call.
     let s = modern_stats(&b).await;
     assert_eq!(
         (
@@ -1533,13 +1487,14 @@ async fn two_clients_2026_first(era: FakeEra, locked_error: fn(u64) -> Value) {
             s["discover"].clone(),
             s["requests"].clone()
         ),
-        (json!(0), json!(1), json!(5))
+        (json!(0), json!(1), json!(6))
     );
     assert_eq!(
         order(&s),
         [
             PROBE,
             "tools/list",
+            "initialize",
             "initialize",
             "tools/list",
             "tools/call"
@@ -1575,19 +1530,13 @@ async fn discover_first(era: FakeEra) -> Bridge {
 async fn matrix_ts_style_dual_child_discover_does_not_lock_so_the_2025_client_still_gets_in() {
     let b = discover_first(FakeEra::DualTs).await;
     let sid = init(&b, "legacy-client").await;
-    // Now it is locked to 2025: the verdict from before is dropped, the
-    // next 2026 request probes again and is refused. That a 2026 client which
-    // already got a discover result is refused is today's behaviour, expected
-    // to change with one process per era.
+    // Now it is locked to 2025, but the verdict stays modern: an answered
+    // verdict never flips, so the next 2026 request goes to the child, which
+    // answers it with its own error.
     let w = post_wire(&b, &stateless(rpc(2, "server/discover", json!({})))).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_after_2025_handshake(2),
-    );
+    assert_eq!(w.body["error"]["code"], -32601, "{w:?}");
     let s = stats(&b, &sid).await;
-    // Discovers: the probe, the client's, the probe again.
+    // Discovers: the probe and both of the client's.
     assert_eq!(
         (s["initialize"].clone(), s["discover"].clone()),
         (json!(1), json!(3))
@@ -1599,7 +1548,7 @@ async fn matrix_ts_style_dual_child_discover_does_not_lock_so_the_2025_client_st
             "server/discover",
             "initialize",
             "notifications/initialized",
-            PROBE,
+            "server/discover",
             "tools/call"
         ]
     );
@@ -1655,12 +1604,7 @@ async fn matrix_py_style_dual_child_booting_with_both_eras_queued_serves_the_fir
     assert_eq!(b.pending_len(), 1, "the initialize is in flight");
     let w = post_wire(&b, &stateless(rpc(2, "tools/list", json!({})))).await;
     // The 2026 client gets the bridge's own refusal, not the child's.
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_after_2025_handshake(2),
-    );
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
     // The 2025 client gets its session.
     let resp = handshake.await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1668,9 +1612,18 @@ async fn matrix_py_style_dual_child_booting_with_both_eras_queued_serves_the_fir
     let r = last(resp).await;
     assert_eq!(r["id"], 1);
     assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
-    // The probe's answer predates the handshake's: it went to the waiter and
-    // was not kept, so the next 2026 request asks again.
-    assert!(matches!(b.state().probe, Probe::NotSent));
+    // The probe's answer came while the handshake was in flight and settled
+    // the verdict all the same: the next 2026 request is refused from the
+    // cache, with no second probe.
+    assert!(matches!(
+        b.state().probe,
+        Probe::Settled {
+            verdict: Verdict::Legacy,
+            late: None
+        }
+    ));
+    let w = post_wire(&b, &stateless(rpc(3, "tools/list", json!({})))).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(3));
     let s = stats(&b, &sid).await;
     assert_eq!(order(&s), ["initialize", PROBE, "tools/call"]);
 }
@@ -1733,18 +1686,16 @@ async fn matrix_shared_silent_2025_child_refuses_2026_requests_before_and_after_
     .await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
     let sid = init(&b, "legacy-client").await;
-    // Asked again after the handshake; the answer is still no.
+    // The handshake succeeded: the child is MCP v1, and nothing asks again.
     let w = wire(
         b.handle(post(&stateless(rpc(2, "tools/list", json!({}))), None))
             .await,
     )
     .await;
-    assert_eq!(w.status, StatusCode::BAD_REQUEST, "{w:?}");
-    assert_eq!(w.body["error"]["code"], -32600);
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
     assert_eq!(b.pending_len(), 0);
-    // The silent probe, and a second one after the handshake that the child
-    // answers with an error this time.
-    assert_eq!(stats(&b, &sid).await["discover"], 2);
+    // Only the silent probe.
+    assert_eq!(stats(&b, &sid).await["discover"], 1);
 }
 
 // Concurrent handshakes against a 2026-only child.
@@ -1783,15 +1734,21 @@ async fn concurrent_initializes_against_a_2026_child_all_get_a_400_and_no_sessio
     );
     assert!(t.b.state().sessions.is_empty());
 
-    // Cached as modern-only: a third one is answered, not forwarded.
-    let third = t.b.handle(post(&init_msg(3, "c"), None)).await;
+    // Nothing is cached: a third one reaches the child and is refused by it.
+    let third = tokio::spawn({
+        let b = t.b.clone();
+        async move { b.handle(post(&init_msg(3, "c"), None)).await }
+    });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    t.write(format!("{}\n", init_refused(fwd["id"].clone())).as_bytes())
+        .await;
     expect(
-        &wire(third).await,
+        &wire(third.await.unwrap()).await,
         StatusCode::BAD_REQUEST,
         JSON_TYPE,
-        refused_modern_only(3),
+        init_refused(3),
     );
-    assert!(nothing_more(&mut t).await);
 }
 
 #[tokio::test]
@@ -1869,11 +1826,8 @@ async fn http_status_a_2026_request_without_capabilities_is_a_400_and_never_reac
 #[tokio::test]
 async fn http_status_a_2026_childs_rejection_of_initialize_is_a_400_without_a_session_id() {
     let (b, _task) = era_fake(FakeEra::Modern);
-    // The child's own error the first time, the bridge's own once it knows.
-    for (accept, body) in [
-        (BOTH, init_refused(1)),
-        ("application/json", refused_modern_only(1)),
-    ] {
+    // The child's own error, both times and in both forms.
+    for accept in [BOTH, "application/json"] {
         let resp = b
             .handle(req(
                 Method::POST,
@@ -1884,7 +1838,7 @@ async fn http_status_a_2026_childs_rejection_of_initialize_is_a_400_without_a_se
             .await;
         assert!(!resp.headers().contains_key(SESSION_HEADER));
         let w = wire(resp).await;
-        expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, body);
+        expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, init_refused(1));
     }
 }
 
@@ -1951,7 +1905,7 @@ async fn answer_echo(t: &mut Scripted) {
 
 fn verdict_of(b: &Bridge) -> Verdict {
     match &b.state().probe {
-        Probe::Done { verdict, .. } => verdict.clone(),
+        Probe::Settled { verdict, .. } => verdict.clone(),
         _ => panic!("no verdict yet"),
     }
 }
@@ -1960,7 +1914,7 @@ async fn until_modern(b: &Bridge) {
     for _ in 0..500 {
         if matches!(
             b.state().probe,
-            Probe::Done {
+            Probe::Settled {
                 verdict: Verdict::Modern { .. },
                 ..
             }
@@ -2045,13 +1999,8 @@ async fn a_silent_legacy_child_is_taken_legacy_when_the_probe_times_out() {
     assert!(nothing_more(&mut t).await);
     assert_eq!(t.b.pending_len(), 0);
     match &t.b.state().probe {
-        Probe::Done {
-            verdict: Verdict::Legacy,
-            soft: true,
-            late,
-            ..
-        } => assert_eq!(json!(late), json!([probe["id"]])),
-        _ => panic!("legacy by timeout, probe outstanding"),
+        Probe::Silent { id, held: None } => assert_eq!(json!(id), probe["id"]),
+        _ => panic!("silent, probe outstanding"),
     }
 }
 
@@ -2154,7 +2103,7 @@ async fn a_slow_starting_modern_child_is_upgraded_once_it_answers() {
 }
 
 #[tokio::test]
-async fn a_late_answer_that_predates_the_handshake_is_not_kept() {
+async fn a_late_modern_answer_after_a_successful_handshake_does_not_flip_the_verdict() {
     let mut t = Scripted::new(quick());
     let b = t.b.clone();
     let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
@@ -2172,17 +2121,20 @@ async fn a_late_answer_that_predates_the_handshake_is_not_kept() {
     t.write(format!("{reply}\n").as_bytes()).await;
     last(handshake.await.unwrap()).await;
 
-    // Only now the first probe's answer arrives. It is not the verdict.
+    // Only now the first probe's answer arrives. The verdict stays legacy,
+    // and the log says so once.
     let late = json!({"jsonrpc":"2.0","id":old["id"],
         "result":{"supportedVersions":["2026-07-28"],"capabilities":{}}});
     t.write(format!("{late}\n").as_bytes()).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&modern_call(3, "z"), None)).await });
-    let id = t.answer_probe(&["2026-07-28"]).await;
-    assert_ne!(json!(id), old["id"], "a fresh probe");
-    answer_echo(&mut t).await;
-    assert_eq!(text(&last(task.await.unwrap()).await), "z");
+    let w = wire(t.b.handle(post(&modern_call(3, "z"), None)).await).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(3));
+    assert!(nothing_more(&mut t).await, "no second probe");
+    let stays: Vec<_> = notes(&t.events)
+        .into_iter()
+        .filter(|n| n.contains("stays MCP v1"))
+        .collect();
+    assert_eq!(stays.len(), 1, "{stays:?}");
 }
 
 #[tokio::test]
@@ -2197,7 +2149,7 @@ async fn a_child_that_exits_during_the_probe_fails_the_waiters_with_503() {
 }
 
 #[tokio::test]
-async fn a_dual_era_answer_to_the_probe_is_modern_and_forwards_requests() {
+async fn a_dual_era_answer_to_the_probe_is_modern_and_keeps_only_the_2026_versions() {
     for versions in [vec!["2026-07-28", "2025-11-25"], vec!["2026-07-28"]] {
         let (mut t, task) = answered_probe(json!({"result":{"supportedVersions":versions}})).await;
         answer_echo(&mut t).await;
@@ -2205,14 +2157,14 @@ async fn a_dual_era_answer_to_the_probe_is_modern_and_forwards_requests() {
         assert_eq!(
             verdict_of(&t.b),
             Verdict::Modern {
-                supported: versions.iter().map(|v| (*v).to_owned()).collect()
+                supported: vec!["2026-07-28".into()]
             }
         );
     }
 }
 
 #[tokio::test]
-async fn an_unsupported_version_error_to_the_probe_is_modern_and_keeps_the_versions() {
+async fn an_unsupported_version_error_to_the_probe_is_modern_and_keeps_only_the_2026_versions() {
     let reply = json!({"error":{"code":-32022,"message":"Unsupported protocol version",
         "data":{"supported":["2026-07-28","2025-06-18"]}}});
     let (mut t, task) = answered_probe(reply).await;
@@ -2221,19 +2173,40 @@ async fn an_unsupported_version_error_to_the_probe_is_modern_and_keeps_the_versi
     assert_eq!(
         verdict_of(&t.b),
         Verdict::Modern {
-            supported: vec!["2026-07-28".into(), "2025-06-18".into()]
+            supported: vec!["2026-07-28".into()]
         }
     );
 }
 
 #[tokio::test]
-async fn header_and_capability_errors_to_the_probe_are_modern() {
+async fn header_and_capability_errors_to_the_probe_are_legacy() {
     for code in [-32020, -32021] {
         let reply = json!({"error":{"code":code,"message":"nope"}});
+        let (t, task) = answered_probe(reply).await;
+        let w = wire(task.await.unwrap()).await;
+        expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+        assert_eq!(verdict_of(&t.b), Verdict::Legacy);
+    }
+}
+
+#[tokio::test]
+async fn any_error_answer_to_the_probe_is_final_legacy_and_is_never_asked_again() {
+    for code in [-32603, -32602, -32600, -32022] {
+        let reply = json!({"error":{"code":code,"message":"nope"}});
         let (mut t, task) = answered_probe(reply).await;
-        answer_echo(&mut t).await;
-        assert_eq!(text(&last(task.await.unwrap()).await), "x");
-        assert_eq!(verdict_of(&t.b), Verdict::Modern { supported: vec![] });
+        let w = wire(task.await.unwrap()).await;
+        expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+        assert!(matches!(
+            t.b.state().probe,
+            Probe::Settled {
+                verdict: Verdict::Legacy,
+                late: None
+            }
+        ));
+        // A later 2026 request is refused at once, with no second probe.
+        let w = wire(t.b.handle(post(&modern_call(2, "y"), None)).await).await;
+        expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
+        assert!(nothing_more(&mut t).await, "{code}: a second probe");
     }
 }
 
@@ -2429,72 +2402,6 @@ async fn a_modern_request_with_a_known_session_header_is_stateless() {
 
 // A child that refuses `initialize`: what the bridge makes of it.
 
-/// A 2025 client's `initialize`, rejected by a modern-only child.
-async fn rejected_by_modern_only(b: &Bridge) {
-    let resp = b.handle(post(&init_msg(1, "legacy-client"), None)).await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn get_and_delete_are_405_on_a_modern_only_child() {
-    let (b, _task) = era_fake(FakeEra::Modern);
-    // Not known yet: as for any child, and a probe alone does not change it.
-    let r = b.handle(req(Method::GET, None, None, BOTH)).await;
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-    last(b.handle(post(&modern_call(1, "hi"), None)).await).await;
-    let r = b.handle(req(Method::GET, None, None, BOTH)).await;
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-    rejected_by_modern_only(&b).await;
-    for r in [
-        b.handle(req(Method::GET, None, None, BOTH)).await,
-        b.handle(req(Method::GET, None, Some("x"), BOTH)).await,
-        b.handle(req(Method::DELETE, None, Some("x"), BOTH)).await,
-    ] {
-        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(r.headers()[header::ALLOW], "POST");
-    }
-}
-
-#[tokio::test]
-async fn a_modern_only_child_refuses_all_2025_traffic_naming_its_versions() {
-    let (b, _task) = era_fake(FakeEra::Modern);
-    rejected_by_modern_only(&b).await;
-    for session in [None, Some("made-up")] {
-        let w = wire(
-            b.handle(post(&rpc(7, "tools/list", json!({})), session))
-                .await,
-        )
-        .await;
-        expect(
-            &w,
-            StatusCode::BAD_REQUEST,
-            JSON_TYPE,
-            refused_modern_only(7),
-        );
-        let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
-        let w = wire(b.handle(post(&note, session)).await).await;
-        expect(
-            &w,
-            StatusCode::BAD_REQUEST,
-            JSON_TYPE,
-            refused_modern_only(Value::Null),
-        );
-        let reply = json!({"jsonrpc":"2.0","id":1,"result":{}});
-        let w = wire(b.handle(post(&reply, session)).await).await;
-        expect(
-            &w,
-            StatusCode::BAD_REQUEST,
-            JSON_TYPE,
-            refused_modern_only(Value::Null),
-        );
-    }
-    // 2026 requests are unaffected.
-    assert_eq!(
-        text(&last(b.handle(post(&modern_call(2, "hi"), None)).await).await),
-        "hi"
-    );
-}
-
 #[tokio::test]
 async fn a_provisional_session_is_removed_when_the_late_initialize_reply_is_a_rejection() {
     let mut t = Scripted::new(quick());
@@ -2514,21 +2421,10 @@ async fn a_provisional_session_is_removed_when_the_late_initialize_reply_is_a_re
     assert_eq!(next(resp.body_mut()).await.unwrap(), init_refused(1));
     assert!(next(resp.body_mut()).await.is_none());
     assert!(!t.b.state().sessions.contains_key(&sid));
-    // Known to be modern-only now: no session, no GET, nothing forwarded.
-    assert_eq!(
-        t.b.handle(req(Method::GET, None, Some(&sid), BOTH))
-            .await
-            .status(),
-        StatusCode::METHOD_NOT_ALLOWED
-    );
-    let w = wire(t.b.handle(post(&init_msg(2, "b"), None)).await).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_modern_only(2),
-    );
-    assert!(nothing_more(&mut t).await);
+    // Nothing is remembered: the next initialize is forwarded.
+    let b = t.b.clone();
+    let _next = tokio::spawn(async move { b.handle(post(&init_msg(2, "b"), None)).await });
+    assert_eq!(t.read().await["method"], "initialize");
 }
 
 #[tokio::test]
@@ -2660,116 +2556,27 @@ async fn a_rejected_initialize_on_a_dual_child_is_a_400_and_not_cached() {
 }
 
 #[tokio::test]
-async fn a_modern_looking_rejection_starts_a_probe_and_the_child_is_then_known_modern_only() {
-    let mut t = Scripted::new(patient());
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&init_msg(1, "a"), None)).await });
-    let fwd = t.read().await;
-    let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
-        "error":{"code":-32601,"message":"Method not found"}});
-    t.write(format!("{rejection}\n").as_bytes()).await;
-    // The 400 does not wait for the probe, which has not been answered yet.
-    let resp = task.await.unwrap();
-    assert!(!resp.headers().contains_key(SESSION_HEADER));
-    // The child's error, not rewritten.
-    let body = err(1, -32601, "Method not found");
-    expect(&wire(resp).await, StatusCode::BAD_REQUEST, JSON_TYPE, body);
-    assert!(t.b.state().modern_only().is_none());
-    // No versions in the error: the bridge asked the child itself.
-    t.answer_probe(&["2026-07-28"]).await;
-    for _ in 0..100 {
-        if t.b.state().modern_only().is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+async fn a_rejected_initialize_never_starts_a_probe() {
+    for (code, message) in [(-32602, "bad params"), (-32601, "Method not found")] {
+        let mut t = Scripted::new(patient());
+        let b = t.b.clone();
+        let started = Instant::now();
+        let task = tokio::spawn(async move { b.handle(post(&init_msg(1, "a"), None)).await });
+        let fwd = t.read().await;
+        let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
+            "error":{"code":code,"message":message}});
+        t.write(format!("{rejection}\n").as_bytes()).await;
+        let w = wire(task.await.unwrap()).await;
+        expect(
+            &w,
+            StatusCode::BAD_REQUEST,
+            JSON_TYPE,
+            err(1, code, message),
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(nothing_more(&mut t).await, "no server/discover was written");
+        assert!(matches!(t.b.state().probe, Probe::NotSent));
     }
-    let w = wire(t.b.handle(post(&init_msg(2, "b"), None)).await).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_modern_only(2),
-    );
-    assert!(nothing_more(&mut t).await);
-}
-
-#[tokio::test]
-async fn a_rejection_that_is_not_about_a_missing_initialize_never_starts_a_probe() {
-    let mut t = Scripted::new(patient());
-    let b = t.b.clone();
-    let started = Instant::now();
-    let task = tokio::spawn(async move { b.handle(post(&init_msg(1, "a"), None)).await });
-    let fwd = t.read().await;
-    let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
-        "error":{"code":-32602,"message":"bad params"}});
-    t.write(format!("{rejection}\n").as_bytes()).await;
-    let w = wire(task.await.unwrap()).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        err(1, -32602, "bad params"),
-    );
-    assert!(started.elapsed() < Duration::from_secs(5));
-    assert!(nothing_more(&mut t).await, "no server/discover was written");
-}
-
-#[tokio::test]
-async fn a_modern_looking_rejection_is_answered_at_once_and_a_discover_is_written() {
-    let mut t = Scripted::new(patient());
-    let b = t.b.clone();
-    let started = Instant::now();
-    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
-    let fwd = t.read().await;
-    let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
-        "error":{"code":-32601,"message":"Method not found"}});
-    t.write(format!("{rejection}\n").as_bytes()).await;
-    assert_eq!(t.read().await["method"], "server/discover");
-    let w = wire(task.await.unwrap()).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        err(1, -32601, "Method not found"),
-    );
-    // The probe is still unanswered (and has 30 s): the 400 did not wait.
-    assert!(started.elapsed() < Duration::from_secs(5));
-    // Nothing was cached: the next `initialize` is forwarded.
-    let b = t.b.clone();
-    let _next = tokio::spawn(async move { b.handle(post(&init_msg(2, "b"), None)).await });
-    assert_eq!(t.read().await["method"], "initialize");
-}
-
-#[tokio::test]
-async fn a_probe_started_by_a_rejection_times_out_and_upgrades_like_any_other() {
-    let mut t = Scripted::new(BridgeConfig {
-        probe_timeout: Duration::from_millis(500),
-        ..patient()
-    });
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&init_msg(1, "a"), None)).await });
-    let fwd = t.read().await;
-    let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
-        "error":{"code":-32601,"message":"Method not found"}});
-    t.write(format!("{rejection}\n").as_bytes()).await;
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
-    assert_eq!(task.await.unwrap().status(), StatusCode::BAD_REQUEST);
-    // It takes no slot, and a silent child makes it legacy for now.
-    assert_eq!(t.b.pending_len(), 0);
-    for _ in 0..100 {
-        if matches!(t.b.state().probe, Probe::Done { soft: true, .. }) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(verdict_of(&t.b), Verdict::Legacy);
-    // The late answer upgrades it.
-    let late = json!({"jsonrpc":"2.0","id":probe["id"],
-        "result":{"supportedVersions":["2026-07-28"],"capabilities":{}}});
-    t.write(format!("{late}\n").as_bytes()).await;
-    until_modern(&t.b).await;
-    assert_eq!(t.b.state().modern_only(), Some(vec!["2026-07-28".into()]));
 }
 
 #[tokio::test]
@@ -2788,69 +2595,6 @@ async fn a_successful_sse_initialize_does_not_wait_for_init_hold() {
         .unwrap();
     assert!(resp.headers().contains_key(SESSION_HEADER));
     assert_eq!(last(resp).await["id"], 1);
-}
-
-#[tokio::test]
-async fn a_child_listing_only_2026_is_not_locked_by_a_rejection_that_is_not_about_a_missing_initialize()
- {
-    let (mut t, task) =
-        answered_probe(json!({"result":{"supportedVersions":["2026-07-28"]}})).await;
-    answer_echo(&mut t).await;
-    last(task.await.unwrap()).await;
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&init_msg(2, "a"), None)).await });
-    let fwd = t.read().await;
-    let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
-        "error":{"code":-32602,"message":"bad params"}});
-    t.write(format!("{rejection}\n").as_bytes()).await;
-    let resp = task.await.unwrap();
-    assert!(!resp.headers().contains_key(SESSION_HEADER));
-    expect(
-        &wire(resp).await,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        err(2, -32602, "bad params"),
-    );
-    assert!(t.b.state().modern_only().is_none());
-
-    // Not cached: the next one goes to the child, and works.
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&init_msg(3, "b"), None)).await });
-    let fwd = t.read().await;
-    assert_eq!(fwd["method"], "initialize");
-    let reply = json!({"jsonrpc":"2.0","id":fwd["id"],"result":{"protocolVersion":"2025-06-18",
-        "capabilities":{},"serverInfo":{"name":"s","version":"1"}}});
-    t.write(format!("{reply}\n").as_bytes()).await;
-    let resp = task.await.unwrap();
-    assert!(resp.headers().contains_key(SESSION_HEADER));
-}
-
-#[tokio::test]
-async fn a_probe_listing_a_legacy_version_beats_a_rejection_naming_only_modern_ones() {
-    let reply = json!({"result":{"supportedVersions":["2026-07-28","2025-11-25"]}});
-    let (mut t, task) = answered_probe(reply).await;
-    answer_echo(&mut t).await;
-    last(task.await.unwrap()).await;
-    for n in 2..=3 {
-        let b = t.b.clone();
-        let task = tokio::spawn(async move { b.handle(post(&init_msg(n, "a"), None)).await });
-        let fwd = t.read().await;
-        assert_eq!(fwd["method"], "initialize");
-        let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],"error":{"code":-32601,
-            "message":"no","data":{"supported":["2026-07-28"]}}});
-        t.write(format!("{rejection}\n").as_bytes()).await;
-        let w = wire(task.await.unwrap()).await;
-        assert_eq!(w.status, StatusCode::BAD_REQUEST, "{w:?}");
-        assert_eq!(w.body["error"]["message"], "no");
-    }
-    assert!(t.b.state().modern_only().is_none());
-    // Not modern-only: GET answers as for any child.
-    assert_eq!(
-        t.b.handle(req(Method::GET, None, None, BOTH))
-            .await
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
 }
 
 // Mirrored headers and `clientCapabilities` of a 2026 request.
@@ -4079,54 +3823,14 @@ async fn a_2025_session_posting_listen_is_ordinary_traffic() {
     );
 }
 
-// Probes that went unanswered: the cached verdict, and asking again.
+// Probes that went unanswered: the verdict served meanwhile, and what changes it.
 
-/// For the tests that wait a probe out. Nothing they assert depends on a
-/// gap between two requests: the interval is aged or restarted by hand.
-fn reprobing() -> BridgeConfig {
+/// For the tests that wait a probe out.
+fn short_probe() -> BridgeConfig {
     BridgeConfig {
         probe_timeout: Duration::from_millis(400),
         ..patient()
     }
-}
-
-fn set_since(b: &Bridge, at: Instant) {
-    match &mut b.state().probe {
-        Probe::Done { since, .. } => *since = at,
-        _ => panic!("no verdict yet"),
-    }
-}
-
-/// The interval has passed since the last probe timed out.
-fn interval_passed(b: &Bridge) {
-    let at = Instant::now()
-        .checked_sub(Duration::from_secs(120))
-        .expect("a clock that has run for two minutes");
-    set_since(b, at);
-}
-
-/// The last probe has just timed out. Nothing awaits between this and the
-/// request that follows it, so no stall can age it.
-fn interval_started(b: &Bridge) {
-    set_since(b, Instant::now());
-}
-
-/// The ids of the probes still outstanding and the one in flight, if any.
-fn outstanding(b: &Bridge) -> (Vec<u64>, Option<u64>) {
-    match &b.state().probe {
-        Probe::Done { late, reprobe, .. } => (late.clone(), *reprobe),
-        _ => panic!("no verdict yet"),
-    }
-}
-
-async fn reprobe_idle(b: &Bridge) {
-    for _ in 0..500 {
-        if outstanding(b).1.is_none() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("the background probe never timed out");
 }
 
 fn discover_result(id: &Value, versions: &[&str]) -> Vec<u8> {
@@ -4168,7 +3872,7 @@ async fn after_a_silent_probe(cfg: BridgeConfig) -> (Scripted, Value) {
     (t, probe["id"].clone())
 }
 
-/// A child whose first probe went unanswered, with the verdict its timeout
+/// A child whose first probe went unanswered, with the verdict its deadline
 /// leaves but without waiting for it (the timeout is the generous 30 s).
 async fn silenced_child() -> (Scripted, Value) {
     let mut t = Scripted::new(patient());
@@ -4177,280 +3881,189 @@ async fn silenced_child() -> (Scripted, Value) {
     let probe = t.read().await;
     assert_eq!(probe["method"], "server/discover");
     let id = probe["id"].as_u64().unwrap();
-    t.b.state().probe = Probe::Done {
-        verdict: Verdict::Legacy,
-        soft: true,
-        soft_answers: 0,
-        late: vec![id],
-        since: Instant::now(),
-        reprobe: None,
-    };
+    t.b.state().probe = Probe::Silent { id, held: None };
     t.b.publish_probe(id, Verdict::Legacy);
     let w = wire(task.await.unwrap()).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
     (t, probe["id"].clone())
 }
 
-/// As [`silenced_child`], then the interval passes and a request starts a
-/// background probe, which is returned too. It stays in flight.
-async fn reprobing_child() -> (Scripted, Value, Value) {
-    let (mut t, first) = silenced_child().await;
-    interval_passed(&t.b);
-    refused_at_once(&t.b, 2).await;
-    let second = t.read().await;
-    assert_eq!(second["method"], "server/discover");
-    assert_ne!(second["id"], first);
-    (t, first, second["id"].clone())
-}
-
 #[tokio::test]
-async fn a_bare_initialize_rejection_after_a_silent_probe_probes_again() {
-    let (mut t, first) = after_a_silent_probe(reprobing()).await;
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&init_msg(1, "a"), None)).await });
-    let fwd = t.read().await;
-    assert_eq!(fwd["method"], "initialize");
-    let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
-        "error":{"code":-32601,"message":"Method not found"}});
-    t.write(format!("{rejection}\n").as_bytes()).await;
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
-    assert_ne!(probe["id"], first);
-    // The rejection itself is not held up, and the probe takes no slot.
-    assert_eq!(task.await.unwrap().status(), StatusCode::BAD_REQUEST);
-    assert_eq!(t.b.pending_len(), 0);
-
-    t.write(&discover_result(&probe["id"], &["2026-07-28"]))
-        .await;
-    until_modern(&t.b).await;
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&modern_call(2, "y"), None)).await });
-    answer_echo(&mut t).await;
-    assert_eq!(text(&last(task.await.unwrap()).await), "y");
-    let w = wire(t.b.handle(post(&init_msg(3, "a"), None)).await).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_modern_only(3),
-    );
-}
-
-#[tokio::test]
-async fn a_request_asks_again_only_once_the_interval_has_passed() {
-    let (mut t, _first) = silenced_child().await;
-    // Within the interval: the cached 400, and the child hears nothing.
-    interval_started(&t.b);
-    refused_at_once(&t.b, 2).await;
-    assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
-
-    interval_passed(&t.b);
-    refused_at_once(&t.b, 3).await;
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
-    assert_eq!(t.b.pending_len(), 0);
-
-    t.write(&discover_result(&probe["id"], &["2026-07-28"]))
-        .await;
-    until_modern(&t.b).await;
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&modern_call(4, "z"), None)).await });
-    answer_echo(&mut t).await;
-    assert_eq!(text(&last(task.await.unwrap()).await), "z");
-}
-
-#[tokio::test]
-async fn requests_do_not_wait_for_or_repeat_a_background_probe() {
-    let (mut t, _first, second) = reprobing_child().await;
-    assert_eq!(outstanding(&t.b).1, second.as_u64());
-    for id in 3..6 {
-        refused_at_once(&t.b, id).await;
+async fn a_second_2026_request_after_the_deadline_sends_no_second_discover() {
+    let (mut t, _first) = after_a_silent_probe(short_probe()).await;
+    for id in 2..5 {
+        refused(&t.b, id).await;
     }
     assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
     assert_eq!(t.b.pending_len(), 0);
+    assert!(matches!(t.b.state().probe, Probe::Silent { .. }));
+}
+
+/// The child's side of an `initialize` it answers with `reply`, sent while
+/// the bridge's silent probe is answered first, late and modern: the answer
+/// is held. Returns the `initialize` handler's task.
+async fn held_answer_then_initialize(
+    t: &mut Scripted,
+    first: &Value,
+    reply: fn(Value) -> Value,
+) -> tokio::task::JoinHandle<Response<Body>> {
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "a"), None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    t.write(&discover_result(first, &["2026-07-28"])).await;
+    barrier(t).await;
+    assert!(matches!(
+        t.b.state().probe,
+        Probe::Silent { held: Some(_), .. }
+    ));
+    t.write(format!("{}\n", reply(fwd["id"].clone())).as_bytes())
+        .await;
+    task
+}
+
+fn init_ok(id: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18",
+        "capabilities":{},"serverInfo":{"name":"s","version":"1"}}})
+}
+
+fn init_bad_params(id: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"bad params"}})
 }
 
 #[tokio::test]
-async fn a_late_modern_answer_to_any_outstanding_probe_upgrades_once() {
-    let (mut t, first, second) = reprobing_child().await;
-    assert_eq!(outstanding(&t.b).0.len(), 2);
+async fn a_held_answer_and_a_successful_initialize_stay_legacy_and_note_once() {
+    let (mut t, first) = after_a_silent_probe(short_probe()).await;
+    let task = held_answer_then_initialize(&mut t, &first, init_ok).await;
+    assert_eq!(task.await.unwrap().status(), StatusCode::OK);
+    assert!(is_settled_legacy(&t.b));
+    refused(&t.b, 3).await;
+    assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
+    // The answer came again: nothing more is said.
     t.write(&discover_result(&first, &["2026-07-28"])).await;
-    until_modern(&t.b).await;
-    // The other id is no probe's any more: its answer changes nothing and
-    // goes nowhere.
-    t.write(&discover_result(&second, &["2026-07-28", "2025-06-18"]))
-        .await;
     barrier(&mut t).await;
+    let stays: Vec<_> = notes(&t.events)
+        .into_iter()
+        .filter(|n| n.contains("stays MCP v1"))
+        .collect();
+    assert_eq!(stays.len(), 1, "{stays:?}");
+}
+
+#[tokio::test]
+async fn a_held_answer_and_a_failed_non_qualifying_initialize_become_modern() {
+    let (mut t, first) = after_a_silent_probe(short_probe()).await;
+    let task = held_answer_then_initialize(&mut t, &first, init_bad_params).await;
+    assert_eq!(task.await.unwrap().status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         verdict_of(&t.b),
         Verdict::Modern {
             supported: vec!["2026-07-28".into()]
         }
     );
-    assert_eq!(t.b.pending_len(), 0);
-    assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
-}
-
-#[tokio::test]
-async fn an_explicit_answer_to_an_outstanding_probe_settles_the_verdict_as_legacy() {
-    let (mut t, first, second) = reprobing_child().await;
-    let rejection = json!({"jsonrpc":"2.0","id":second,
-        "error":{"code":-32601,"message":"Method not found"}});
-    t.write(format!("{rejection}\n").as_bytes()).await;
-    barrier(&mut t).await;
-    assert!(matches!(
-        t.b.state().probe,
-        Probe::Done {
-            verdict: Verdict::Legacy,
-            soft: false,
-            ..
-        }
-    ));
-    // The older probe's answer comes too late to matter.
-    t.write(&discover_result(&first, &["2026-07-28"])).await;
-    barrier(&mut t).await;
-    assert_eq!(verdict_of(&t.b), Verdict::Legacy);
-}
-
-#[tokio::test]
-async fn nothing_probes_after_an_explicit_legacy_answer() {
-    let mut t = Scripted::new(patient());
     let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
-    let probe = t.read().await;
-    let rejection = json!({"jsonrpc":"2.0","id":probe["id"],
-        "error":{"code":-32601,"message":"Method not found"}});
-    t.write(format!("{rejection}\n").as_bytes()).await;
-    let w = wire(task.await.unwrap()).await;
-    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
-
-    interval_passed(&t.b);
-    refused_at_once(&t.b, 2).await;
-    assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
-
-    // Nor does a modern-looking rejection of `initialize`.
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&init_msg(3, "a"), None)).await });
-    let fwd = t.read().await;
-    assert_eq!(fwd["method"], "initialize");
-    let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
-        "error":{"code":-32601,"message":"Method not found"}});
-    t.write(format!("{rejection}\n").as_bytes()).await;
-    assert_eq!(task.await.unwrap().status(), StatusCode::BAD_REQUEST);
-    assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
-}
-
-#[tokio::test]
-async fn a_background_probe_that_times_out_leaves_the_verdict_and_can_be_repeated() {
-    let (mut t, first) = after_a_silent_probe(reprobing()).await;
-    let timed_out_at = match &t.b.state().probe {
-        Probe::Done { since, .. } => *since,
-        _ => panic!("no verdict yet"),
-    };
-    interval_passed(&t.b);
-    refused(&t.b, 2).await;
-    let second = t.read().await["id"].clone();
-    reprobe_idle(&t.b).await;
-    assert!(matches!(
-        t.b.state().probe,
-        Probe::Done {
-            verdict: Verdict::Legacy,
-            soft: true,
-            ..
-        }
-    ));
-    assert_eq!(
-        outstanding(&t.b).0,
-        vec![first.as_u64().unwrap(), second.as_u64().unwrap()]
+    let task = tokio::spawn(async move { b.handle(post(&modern_call(3, "y"), None)).await });
+    answer_echo(&mut t).await;
+    assert_eq!(text(&last(task.await.unwrap()).await), "y");
+    assert!(
+        notes(&t.events)
+            .iter()
+            .any(|n| n.contains("answered late; it speaks MCP v2"))
     );
-    // Its timeout started the interval again.
-    match &t.b.state().probe {
-        Probe::Done { since, .. } => assert!(*since > timed_out_at),
-        _ => unreachable!(),
-    }
-    interval_started(&t.b);
-    refused(&t.b, 3).await;
-    assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
-
-    interval_passed(&t.b);
-    refused(&t.b, 4).await;
-    let third = t.read().await;
-    assert_eq!(third["method"], "server/discover");
-    assert_eq!(outstanding(&t.b).0.len(), 3);
-    // Any of the three still upgrades it.
-    t.write(&discover_result(&first, &["2026-07-28"])).await;
-    until_modern(&t.b).await;
 }
 
 #[tokio::test]
-async fn outstanding_probe_ids_are_capped_and_stop_at_close() {
-    let cfg = BridgeConfig {
-        probe_timeout: Duration::from_millis(100),
-        ..patient()
-    };
-    let (mut t, first) = after_a_silent_probe(cfg).await;
-    for i in 0..6 {
-        reprobe_idle(&t.b).await;
-        interval_passed(&t.b);
-        refused(&t.b, 10 + i).await;
-        assert_eq!(t.read().await["method"], "server/discover");
-        assert_eq!(t.b.pending_len(), 0);
-        assert_eq!(t.b.state().requests_in_flight(), 0);
-    }
-    let (late, _) = outstanding(&t.b);
-    assert_eq!(late.len(), PROBE_IDS);
-    assert!(!late.contains(&first.as_u64().unwrap()));
-    // The dropped id is no probe's any more.
-    t.write(&discover_result(&first, &["2026-07-28"])).await;
-    barrier(&mut t).await;
-    assert_eq!(verdict_of(&t.b), Verdict::Legacy);
-
-    t.b.close();
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    let w = t.b.handle(post(&modern_call(99, "z"), None)).await;
-    assert_eq!(w.status(), StatusCode::SERVICE_UNAVAILABLE);
-    while let Ok(Ok(Some(l))) =
-        tokio::time::timeout(Duration::from_millis(100), t.from_bridge.next_line()).await
-    {
-        let m: Value = serde_json::from_str(&l).unwrap();
-        assert_ne!(m["method"], "server/discover", "a probe after close: {l}");
-    }
-}
-
-#[tokio::test]
-async fn a_background_probe_that_never_left_the_bridge_does_not_start_the_interval() {
-    // The first probe is accepted by the queue; then stdin stays full.
-    let t = Scripted::with_pipe(
+async fn a_held_answer_settles_when_the_initialize_never_reaches_the_child() {
+    // The probe's line fills the pipe, so the `initialize` behind it waits
+    // for room in the queue.
+    let mut t = Scripted::with_pipe(
         BridgeConfig {
             stdin_queue: 1,
-            probe_timeout: Duration::from_millis(300),
-            ..patient()
+            ..quick()
         },
         32,
     );
-    let w = wire(t.b.handle(post(&modern_call(1, "x"), None)).await).await;
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
+    let w = wire(task.await.unwrap()).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
-    assert!(matches!(t.b.state().probe, Probe::Done { soft: true, .. }));
-    fill_stdin(&t).await;
-    interval_passed(&t.b);
-    refused(&t.b, 2).await;
-    assert!(outstanding(&t.b).1.is_some());
-    reprobe_idle(&t.b).await;
-    // Never written: not an outstanding probe, and no interval to wait out.
-    assert_eq!(outstanding(&t.b).0.len(), 1);
-    let since = match &t.b.state().probe {
-        Probe::Done { since, .. } => *since,
-        _ => unreachable!(),
+    let Probe::Silent { id, held: None } = t.b.state().probe.clone() else {
+        panic!("the probe is silent")
     };
-    assert!(since.elapsed() > Duration::from_secs(100));
-    refused(&t.b, 3).await;
-    assert!(outstanding(&t.b).1.is_some());
+    fill_stdin(&t).await;
+    let b = t.b.clone();
+    let handshake = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "a"), None)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(matches!(t.b.state().init, Init::InFlight { .. }));
+    t.write(&discover_result(&json!(id), &["2026-07-28"])).await;
+    for _ in 0..100 {
+        if matches!(t.b.state().probe, Probe::Silent { held: Some(_), .. }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(matches!(
+        t.b.state().probe,
+        Probe::Silent { held: Some(_), .. }
+    ));
+    // The client leaves before its `initialize` got out: no reply will come.
+    handshake.abort();
+    for _ in 0..100 {
+        if matches!(t.b.state().probe, Probe::Settled { .. }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        verdict_of(&t.b),
+        Verdict::Modern {
+            supported: vec!["2026-07-28".into()]
+        }
+    );
+    assert!(matches!(t.b.state().init, Init::None));
+    assert!(
+        notes(&t.events)
+            .iter()
+            .any(|n| n.contains("answered late; it speaks MCP v2"))
+    );
 }
 
 #[tokio::test]
-async fn a_listen_on_a_silent_verdict_gets_the_400_and_starts_a_background_probe() {
+async fn a_silent_child_rejecting_initialize_with_only_2026_versions_becomes_modern() {
+    let (mut t, _first) = after_a_silent_probe(short_probe()).await;
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "a"), None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
+        "error":{"code":-32601,"message":"Method not found",
+            "data":{"supported":["2026-07-28"]}}});
+    t.write(format!("{rejection}\n").as_bytes()).await;
+    assert_eq!(task.await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        verdict_of(&t.b),
+        Verdict::Modern {
+            supported: vec!["2026-07-28".into()]
+        }
+    );
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post(&modern_call(3, "y"), None)).await });
+    answer_echo(&mut t).await;
+    assert_eq!(text(&last(task.await.unwrap()).await), "y");
+    // The probe never answered, so nothing was late.
+    let said = notes(&t.events);
+    assert!(
+        said.contains(&"The server speaks MCP v2 (protocol 2026-07-28).".to_owned()),
+        "{said:?}"
+    );
+    assert!(
+        said.iter().all(|n| !n.contains("answered late")),
+        "{said:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_listen_on_a_silent_verdict_gets_the_400_and_starts_no_probe() {
     let (mut t, _first) = silenced_child().await;
-    interval_passed(&t.b);
     let started = Instant::now();
     let w = wire(
         t.b.handle(post(&listen(5, json!({"toolsListChanged": true})), None))
@@ -4459,88 +4072,11 @@ async fn a_listen_on_a_silent_verdict_gets_the_400_and_starts_a_background_probe
     .await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(5));
     assert!(started.elapsed() < Duration::from_secs(5));
-    assert_eq!(t.read().await["method"], "server/discover");
+    assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
     assert_eq!(t.b.state().open_listens(), 0);
 }
 
-#[tokio::test]
-async fn a_successful_initialize_while_a_background_probe_is_in_flight_forgets_both() {
-    let (mut t, first, second) = reprobing_child().await;
-    let old = second.as_u64().unwrap();
-    assert_eq!(outstanding(&t.b).1, Some(old));
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
-    let fwd = t.read().await;
-    assert_eq!(fwd["method"], "initialize");
-    let ok = json!({"jsonrpc":"2.0","id":fwd["id"],"result":{"protocolVersion":"2025-06-18",
-        "capabilities":{},"serverInfo":{"name":"s","version":"1"}}});
-    t.write(format!("{ok}\n").as_bytes()).await;
-    assert_eq!(task.await.unwrap().status(), StatusCode::OK);
-    assert!(matches!(t.b.state().probe, Probe::NotSent));
-
-    // The old probe's timer firing, and answers to both old probes, change
-    // nothing.
-    t.b.probe_timed_out(old, true);
-    t.write(&discover_result(&first, &["2026-07-28"])).await;
-    t.write(&discover_result(&second, &["2026-07-28"])).await;
-    barrier(&mut t).await;
-    assert!(matches!(t.b.state().probe, Probe::NotSent));
-    assert_eq!(t.b.pending_len(), 0);
-
-    // A modern request waits behind a fresh first probe.
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&modern_call(7, "q"), None)).await });
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
-    assert!(probe["id"].as_u64().unwrap() > old);
-    t.b.probe_timed_out(old, true);
-    assert!(matches!(t.b.state().probe, Probe::InFlight { .. }));
-    assert!(!task.is_finished());
-    t.write(&discover_result(
-        &probe["id"],
-        &["2025-06-18", "2026-07-28"],
-    ))
-    .await;
-    answer_echo(&mut t).await;
-    assert_eq!(text(&last(task.await.unwrap()).await), "q");
-}
-
-#[tokio::test]
-async fn modern_only_evidence_settles_the_verdict_while_a_background_probe_is_in_flight() {
-    let (mut t, first, second) = reprobing_child().await;
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&init_msg(1, "a"), None)).await });
-    let fwd = t.read().await;
-    assert_eq!(fwd["method"], "initialize");
-    let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
-        "error":{"code":-32601,"message":"Method not found",
-                 "data":{"supported":["2026-07-28"]}}});
-    t.write(format!("{rejection}\n").as_bytes()).await;
-    assert_eq!(task.await.unwrap().status(), StatusCode::BAD_REQUEST);
-    let modern = Verdict::Modern {
-        supported: vec!["2026-07-28".into()],
-    };
-    assert_eq!(verdict_of(&t.b), modern);
-    assert_eq!(t.b.state().modern_only(), Some(vec!["2026-07-28".into()]));
-
-    // The probe in flight times out, and both old ids are answered: nothing
-    // changes, and nothing more is probed.
-    t.b.probe_timed_out(second.as_u64().unwrap(), true);
-    t.write(&discover_result(&second, &["2025-06-18", "2026-07-28"]))
-        .await;
-    t.write(&discover_result(&first, &["2025-06-18", "2026-07-28"]))
-        .await;
-    barrier(&mut t).await;
-    assert_eq!(verdict_of(&t.b), modern);
-    assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
-    // The next line the child gets is the request itself, not a probe.
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&modern_call(2, "y"), None)).await });
-    answer_echo(&mut t).await;
-    assert_eq!(text(&last(task.await.unwrap()).await), "y");
-}
-
-// Soft and explicit legacy answers to the probe.
+// Answers to the probe.
 
 fn error_reply(code: i32) -> Value {
     json!({"error":{"code":code,"message":"x"}})
@@ -4570,47 +4106,29 @@ async fn answered_at_once(reply: Value) -> Scripted {
     t
 }
 
-fn is_soft_legacy(b: &Bridge) -> bool {
-    matches!(
-        b.state().probe,
-        Probe::Done {
-            verdict: Verdict::Legacy,
-            soft: true,
-            ..
-        }
-    )
-}
-
-fn is_explicit_legacy(b: &Bridge) -> bool {
-    matches!(
-        b.state().probe,
-        Probe::Done {
-            verdict: Verdict::Legacy,
-            soft: false,
-            ..
-        }
-    )
-}
-
 #[tokio::test]
-async fn every_error_but_method_not_found_is_a_soft_answer() {
+async fn every_error_answer_is_final_legacy() {
     for reply in [
         error_reply(-32603),
         error_reply(-32602),
         error_reply(-32600),
+        error_reply(-32601),
         error_reply(-32000),
         error_reply(-32019),
         error_reply(42),
         json!({"error":{"message":"no code"}}),
     ] {
         let t = answered_at_once(reply.clone()).await;
-        assert!(is_soft_legacy(&t.b), "{reply}");
-        assert!(outstanding(&t.b).0.is_empty());
+        assert!(is_settled_legacy(&t.b), "{reply}");
+        assert!(matches!(
+            t.b.state().probe,
+            Probe::Settled { late: None, .. }
+        ));
     }
 }
 
 #[tokio::test]
-async fn a_soft_answer_is_legacy_at_once_for_everyone_waiting_and_asked_again_later() {
+async fn an_error_answer_is_legacy_at_once_for_everyone_waiting_and_never_asked_again() {
     let mut t = Scripted::new(patient());
     let mut tasks = Vec::new();
     for id in 1..=3 {
@@ -4636,40 +4154,19 @@ async fn a_soft_answer_is_legacy_at_once_for_everyone_waiting_and_asked_again_la
             refused_legacy(id),
         );
     }
-    assert!(is_soft_legacy(&t.b));
+    assert!(is_settled_legacy(&t.b));
     assert_eq!(t.b.pending_len(), 0);
 
-    // Within the interval, which the answer started: nothing is asked.
+    // Nothing is asked again, however much later.
     refused_at_once(&t.b, 4).await;
     assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
-    // After it, another probe.
-    interval_passed(&t.b);
-    refused_at_once(&t.b, 5).await;
-    assert_eq!(t.read().await["method"], "server/discover");
 }
 
 #[tokio::test]
-async fn a_soft_answer_then_a_modern_answer_to_a_reprobe_upgrades() {
-    let mut t = answered_at_once(error_reply(-32603)).await;
-    interval_passed(&t.b);
-    refused_at_once(&t.b, 2).await;
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
-    t.write(&discover_result(&probe["id"], &["2026-07-28"]))
-        .await;
-    until_modern(&t.b).await;
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&modern_call(3, "z"), None)).await });
-    answer_echo(&mut t).await;
-    assert_eq!(text(&last(task.await.unwrap()).await), "z");
-}
-
-#[tokio::test]
-async fn an_explicit_answer_is_permanent() {
+async fn a_legacy_answer_is_never_asked_again_not_even_after_an_initialize_rejection() {
     for reply in [error_reply(-32601), json!({"result":{"capabilities":{}}})] {
         let mut t = answered_at_once(reply.clone()).await;
-        assert!(is_explicit_legacy(&t.b), "{reply}");
-        interval_passed(&t.b);
+        assert!(is_settled_legacy(&t.b), "{reply}");
         refused_at_once(&t.b, 2).await;
         assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
 
@@ -4686,339 +4183,30 @@ async fn an_explicit_answer_is_permanent() {
             nothing_for(&mut t, Duration::from_millis(80)).await,
             "{reply}"
         );
-        assert!(is_explicit_legacy(&t.b));
+        assert!(is_settled_legacy(&t.b));
     }
 }
 
 #[tokio::test]
-async fn an_explicit_answer_to_a_reprobe_makes_a_soft_verdict_permanent() {
-    let mut t = answered_at_once(error_reply(-32603)).await;
-    interval_passed(&t.b);
-    refused_at_once(&t.b, 2).await;
-    let probe = t.read().await;
-    t.write(&discover_error(&probe["id"], -32601)).await;
-    barrier(&mut t).await;
-    assert!(is_explicit_legacy(&t.b));
-    interval_passed(&t.b);
-    refused_at_once(&t.b, 3).await;
-    assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
-}
-
-#[tokio::test]
-async fn a_second_soft_answer_keeps_it_soft_and_restarts_the_interval() {
-    let mut t = answered_at_once(error_reply(-32603)).await;
-    interval_passed(&t.b);
-    refused_at_once(&t.b, 2).await;
-    let probe = t.read().await;
-    assert!(outstanding(&t.b).1.is_some());
-    t.write(&discover_error(&probe["id"], -32603)).await;
-    barrier(&mut t).await;
-    assert!(is_soft_legacy(&t.b));
-    // The in-flight marker is cleared, and the interval runs from the answer.
-    assert_eq!(outstanding(&t.b), (Vec::new(), None));
-    refused_at_once(&t.b, 3).await;
-    assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
-    interval_passed(&t.b);
-    refused_at_once(&t.b, 4).await;
-    assert_eq!(t.read().await["method"], "server/discover");
-}
-
-#[tokio::test]
-async fn init_evidence_overwrites_a_soft_verdict_but_never_an_explicit_one() {
-    for (reply, settles) in [(error_reply(-32602), true), (error_reply(-32601), false)] {
-        let mut t = answered_at_once(reply).await;
-        let b = t.b.clone();
-        let task = tokio::spawn(async move { b.handle(post(&init_msg(2, "a"), None)).await });
-        let fwd = t.read().await;
-        let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
-            "error":{"code":-32601,"message":"Method not found",
-                     "data":{"supported":["2026-07-28"]}}});
-        t.write(format!("{rejection}\n").as_bytes()).await;
-        assert_eq!(task.await.unwrap().status(), StatusCode::BAD_REQUEST);
-        if settles {
-            assert_eq!(
-                verdict_of(&t.b),
-                Verdict::Modern {
-                    supported: vec!["2026-07-28".into()]
-                }
-            );
-            assert_eq!(t.b.state().modern_only(), Some(vec!["2026-07-28".into()]));
-        } else {
-            assert!(is_explicit_legacy(&t.b));
-            assert_eq!(t.b.state().modern_only(), None);
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_successful_initialize_resets_a_soft_verdict() {
-    let mut t = answered_at_once(error_reply(-32602)).await;
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "a"), None)).await });
-    let fwd = t.read().await;
-    let ok = json!({"jsonrpc":"2.0","id":fwd["id"],"result":{"protocolVersion":"2025-06-18",
-        "capabilities":{},"serverInfo":{"name":"s","version":"1"}}});
-    t.write(format!("{ok}\n").as_bytes()).await;
-    assert_eq!(task.await.unwrap().status(), StatusCode::OK);
-    assert!(matches!(t.b.state().probe, Probe::NotSent));
-}
-
-#[tokio::test]
-async fn a_soft_answer_leaves_the_other_outstanding_ids_valid() {
-    let (mut t, first, second) = reprobing_child().await;
-    assert_eq!(outstanding(&t.b).0.len(), 2);
-    // The older id answers softly: it is consumed, the re-probe in flight
-    // and the verdict are not.
-    t.write(&discover_error(&first, -32603)).await;
-    barrier(&mut t).await;
-    assert!(is_soft_legacy(&t.b));
-    assert_eq!(
-        outstanding(&t.b),
-        (vec![second.as_u64().unwrap()], second.as_u64())
-    );
-    // The first id is spent; the other still upgrades.
-    t.write(&discover_result(&first, &["2026-07-28"])).await;
-    barrier(&mut t).await;
-    assert!(is_soft_legacy(&t.b));
-    t.write(&discover_result(&second, &["2026-07-28"])).await;
-    until_modern(&t.b).await;
-}
-
-// Backoff between probes of a soft verdict, driven by injected time.
-
-fn soft_answers(b: &Bridge) -> u32 {
-    match &b.state().probe {
-        Probe::Done { soft_answers, .. } => *soft_answers,
-        _ => panic!("no verdict yet"),
-    }
-}
-
-/// A soft verdict as the first soft answer leaves it, `since` at `at`.
-fn soft_state(b: &Bridge, answers: u32, at: Instant) {
-    b.state().probe = Probe::Done {
-        verdict: Verdict::Legacy,
-        soft: true,
-        soft_answers: answers,
-        late: Vec::new(),
-        since: at,
-        reprobe: None,
-    };
-}
-
-/// What a child answers every probe with that says "no such method" the
-/// Python SDK way.
-fn soft_reply(id: u64) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"x"}})
-}
-
-/// Starts a probe if one is due at `now`, and has the child answer it
-/// softly at once, which restarts the interval at `now`.
-fn probe_and_answer_softly(b: &Bridge, base: Duration, at_once: bool, now: Instant) -> bool {
-    let mut st = b.state();
-    let Some(id) = st.start_reprobe(base, at_once, now) else {
-        return false;
-    };
-    assert!(take_probe_answer(&mut st, id, &soft_reply(id)).is_some());
-    match &mut st.probe {
-        Probe::Done { since, .. } => *since = now,
-        _ => panic!("the verdict went"),
-    }
-    true
-}
-
-#[test]
-fn the_wait_doubles_with_each_soft_answer_up_to_the_cap() {
-    let base = Duration::from_secs(15);
-    let waits: Vec<u64> = (0..9).map(|n| reprobe_wait(base, n).as_secs()).collect();
-    assert_eq!(waits, [15, 15, 30, 60, 120, 240, 480, 600, 600]);
-    assert_eq!(reprobe_wait(base, u32::MAX), MAX_REPROBE_WAIT);
-    // A base above the cap stays as it is.
-    let long = Duration::from_secs(1200);
-    assert_eq!(reprobe_wait(long, 5), long);
-}
-
-#[tokio::test]
-async fn a_child_answering_every_probe_softly_is_probed_ever_less_often() {
-    let t = Scripted::new(patient());
-    let base = Duration::from_secs(15);
-    let t0 = Instant::now();
-    soft_state(&t.b, 1, t0);
-    let mut probes = Vec::new();
-    // Steady modern traffic: a request every 5 s for three hours.
-    for k in 1..=2160u64 {
-        let now = t0 + Duration::from_secs(5 * k);
-        if probe_and_answer_softly(&t.b, base, false, now) {
-            probes.push(5 * k);
-        }
-    }
-    assert_eq!(probes[..7], [15, 45, 105, 225, 465, 945, 1545]);
-    assert!(
-        probes.windows(2).skip(5).all(|w| w[1] - w[0] == 600),
-        "{probes:?}"
-    );
-    // 6 probes while the wait doubles, then one per 600 s up to 10 800 s.
-    assert_eq!(probes.len(), 22, "{probes:?}");
-}
-
-#[tokio::test]
-async fn repeated_rejected_initializes_cannot_defeat_the_backoff() {
-    let t = Scripted::new(patient());
-    let base = Duration::from_secs(15);
-    let t0 = Instant::now();
-    soft_state(&t.b, 1, t0);
-    let mut probes = Vec::new();
-    for k in 1..=1000u64 {
-        if probe_and_answer_softly(&t.b, base, true, t0 + Duration::from_secs(k)) {
-            probes.push(k);
-        }
-    }
-    assert_eq!(probes, [15, 45, 105, 225, 465, 945]);
-}
-
-#[tokio::test]
-async fn a_rejected_initialize_asks_a_silent_verdict_at_once_but_only_one_probe_at_a_time() {
-    let t = Scripted::new(patient());
-    let base = Duration::from_secs(15);
-    let t0 = Instant::now();
-    soft_state(&t.b, 0, t0);
-    let mut st = t.b.state();
-    assert!(st.start_reprobe(base, true, t0).is_some());
-    assert!(
-        st.start_reprobe(base, true, t0 + Duration::from_secs(1))
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn a_timeout_ends_a_run_of_soft_answers() {
-    let t = Scripted::new(patient());
-    let base = Duration::from_secs(15);
-    let t0 = Instant::now();
-    soft_state(&t.b, 5, t0);
-    let id =
-        t.b.state()
-            .start_reprobe(base, false, t0 + Duration::from_secs(480));
-    let id = id.expect("due after 8 minutes");
-    assert_eq!(
-        reprobe_wait(base, soft_answers(&t.b)),
-        Duration::from_secs(240)
-    );
-    t.b.probe_timed_out(id, true);
-    assert_eq!(soft_answers(&t.b), 0);
-    assert_eq!(reprobe_wait(base, soft_answers(&t.b)), base);
-    // One that never left the bridge is no evidence either way.
-    soft_state(&t.b, 3, t0);
-    let id =
-        t.b.state()
-            .start_reprobe(base, false, t0 + Duration::from_secs(60))
-            .unwrap();
-    t.b.probe_timed_out(id, false);
-    assert_eq!(soft_answers(&t.b), 3);
-}
-
-#[tokio::test]
-async fn the_first_probe_timing_out_starts_the_run_at_zero() {
-    let (t, _first) = after_a_silent_probe(reprobing()).await;
-    assert_eq!(soft_answers(&t.b), 0);
-}
-
-#[tokio::test]
-async fn soft_answers_count_through_the_bridge_and_reset_after_an_upgrade_and_an_initialize() {
-    let mut t = answered_at_once(error_reply(-32602)).await;
-    assert_eq!(soft_answers(&t.b), 1);
-    interval_passed(&t.b);
-    refused_at_once(&t.b, 2).await;
-    let second = t.read().await;
-    t.write(&discover_error(&second["id"], -32602)).await;
-    barrier(&mut t).await;
-    assert_eq!(soft_answers(&t.b), 2);
-    interval_passed(&t.b);
-    refused_at_once(&t.b, 3).await;
-    let third = t.read().await;
-    t.write(&discover_result(&third["id"], &["2026-07-28"]))
-        .await;
-    until_modern(&t.b).await;
-
-    // A successful `initialize` forgets all of it; a later soft verdict
-    // starts from the base again.
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(4, "a"), None)).await });
-    let fwd = t.read().await;
-    let ok = json!({"jsonrpc":"2.0","id":fwd["id"],"result":{"protocolVersion":"2025-06-18",
-        "capabilities":{},"serverInfo":{"name":"s","version":"1"}}});
-    t.write(format!("{ok}\n").as_bytes()).await;
-    assert_eq!(task.await.unwrap().status(), StatusCode::OK);
-    assert!(matches!(t.b.state().probe, Probe::NotSent));
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&modern_call(5, "x"), None)).await });
-    let probe = t.read().await;
-    t.write(&discover_error(&probe["id"], -32603)).await;
-    // Refused as a legacy child that has negotiated a version now.
-    let w = wire(task.await.unwrap()).await;
-    assert_eq!(w.status, StatusCode::BAD_REQUEST);
-    assert_eq!(w.body["id"], 5);
-    assert_eq!(w.body["error"]["code"], -32600);
-    assert_eq!(soft_answers(&t.b), 1);
-}
-
-#[tokio::test]
-async fn a_late_soft_answer_to_an_older_id_counts_like_any_other() {
-    let (mut t, first, second) = reprobing_child().await;
-    t.write(&discover_error(&first, -32603)).await;
-    barrier(&mut t).await;
-    assert_eq!(soft_answers(&t.b), 1);
-    t.write(&discover_error(&second, -32603)).await;
-    barrier(&mut t).await;
-    assert_eq!(soft_answers(&t.b), 2);
-}
-
-#[tokio::test]
-async fn a_soft_verdict_with_a_bare_initialize_rejection_does_not_become_modern_only() {
-    let mut t = answered_at_once(error_reply(-32602)).await;
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&init_msg(2, "a"), None)).await });
-    let fwd = t.read().await;
-    let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
-        "error":{"code":-32601,"message":"Method not found"}});
-    t.write(format!("{rejection}\n").as_bytes()).await;
-    assert_eq!(task.await.unwrap().status(), StatusCode::BAD_REQUEST);
-    assert_eq!(t.b.state().modern_only(), None);
-    assert!(is_soft_legacy(&t.b));
-    // It answered softly just now, so the rejection does not ask at once.
-    assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
-}
-
-#[tokio::test]
-async fn the_first_probes_own_timer_after_a_soft_answer_changes_nothing() {
+async fn the_probes_own_timer_after_an_answer_changes_nothing() {
     let mut t = Scripted::new(patient());
     let b = t.b.clone();
     let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
     let probe = t.read().await;
     t.write(&discover_error(&probe["id"], -32602)).await;
     assert_eq!(task.await.unwrap().status(), StatusCode::BAD_REQUEST);
-    let snapshot = |b: &Bridge| match &b.state().probe {
-        Probe::Done {
-            soft,
-            soft_answers,
-            since,
-            late,
-            reprobe,
-            ..
-        } => (*soft, *soft_answers, *since, late.clone(), *reprobe),
-        _ => panic!("no verdict yet"),
-    };
-    let before = snapshot(&t.b);
+    let before = t.b.state().probe.clone();
     let id = probe["id"].as_u64().unwrap();
     t.b.probe_timed_out(id, true);
     t.b.probe_timed_out(id, false);
-    assert_eq!(snapshot(&t.b), before);
+    assert_eq!(t.b.state().probe, before);
 }
 
 #[tokio::test]
 async fn error_codes_that_come_back_as_floats_are_read_as_integers() {
-    // -32601.0 to the probe: explicit legacy.
+    // -32601.0 to the probe: legacy.
     let t = answered_at_once(json!({"error":{"code":-32601.0,"message":"x"}})).await;
-    assert!(is_explicit_legacy(&t.b));
+    assert!(is_settled_legacy(&t.b));
 
     // -32022.0 with the versions: modern.
     let (mut t, task) = answered_probe(
@@ -5047,19 +4235,6 @@ async fn error_codes_that_come_back_as_floats_are_read_as_integers() {
         t.write(format!("{reply}\n").as_bytes()).await;
         assert_eq!(task.await.unwrap().status(), status, "{code}");
     }
-}
-
-#[tokio::test]
-async fn a_float_code_in_an_initialize_rejection_still_looks_modern() {
-    let mut t = Scripted::new(patient());
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&init_msg(1, "a"), None)).await });
-    let fwd = t.read().await;
-    let rejection = json!({"jsonrpc":"2.0","id":fwd["id"],
-        "error":{"code":-32601.0,"message":"Method not found"}});
-    t.write(format!("{rejection}\n").as_bytes()).await;
-    assert_eq!(t.read().await["method"], "server/discover");
-    assert_eq!(task.await.unwrap().status(), StatusCode::BAD_REQUEST);
 }
 
 // A child that echoes a bridge id through a double.
@@ -5195,12 +4370,7 @@ async fn legacy_role_on_a_2025_capable_child(era: FakeEra) {
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
     let sid = init(&b, "legacy-client").await;
     let w = post_wire(&b, &stateless(rpc(2, "tools/list", json!({})))).await;
-    expect(
-        &w,
-        StatusCode::BAD_REQUEST,
-        JSON_TYPE,
-        refused_after_2025_handshake(2),
-    );
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
     let s = stats(&b, &sid).await;
     assert_eq!(
         order(&s),
@@ -5243,7 +4413,7 @@ async fn a_legacy_role_bridge_on_a_2026_only_child_gets_the_childs_own_rejection
         &wire(resp).await,
         StatusCode::BAD_REQUEST,
         JSON_TYPE,
-        refused_modern_only(2),
+        init_refused(2),
     );
     let w = post_wire(&b, &stateless(rpc(3, "tools/list", json!({})))).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(3));
@@ -5442,9 +4612,8 @@ async fn a_modern_role_bridge_on_a_2025_only_child_gets_the_probes_refusal_and_r
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
     assert!(matches!(
         b.state().probe,
-        Probe::Done {
+        Probe::Settled {
             verdict: Verdict::Legacy,
-            soft: false,
             ..
         }
     ));
