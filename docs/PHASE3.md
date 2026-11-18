@@ -183,6 +183,11 @@ on Automatic: the probe is such a request, so the process dies and the
 supervisor restarts it, and it never serves; set to v1, it is sent no probe.
 On Automatic, 2025-only clients are refused by dual-era and 2026-only servers
 (above); a dual-era server set to v1 serves them instead of 2026 clients.
+After a silent child turns out to be MCP v2, the 2025 requests already
+forwarded to it keep running and get their answers, but nobody can cancel them
+or answer a server request sent on their streams; they end when the child
+answers, their stream closes, or the child stops (they then get the stopped
+error, as under Process death).
 
 ### Correlation and routing
 

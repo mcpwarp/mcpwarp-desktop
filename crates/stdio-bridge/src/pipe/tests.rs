@@ -3573,6 +3573,14 @@ fn init_bad_params(id: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"bad params"}})
 }
 
+/// A 2026-only child's rejection of a 2025 `initialize`, naming only 2026
+/// versions.
+fn init_unsupported(id: impl Into<Value>) -> Value {
+    json!({"jsonrpc":"2.0","id":id.into(),"error":{"code":-32022,
+        "message":"unsupported protocol version",
+        "data":{"supported":["2026-07-28"],"requested":"2025-06-18"}}})
+}
+
 #[tokio::test]
 async fn a_held_answer_and_a_successful_initialize_stay_legacy_noting_the_verdict_then_the_answer()
 {
@@ -3706,6 +3714,157 @@ async fn a_silent_child_rejecting_initialize_with_only_2026_versions_becomes_mod
             "The server speaks MCP v2 (protocol 2026-07-28).",
         ]
     );
+}
+
+#[tokio::test]
+async fn initializes_queued_behind_one_a_silent_child_rejects_as_2026_only_share_its_rejection_and_get_no_session()
+ {
+    let (mut t, _first) = after_a_silent_probe(short_probe()).await;
+    let b = t.b.clone();
+    let first = tokio::spawn(async move { b.handle(post(&init_msg(1, "a"), None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    let mut tasks = vec![(json!(1), first)];
+    for (id, client) in [(json!("two"), "b"), (json!(3), "c")] {
+        let b = t.b.clone();
+        let msg = init_msg(id.clone(), client);
+        tasks.push((
+            id,
+            tokio::spawn(async move { b.handle(post(&msg, None)).await }),
+        ));
+    }
+    let two_waiting = |b: &Bridge| matches!(&b.state().init, Init::InFlight { waiters, .. } if waiters.len() == 2);
+    for _ in 0..500 {
+        if two_waiting(&t.b) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(two_waiting(&t.b));
+    assert!(
+        nothing_more(&mut t).await,
+        "the waiting ones are not forwarded"
+    );
+
+    t.write(format!("{}\n", init_unsupported(fwd["id"].clone())).as_bytes())
+        .await;
+    for (id, task) in tasks {
+        let resp = task.await.unwrap();
+        assert!(!resp.headers().contains_key(SESSION_HEADER));
+        expect(
+            &wire(resp).await,
+            StatusCode::BAD_REQUEST,
+            JSON_TYPE,
+            init_unsupported(id),
+        );
+    }
+    assert_eq!(
+        verdict_of(&t.b),
+        Verdict::Modern {
+            supported: vec!["2026-07-28".into()]
+        }
+    );
+    let w = post_wire(&t.b, &init_msg(4, "d")).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_initialize(4),
+    );
+    assert!(
+        nothing_more(&mut t).await,
+        "only the first initialize reached the child"
+    );
+    assert!(t.b.state().sessions.is_empty());
+    let r = t.b.handle(req(Method::GET, None, Some("any"), BOTH)).await;
+    assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(text_body(r).await, NO_SESSIONS_TEXT);
+    assert_eq!(versions(&t.events), [McpVersion::V1, McpVersion::V2]);
+    assert_eq!(
+        notes(&t.events),
+        [
+            "No answer from the server within 0.4 s; serving it as MCP v1 until it answers.",
+            "The server speaks MCP v2 (protocol 2026-07-28).",
+            r#"The client "d" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings."#,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_2025_request_left_running_when_a_silent_child_turns_v2_cannot_be_cancelled_and_still_gets_its_answer()
+ {
+    let (mut t, _first) = after_a_silent_probe(quick()).await;
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post(&init_msg(1, "a"), None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    // No reply within `init_hold`: the head goes out with a session.
+    let mut handshake = task.await.unwrap();
+    assert_eq!(handshake.status(), StatusCode::OK);
+    let sid = handshake.headers()[SESSION_HEADER]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mut call =
+        t.b.handle(post(&tool(7, "slow", json!({})), Some(&sid)))
+            .await;
+    assert_eq!(call.status(), StatusCode::OK);
+    let leftover = t.read().await;
+    assert_eq!(leftover["method"], "tools/call");
+
+    t.write(format!("{}\n", init_unsupported(fwd["id"].clone())).as_bytes())
+        .await;
+    assert_eq!(
+        next(handshake.body_mut()).await.unwrap(),
+        init_unsupported(1)
+    );
+    assert!(next(handshake.body_mut()).await.is_none());
+    assert_eq!(
+        verdict_of(&t.b),
+        Verdict::Modern {
+            supported: vec!["2026-07-28".into()]
+        }
+    );
+    assert!(t.b.state().sessions.is_empty());
+
+    // A 2026 cancel names no 2025 request; a 2025 one is refused.
+    let r = t.b.handle(post(&enveloped(cancel_note(7)), None)).await;
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    assert_eq!(text_body(r).await, "");
+    let w = wire(t.b.handle(post(&cancel_note(7), Some(&sid))).await).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_v1_request(None),
+    );
+    assert!(w.body.get("id").is_none(), "{w:?}");
+    assert!(nothing_more(&mut t).await, "no cancellation was written");
+    assert_eq!(t.b.pending_len(), 1);
+
+    // A server request goes out on the leftover stream; its answer is refused.
+    let ask = json!({"jsonrpc":"2.0","id":"s1","method":"sampling/createMessage","params":{}});
+    t.write(format!("{ask}\n").as_bytes()).await;
+    let asked = next(call.body_mut()).await.unwrap();
+    assert_eq!(asked["method"], "sampling/createMessage");
+    let answer = json!({"jsonrpc":"2.0","id":asked["id"],
+        "result":{"role":"assistant","content":{"type":"text","text":"x"},"model":"m"}});
+    let w = wire(t.b.handle(post(&answer, Some(&sid))).await).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        refused_v1_request(Some(asked["id"].clone())),
+    );
+    assert!(nothing_more(&mut t).await, "the answer was not written");
+
+    let reply = json!({"jsonrpc":"2.0","id":leftover["id"],
+        "result":{"content":[{"type":"text","text":"done"}]}});
+    t.write(format!("{reply}\n").as_bytes()).await;
+    let r = next(call.body_mut()).await.unwrap();
+    assert_eq!((r["id"].clone(), text(&r)), (json!(7), "done"));
+    assert!(next(call.body_mut()).await.is_none());
+    assert_eq!(t.b.pending_len(), 0);
 }
 
 #[tokio::test]
@@ -5104,6 +5263,30 @@ async fn set_to_v2_a_2025_only_child_answers_discovers_itself_and_is_noted_once(
         ]
     );
     assert_eq!(versions(&events), [McpVersion::V2]);
+}
+
+#[tokio::test]
+async fn an_enveloped_initialized_is_accepted_set_to_v2_and_refused_set_to_v1_or_on_a_silent_probe_and_never_written()
+ {
+    let note = modern_note("notifications/initialized");
+    let mut t = Scripted::raw(set_to(VersionChoice::V2));
+    let r = t.b.handle(post(&note, None)).await;
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    assert_eq!(text_body(r).await, "");
+    assert!(
+        nothing_more(&mut t).await,
+        "neither it nor a server/discover was written"
+    );
+
+    let mut t = Scripted::raw(set_to(VersionChoice::V1));
+    let w = post_wire(&t.b, &note).await;
+    expect_refused_legacy_notification(&w);
+    assert!(nothing_more(&mut t).await, "nothing reached the child");
+
+    let (mut t, _first) = silenced_child().await;
+    let w = post_wire(&t.b, &note).await;
+    expect_refused_legacy_notification(&w);
+    assert!(nothing_more(&mut t).await, "nothing reached the child");
 }
 
 #[tokio::test]
