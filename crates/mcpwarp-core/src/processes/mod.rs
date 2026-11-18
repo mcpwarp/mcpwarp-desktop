@@ -418,6 +418,7 @@ struct Inner {
     /// How each child is reached (`Proc::reach`), for the relay's routes.
     targets: watch::Sender<BTreeMap<String, Reach>>,
     procs: Mutex<HashMap<String, Proc>>,
+    /// Locked alone or under `procs`, never `procs` under it.
     stopping: Mutex<Vec<Stopping>>,
     next_gen: AtomicU64,
     shut_down: AtomicBool,
@@ -820,7 +821,7 @@ impl ProcessManager {
         let (ctl, ctl_rx) = mpsc::unbounded_channel();
         let (done_tx, done) = watch::channel(false);
         let generation = self.inner.next_gen.fetch_add(1, Ordering::SeqCst);
-        let old = {
+        {
             let mut procs = self.procs();
             // `shutdown` sets the flag before it drains under this lock:
             // either the flag is set here, or its drain takes this entry.
@@ -845,42 +846,47 @@ impl ProcessManager {
                 },
             );
             // Under the processes lock (always taken first), so an old
-            // supervisor's `set_reach` or `set_version` can't land after this.
+            // supervisor's `set_reach` or `set_version`, or a `stop` or
+            // `shutdown` clear, can't land after this.
             self.inner.targets.send_modify(|m| {
                 m.insert(name.to_owned(), reach);
             });
             self.inner
                 .versions
                 .send_if_modified(|m| m.remove(name).is_some());
-            old
-        };
-        self.inner.states.send_modify(|m| {
-            m.insert(name.to_owned(), ProcessState::Starting);
-        });
-        // A web server child on the fixed port its predecessor had starts
-        // once that one is gone, or it would find the old one listening.
-        // With no entry to replace (a pause or a remove just before), it
-        // is any stopping child on that port, whatever server it was.
-        if let Wire::Web(w) = &mut wire
-            && w.fixed
-        {
-            w.predecessor = match &old {
-                Some(o) => (matches!(o.spec.transport, Transport::Http { .. })
-                    && o.url.port() == Some(w.port))
-                .then(|| o.done.clone()),
-                None => self
-                    .inner
-                    .stopping
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .find(|s| s.web_port == Some(w.port) && !*s.done.borrow())
-                    .map(|s| s.done.clone()),
-            };
-        }
-        if let Some(old) = old {
-            // A config edit: the old child goes, a new one starts at once.
-            self.retire(old);
+            self.inner.states.send_modify(|m| {
+                m.insert(name.to_owned(), ProcessState::Starting);
+            });
+            // A web server child on the fixed port its predecessor had
+            // starts once that one is gone, or it would find the old one
+            // listening. Unless the entry it replaces was on that port, it
+            // is any stopping child there, whatever server it was. Under
+            // the processes lock, as every `retire` is, so none is missed.
+            if let Wire::Web(w) = &mut wire
+                && w.fixed
+            {
+                let port = w.port;
+                w.predecessor = old
+                    .as_ref()
+                    .filter(|o| {
+                        matches!(o.spec.transport, Transport::Http { .. })
+                            && o.url.port() == Some(port)
+                    })
+                    .map(|o| o.done.clone())
+                    .or_else(|| {
+                        self.inner
+                            .stopping
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .find(|s| s.web_port == Some(port) && !*s.done.borrow())
+                            .map(|s| s.done.clone())
+                    });
+            }
+            if let Some(old) = old {
+                // A config edit: the old child goes, a new one starts at once.
+                self.retire(old);
+            }
         }
         tokio::spawn(supervise(
             self.inner.clone(),
@@ -894,6 +900,8 @@ impl ProcessManager {
         Ok(url)
     }
 
+    /// Called under the processes lock that removed `p`, so an `ensure`
+    /// sees it either as an entry or as stopping.
     fn retire(&self, p: Proc) {
         let _ = p.ctl.send(Ctl::Stop);
         let mut stopping = self
@@ -916,7 +924,7 @@ impl ProcessManager {
     /// [`states`](Self::states) at once; the returned future resolves when
     /// the process has exited.
     pub fn stop(&self, name: &str) -> impl Future<Output = ()> + Send + 'static {
-        let removed = {
+        let done = {
             let mut procs = self.procs();
             let removed = procs.remove(name);
             self.inner
@@ -925,16 +933,15 @@ impl ProcessManager {
             self.inner
                 .versions
                 .send_if_modified(|m| m.remove(name).is_some());
-            removed
+            self.inner
+                .states
+                .send_if_modified(|m| m.remove(name).is_some());
+            removed.map(|p| {
+                let done = p.done.clone();
+                self.retire(p);
+                done
+            })
         };
-        let done = removed.map(|p| {
-            let done = p.done.clone();
-            self.retire(p);
-            done
-        });
-        self.inner
-            .states
-            .send_if_modified(|m| m.remove(name).is_some());
         async move {
             if let Some(mut d) = done {
                 let _ = d.wait_for(|v| *v).await;
@@ -962,9 +969,11 @@ impl ProcessManager {
     pub async fn shutdown(&self) {
         self.inner.shut_down.store(true, Ordering::SeqCst);
         self.cancel_tests();
-        let all: Vec<Proc> = {
+        {
             let mut procs = self.procs();
-            let all = procs.drain().map(|(_, p)| p).collect();
+            for (_, p) in procs.drain() {
+                self.retire(p);
+            }
             self.inner.targets.send_if_modified(|m| {
                 let had = !m.is_empty();
                 m.clear();
@@ -975,16 +984,12 @@ impl ProcessManager {
                 m.clear();
                 had
             });
-            all
-        };
-        for p in all {
-            self.retire(p);
+            self.inner.states.send_if_modified(|m| {
+                let had = !m.is_empty();
+                m.clear();
+                had
+            });
         }
-        self.inner.states.send_if_modified(|m| {
-            let had = !m.is_empty();
-            m.clear();
-            had
-        });
         let waits: Vec<watch::Receiver<bool>> = self
             .inner
             .stopping

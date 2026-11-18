@@ -868,6 +868,100 @@ async fn an_ensure_in_flight_at_shutdown_is_refused() {
     assert!(pm.states().is_empty());
 }
 
+/// A stopped server's child is an entry or a stopping record at every
+/// moment, and its state goes with its entry. With the stopping records
+/// held, `stop` blocks retiring the child: the processes lock is still
+/// held there and the state already cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_child_is_an_entry_or_stopping_throughout() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = manager(l.clone(), dir.path(), quick_web_policy());
+    pm.ensure("first", spec("srv")).await.unwrap();
+    assert!(running_now(&pm, "first").await);
+    let (outcome, stopping) = {
+        let held = pm.inner.stopping.lock().unwrap();
+        assert!(held.is_empty());
+        let stopping = {
+            let (pm, rt) = (pm.clone(), tokio::runtime::Handle::current());
+            std::thread::spawn(move || rt.block_on(pm.stop("first")))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let outcome = loop {
+            let entry = pm.inner.procs.try_lock().map(|p| p.contains_key("first"));
+            match entry {
+                Ok(false) => {
+                    break Err("first is in neither the entries nor the stopping records");
+                }
+                Err(std::sync::TryLockError::WouldBlock) if !pm.states().contains_key("first") => {
+                    break Ok(());
+                }
+                _ if Instant::now() >= deadline => {
+                    break Err("first's state was never cleared with its entry");
+                }
+                _ => std::thread::yield_now(),
+            }
+        };
+        (outcome, stopping)
+    };
+    stopping.join().unwrap();
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(l.live(), 0);
+    pm.shutdown().await;
+}
+
+/// The same for a config edit: the replaced child is the entry or a
+/// stopping record at every moment, and `Starting` lands with the new
+/// entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_child_is_an_entry_or_stopping_throughout() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = manager(l.clone(), dir.path(), quick_web_policy());
+    pm.ensure("first", spec("srv")).await.unwrap();
+    assert!(running_now(&pm, "first").await);
+    let old = generation(&pm, "first");
+    let (outcome, ensuring) = {
+        let held = pm.inner.stopping.lock().unwrap();
+        assert!(held.is_empty());
+        let ensuring = {
+            let (pm, rt) = (pm.clone(), tokio::runtime::Handle::current());
+            std::thread::spawn(move || rt.block_on(pm.ensure("first", spec("other"))))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let outcome = loop {
+            let entry = pm
+                .inner
+                .procs
+                .try_lock()
+                .map(|p| p.get("first").map(|p| p.generation));
+            match entry {
+                Ok(g) if g != Some(old) => {
+                    break Err(
+                        "the replaced child is in neither the entries nor the stopping records",
+                    );
+                }
+                Err(std::sync::TryLockError::WouldBlock)
+                    if matches!(state(&pm, "first"), Some(ProcessState::Starting)) =>
+                {
+                    break Ok(());
+                }
+                _ if Instant::now() >= deadline => {
+                    break Err("Starting never landed with the new entry");
+                }
+                _ => std::thread::yield_now(),
+            }
+        };
+        (outcome, ensuring)
+    };
+    let r = ensuring.join().unwrap();
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+    r.unwrap();
+    assert!(running_now(&pm, "first").await);
+    assert!(until(Duration::from_secs(5), || l.live() == 1).await);
+    pm.shutdown().await;
+}
+
 #[tokio::test]
 async fn env_values_come_from_the_secret_store_and_cwd_defaults() {
     let dir = tempfile::tempdir().unwrap();
@@ -2691,6 +2785,51 @@ async fn a_fixed_port_child_resumed_while_the_old_one_stops_waits_for_it() {
     stopping.await;
     assert_eq!(l.launches(), 2);
     assert_eq!(l.live(), 1);
+    pm.shutdown().await;
+}
+
+/// Another server edited onto a fixed port whose child is still stopping
+/// (its own old child was a stdio one, on no port): it waits for that
+/// port too.
+#[tokio::test]
+async fn a_server_edited_onto_a_port_still_stopping_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Mcp);
+    l.then([Act::SlowStop(Duration::from_millis(500))]);
+    let pm = manager(l.clone(), dir.path(), quick_web_policy());
+    let port = fixed_test_port().await;
+    pm.ensure("first", web_spec(Some(port), None))
+        .await
+        .unwrap();
+    assert!(running_now(&pm, "first").await);
+    pm.ensure("second", spec("srv")).await.unwrap();
+    assert!(running_now(&pm, "second").await);
+    let stopping = pm.stop("first");
+    let seen = record_states(&pm, "second");
+    pm.ensure("second", web_spec(Some(port), None))
+        .await
+        .unwrap();
+    assert!(
+        until(Duration::from_secs(10), || l.launches() == 3).await,
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    assert!(
+        running_now(&pm, "second").await,
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| matches!(s, ProcessState::Crashed { .. })),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    stopping.await;
+    assert!(until(Duration::from_secs(5), || l.live() == 1).await);
     pm.shutdown().await;
 }
 
