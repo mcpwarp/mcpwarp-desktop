@@ -286,8 +286,7 @@ elsewhere will differ.
 
 In the Q cases every child's first request is the bridge's own probe, so
 what a probe sees does not depend on who came first.
-`processes/package_test.rs` binds its own endpoint and child (`Endpoint::bind`,
-line 334).
+`processes/package_test.rs` binds its own endpoint and child (`Endpoint::bind`).
 
 ## Differences from the fakes
 

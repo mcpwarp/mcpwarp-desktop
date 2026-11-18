@@ -1380,7 +1380,7 @@ fn check(case: &Case) -> Vec<String> {
                 format!("versions {:?}", case.versions)
             });
         }
-        _ => {}
+        other => panic!("case {other} has no assertions"),
     }
     c.failed
 }

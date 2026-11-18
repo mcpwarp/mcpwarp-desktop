@@ -37,9 +37,9 @@ impl Verdict {
     }
 }
 
-/// The id of the bridge's own `server/discover`: the first id the bridge
-/// allocates, so no client request ever carries it.
-pub(super) const PROBE_ID: u64 = super::FIRST_ID + 1;
+/// The id of the bridge's own `server/discover`: the first bridge id, which
+/// the allocator never hands out, so no other bridge id is ever it.
+pub(super) const PROBE_ID: u64 = super::FIRST_ID;
 
 /// The bridge's own `server/discover` to this child process.
 #[derive(Clone, Debug, PartialEq)]

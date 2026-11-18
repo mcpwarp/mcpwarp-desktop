@@ -37,8 +37,8 @@ const META_INFO: &str = "io.modelcontextprotocol/clientInfo";
 const META_SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
 const STOPPED: &str = "The server stopped while handling this request.";
 const LISTEN_NEEDS_SSE: &str = "subscriptions/listen is answered only as an SSE stream; Accept must include text/event-stream.";
-/// Bridge ids start here (the probe's is the first, the next one handed out
-/// follows it), far above the small integers a child numbers its
+/// Bridge ids start here (the probe's is the first, the ones handed out
+/// follow it), far above the small integers a child numbers its
 /// own requests with, so a child's `notifications/cancelled` can be told
 /// from a bridge id by value. Fits an `i32` and a `u32`, which some SDKs
 /// (rmcp before 0.7) use for request ids, and leaves about 10^9 ids.
@@ -75,7 +75,7 @@ struct Shared {
     probe_tx: watch::Sender<Option<Verdict>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Owner {
     /// A stateless (2026-07-28) request, owned by itself (its bridge id), so
     /// no other client can claim it. `Anon(0)` is "no session yet".
@@ -169,8 +169,6 @@ struct State {
     init_gen: u64,
     initialized_sent: bool,
     probe: Probe,
-    /// [`BridgeConfig::probe_timeout`], for the era core.
-    probe_timeout: Duration,
     /// Clients (by `clientInfo` name, `None` for no name) already noted for
     /// each [`Noted`] kind of refusal.
     noted: HashSet<(Noted, Option<String>)>,
@@ -281,10 +279,10 @@ fn with_session(mut r: Response<Body>, sid: &str) -> Response<Body> {
 
 impl State {
     /// Runs one era event under the caller's lock.
-    fn era_step(&mut self, ev: EraEvent) -> Vec<EraEffect> {
+    fn era_step(&mut self, cfg: &BridgeConfig, ev: EraEvent) -> Vec<EraEffect> {
         let ctx = EraCtx {
             closed: self.closed,
-            probe_timeout: self.probe_timeout,
+            probe_timeout: cfg.probe_timeout,
             init_in_flight: matches!(self.init, Init::InFlight { .. }),
         };
         era::step(&mut self.probe, ev, &ctx)
@@ -293,8 +291,8 @@ impl State {
     /// The versions the process speaks, if the verdict is MCP v2 and 2025
     /// traffic (a POST, GET, DELETE or any other method, or an `initialize`
     /// after its wait) is therefore refused.
-    fn v2_supported(&mut self) -> Option<Vec<String>> {
-        self.era_step(EraEvent::Traffic2025)
+    fn v2_supported(&mut self, cfg: &BridgeConfig) -> Option<Vec<String>> {
+        self.era_step(cfg, EraEvent::Traffic2025)
             .into_iter()
             .find_map(|effect| match effect {
                 EraEffect::Refuse2025 { supported } => Some(supported),
@@ -687,7 +685,6 @@ impl Bridge {
                 init_gen: 0,
                 initialized_sent: false,
                 probe,
-                probe_timeout,
                 noted: HashSet::new(),
             }),
             writer,
@@ -798,7 +795,7 @@ impl Bridge {
             Method::GET => self.get(&req),
             Method::DELETE => self.delete(&req),
             _ => {
-                let allow = if self.state().v2_supported().is_some() {
+                let allow = if self.state().v2_supported(self.cfg()).is_some() {
                     "POST"
                 } else {
                     "GET, POST, DELETE"
@@ -846,7 +843,7 @@ impl Bridge {
         // ignored.
         let modern = has_meta_version(&msg);
         if !modern {
-            let supported = self.state().v2_supported();
+            let supported = self.state().v2_supported(self.cfg());
             if let Some(supported) = supported {
                 if matches!(kind, Kind::Invalid) {
                     return rpc_error(StatusCode::BAD_REQUEST, -32600, "Invalid Request");
@@ -1000,7 +997,11 @@ impl Bridge {
         };
         let mut rx = {
             let mut st = self.state();
-            match st.era_step(EraEvent::NeedVerdict).into_iter().next() {
+            match st
+                .era_step(self.cfg(), EraEvent::NeedVerdict)
+                .into_iter()
+                .next()
+            {
                 Some(EraEffect::Answer(verdict)) => return Ok(verdict),
                 Some(EraEffect::Wait) => self.shared.probe_tx.subscribe(),
                 _ => return Err(not_running()),
@@ -1022,7 +1023,7 @@ impl Bridge {
     }
 
     fn probe_timed_out(&self) {
-        let effects = self.state().era_step(EraEvent::ProbeDeadline);
+        let effects = self.state().era_step(self.cfg(), EraEvent::ProbeDeadline);
         self.after_era(effects);
     }
 
@@ -1174,13 +1175,14 @@ impl Bridge {
     }
 
     /// 200 with a session handed out before the child has replied; it goes
-    /// again if the reply is an error. `None` if the reply came meanwhile.
+    /// again if the reply is an error. `Err` gives the stream and guard back
+    /// when this handshake is no longer the one in flight: its reply came
+    /// meanwhile, or it stopped.
     fn commit_provisional(
         &self,
         handshake: &Handshake,
         stream: Stream,
         guard: DropGuard,
-        first: Option<Bytes>,
     ) -> Result<Response<Body>, (Stream, DropGuard)> {
         let mut st = self.state();
         if !matches!(st.init, Init::InFlight { .. }) || st.init_gen != handshake.generation {
@@ -1195,11 +1197,10 @@ impl Bridge {
             });
         }
         drop(st);
-        let mut body = self.sse_body(stream, guard);
-        if let Some(b) = first {
-            body = body.with_first(b);
-        }
-        Ok(with_session(sse_response(body), &sid))
+        Ok(with_session(
+            sse_response(self.sse_body(stream, guard)),
+            &sid,
+        ))
     }
 
     async fn initialize(&self, mut msg: Value, sse: bool) -> Response<Body> {
@@ -1229,7 +1230,7 @@ impl Bridge {
                     "The server is not running.",
                 );
             }
-            if let Some(supported) = st.v2_supported() {
+            if let Some(supported) = st.v2_supported(self.cfg()) {
                 drop(st);
                 return self.refuse_initialize(&msg, supported);
             }
@@ -1302,9 +1303,10 @@ impl Bridge {
         let left = init_deadline.saturating_duration_since(tokio::time::Instant::now());
         let mut held = hold(&mut stream, sse.then_some(left)).await;
         if matches!(held, Held::TimedOut) {
-            match self.commit_provisional(&handshake, stream, guard, None) {
+            match self.commit_provisional(&handshake, stream, guard) {
                 Ok(r) => return r,
-                // The reply came meanwhile and is queued.
+                // No longer in flight: the reply is queued, or the stream
+                // has ended.
                 Err((s, g)) => (stream, guard) = (s, g),
             }
             held = hold(&mut stream, None).await;
@@ -1322,14 +1324,6 @@ impl Bridge {
                 json_bytes_response(StatusCode::OK, b)
             };
             return with_session(r, &sid);
-        }
-        if reply.get("error").is_none() {
-            // Not a reply: nothing routes anything else to this stream, but
-            // if it happens the head must not go out without a session.
-            return match self.commit_provisional(&handshake, stream, guard, Some(b)) {
-                Ok(r) => r,
-                Err(_) => plain(StatusCode::SERVICE_UNAVAILABLE, STOPPED),
-            };
         }
         // Rejected, and the child's error goes out as it is.
         drop(guard);
@@ -1368,7 +1362,7 @@ impl Bridge {
             return;
         }
         self.stop_init(&mut st);
-        let effects = st.era_step(EraEvent::InitUnsent);
+        let effects = st.era_step(self.cfg(), EraEvent::InitUnsent);
         drop(st);
         self.after_era(effects);
     }
@@ -1490,9 +1484,6 @@ impl Bridge {
         let forward = {
             let mut st = self.state();
             match method(msg) {
-                // A 2026 child has no use for it, and it must not take the
-                // 2025 client's one-time turn.
-                "notifications/initialized" if has_meta_version(msg) => false,
                 "notifications/initialized" => {
                     let first = matches!(st.init, Init::Done(_)) && !st.initialized_sent;
                     if first {
@@ -1580,7 +1571,7 @@ impl Bridge {
 
     /// 405 for GET and DELETE on an MCP v2 process.
     fn no_sessions(&self) -> Option<Response<Body>> {
-        let supported = self.state().v2_supported()?;
+        let supported = self.state().v2_supported(self.cfg())?;
         let mut r = plain(
             StatusCode::METHOD_NOT_ALLOWED,
             &v2_no_sessions_text(&supported),
@@ -1720,7 +1711,7 @@ impl Bridge {
             return;
         };
         let mut st = self.state();
-        if let Some(effects) = take_probe_answer(&mut st, id, &msg) {
+        if let Some(effects) = take_probe_answer(&mut st, self.cfg(), id, &msg) {
             drop(st);
             self.after_era(effects);
             return;
@@ -1732,7 +1723,7 @@ impl Bridge {
         let mut effects = Vec::new();
         if p.discover {
             let verdict = era::classify(&msg);
-            effects = st.era_step(EraEvent::DiscoverReply { verdict });
+            effects = st.era_step(self.cfg(), EraEvent::DiscoverReply { verdict });
         }
         if p.init {
             let result = msg.get("result").cloned();
@@ -1754,7 +1745,7 @@ impl Bridge {
                 }
             }
             let ok = result.is_some();
-            effects = st.era_step(EraEvent::InitReply { error, ok });
+            effects = st.era_step(self.cfg(), EraEvent::InitReply { error, ok });
             if let Some(r) = result {
                 st.init = Init::Done(r);
             }
@@ -1920,9 +1911,14 @@ impl Bridge {
 
 /// Applies the child's answer to the bridge's own probe, if `id` is it.
 /// `Some(effects)`: it was; they are for [`Bridge::after_era`].
-fn take_probe_answer(st: &mut State, id: u64, msg: &Value) -> Option<Vec<EraEffect>> {
+fn take_probe_answer(
+    st: &mut State,
+    cfg: &BridgeConfig,
+    id: u64,
+    msg: &Value,
+) -> Option<Vec<EraEffect>> {
     let verdict = era::classify(msg);
-    let effects = st.era_step(EraEvent::Response { id, verdict });
+    let effects = st.era_step(cfg, EraEvent::Response { id, verdict });
     (!effects.contains(&EraEffect::NotAProbe)).then_some(effects)
 }
 

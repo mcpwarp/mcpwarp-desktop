@@ -1,4 +1,4 @@
-"""Python mcp 2.x Client (default mode="auto") against a URL. usage: py-client.py URL [mode]"""
+"""Python mcp 2.x Client, in the SDK client's default mode "auto", against a URL. usage: py-client.py URL"""
 import asyncio
 import json
 import sys
@@ -15,7 +15,6 @@ def log(**o):
 
 async def main():
     url = sys.argv[1]
-    mode = sys.argv[2] if len(sys.argv) > 2 else "auto"
     progress = []
 
     async def on_progress(p, total, message):
@@ -23,7 +22,7 @@ async def main():
         log(kind="progress", p=p, total=total)
 
     try:
-        async with Client(url, mode=mode) as c:
+        async with Client(url) as c:
             log(kind="connected")
             tools = await c.list_tools()
             log(kind="tools", names=[t.name for t in tools.tools])

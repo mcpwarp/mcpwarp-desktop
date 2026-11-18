@@ -13,7 +13,7 @@
 //! open listen: `"cancel"` sends `notifications/cancelled` for it, anything
 //! else the graceful result); the last three are callable but not listed, and
 //! `touch`, `unlisten` and the `listens` count in `stats` exist only in the
-//! eras that serve listens.
+//! `Modern` era, the one that serves listens.
 //! `notify` from a 2026 request goes only to open listens that asked for tool
 //! changes, tagged with their ids.
 //!
@@ -54,8 +54,7 @@ pub struct FakeConfig {
     /// that code, with "Server not initialized", for `server/discover` too.
     pub pre_init_code: Option<i32>,
     /// A slow start: nothing is answered until this long after the start.
-    /// What arrived meanwhile is then handled in order, except requests
-    /// the client cancelled in the meantime.
+    /// What arrived meanwhile is then handled in order.
     pub boot: Option<Duration>,
 }
 
@@ -203,20 +202,8 @@ impl FakeServer {
                     },
                 }
             }
-            let cancelled: Vec<Value> = backlog
-                .iter()
-                .filter(|m| m["method"] == "notifications/cancelled")
-                .map(|m| m["params"]["requestId"].clone())
-                .collect();
             for msg in backlog {
-                let is_request = msg.get("method").is_some() && msg.get("id").is_some();
-                if is_request && cancelled.contains(&msg["id"]) {
-                    // Read in arrival order like any other, then dropped.
-                    let method = msg["method"].as_str().unwrap_or("");
-                    record(&ctx, method, &msg);
-                } else {
-                    handle(&ctx, msg);
-                }
+                handle(&ctx, msg);
             }
         }
         let end = if early_eof {
@@ -324,8 +311,8 @@ where
     }
 }
 
-/// The eras that speak 2026-07-28: `resultType`, `subscriptions/listen`
-/// and the tools that go with it.
+/// The era that speaks 2026-07-28 ([`FakeEra::Modern`]): `resultType`,
+/// `subscriptions/listen` and the tools that go with it.
 fn is_modern(ctx: &Ctx) -> bool {
     ctx.cfg.era == FakeEra::Modern
 }

@@ -659,7 +659,7 @@ fn section_traffic() -> Vec<Entry> {
 }
 
 fn section_responses() -> Vec<Entry> {
-    let dual = modern_v(M27);
+    let several = modern_v(M27);
     vec![
         row(
             "probe_answered_modern",
@@ -671,8 +671,8 @@ fn section_responses() -> Vec<Entry> {
         row(
             "probe_answered_modern_with_several_versions",
             asking(),
-            resp(PROBE_ID, dual.clone()),
-            vec![publish(dual.clone()), v2(), said(dual)],
+            resp(PROBE_ID, several.clone()),
+            vec![publish(several.clone()), v2(), said(several)],
             modern(M27),
         ),
         row(

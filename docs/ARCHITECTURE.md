@@ -251,7 +251,8 @@ port/path, PHASE3.md §10; `mcp_version` who decides a direct server's MCP
 version, PHASE3.md §0; anything changed restarts the child once),
 `features` (`{dev_custom_command, runtimes}`),
 `runtimes_status` (bundled Node.js/uv: `{node, uv}` each `{present, version, path}`, plus `debug_build`),
-`server_probe_http(url)` (POST initialize to see if it speaks MCP),
+`server_probe_http(url)` (POST `server/discover`, then `initialize` for a
+server that is not recognisably 2026-07-28, to see if it speaks MCP),
 `server_discover_http(input)` (takes what the user typed; with no path, probes
 `/mcp` then `/` and returns `{url, result, tried}` for the first that speaks
 MCP, else for `/mcp`; a typed path is probed as is),

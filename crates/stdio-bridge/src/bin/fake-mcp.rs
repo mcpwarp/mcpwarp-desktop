@@ -5,7 +5,7 @@
 //! `--stdout-noise`, `--stderr-flood`, `--slow MS`, `--notify-every MS`,
 //! `--ignore-eof`, `--ignore-sigterm`, `--grandchild`, `--echo-client-info`,
 //! `--close-stdout` (closes stdout at once and keeps running),
-//! `--era legacy|legacy-silent|modern` (see `FakeEra`; default `legacy`).
+//! `--era modern` (see `FakeEra`; default `Legacy`).
 //! `--http` serves Streamable HTTP instead of stdio, like a package that
 //! is a web server: on `$PORT` (else any free port), at `--http-path P`
 //! (default `/mcp`); `--http-port N` listens on N whatever `$PORT` says.
@@ -90,8 +90,6 @@ fn main() {
             "--close-stdout" => close_stdout = true,
             "--era" => {
                 cfg.era = match args.next().as_deref() {
-                    Some("legacy") => FakeEra::Legacy,
-                    Some("legacy-silent") => FakeEra::LegacySilent,
                     Some("modern") => FakeEra::Modern,
                     other => {
                         eprintln!("fake-mcp: unknown --era {}", other.unwrap_or("(missing)"));

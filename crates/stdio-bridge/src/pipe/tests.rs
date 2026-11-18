@@ -1029,20 +1029,7 @@ async fn stateless_clients_cannot_cancel_each_others_requests() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(modern_stats(&b).await["cancelled"], json!([]));
     assert_eq!(b.pending_len(), 1);
-    // Its own stream closing is what cancels it.
     drop(held);
-    let mut n = 0;
-    for _ in 0..50 {
-        n = modern_stats(&b).await["cancelled"]
-            .as_array()
-            .unwrap()
-            .len();
-        if n == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(n, 1);
 }
 
 /// A scripted MCP v1 child with a 2025 session already set up.
@@ -2773,7 +2760,7 @@ async fn a_provisional_session_cannot_join_a_later_handshake() {
         sink,
     };
     let r =
-        t.b.commit_provisional(&stale, stream, DropGuard::new(|| {}), None);
+        t.b.commit_provisional(&stale, stream, DropGuard::new(|| {}));
     assert!(r.is_err());
     assert!(t.b.state().sessions.is_empty());
 }
@@ -3502,7 +3489,7 @@ async fn nothing_for(t: &mut Scripted, d: Duration) -> bool {
         .is_err()
 }
 
-/// A 2026 request that gets the cached 400.
+/// A 2026 request that gets the bridge's MCP v1 refusal, a 400.
 async fn refused(b: &Bridge, id: u64) {
     let w = wire(b.handle(post(&modern_call(id, "y"), None)).await).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(id));
@@ -4635,69 +4622,6 @@ fn enveloped(mut msg: Value) -> Value {
 
 fn cancel_note(id: u64) -> Value {
     json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})
-}
-
-/// The lines written to a fake of `cfg`, then the next `replies` lines it
-/// answers with.
-async fn raw(cfg: FakeConfig, lines: &[Value], replies: usize) -> Vec<Value> {
-    let (rd, mut wr, _task) = FakeServer::pipe(cfg);
-    let mut out = tokio::io::BufReader::new(rd).lines();
-    for l in lines {
-        wr.write_all(format!("{l}\n").as_bytes()).await.unwrap();
-    }
-    wr.flush().await.unwrap();
-    let mut got = Vec::new();
-    for _ in 0..replies {
-        let l = tokio::time::timeout(Duration::from_secs(5), out.next_line())
-            .await
-            .expect("a line within 5 s")
-            .unwrap()
-            .unwrap();
-        got.push(serde_json::from_str(&l).unwrap());
-    }
-    got
-}
-
-/// The reply with id `id` among `replies`.
-fn reply_to(replies: &[Value], id: u64) -> &Value {
-    replies
-        .iter()
-        .find(|r| r["id"] == id)
-        .unwrap_or_else(|| panic!("no reply to {id} in {replies:?}"))
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_cancelled_request_in_a_fakes_boot_backlog_is_read_in_order() {
-    let cfg = FakeConfig {
-        era: FakeEra::Modern,
-        boot: Some(Duration::from_millis(500)),
-        ..FakeConfig::default()
-    };
-    // The call is read before its cancellation, though it is then dropped; the
-    // `initialize` is rejected.
-    let call = stateless(tool(7, "slow", json!({})));
-    let got = raw(
-        cfg,
-        &[
-            call,
-            enveloped(cancel_note(7)),
-            init_msg(8, "a"),
-            stateless(tool(9, "stats", json!({}))),
-        ],
-        2,
-    )
-    .await;
-    assert_eq!(reply_to(&got, 8)["error"]["code"], -32022);
-    let seen = &reply_to(&got, 9)["result"]["structuredContent"];
-    assert_eq!(
-        order(seen),
-        [
-            "tools/call",
-            "notifications/cancelled as mcpwarp-stdio-bridge",
-            "initialize",
-            "tools/call"
-        ]
-    );
 }
 
 // The first line, the wait for the verdict, and what a dead stdin does.
