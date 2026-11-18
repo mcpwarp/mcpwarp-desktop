@@ -219,10 +219,7 @@ pub(crate) fn fake_web_server(
     (Bridge, tokio::task::JoinHandle<FakeEnd>),
     tokio::task::JoinHandle<()>,
 ) {
-    let (rd, wr, task) = FakeServer::pipe(FakeConfig {
-        tools: 3,
-        ..FakeConfig::default()
-    });
+    let (rd, wr, task) = FakeServer::pipe(FakeConfig::default());
     let bridge = Bridge::new(
         rd,
         wr,
@@ -1735,18 +1732,9 @@ async fn the_test_step_asks_which_program_when_unclear() {
     let mut spec = test_spec(&pkg);
     spec.command = Some("tool-b".into());
     assert!(matches!(
-        pm.test_package("t", spec.clone(), no_cancel()).await,
+        pm.test_package("t", spec, no_cancel()).await,
         PackageTestResult::Ok { .. }
     ));
-    // Add without a test: install only.
-    spec.install_only = true;
-    assert_eq!(
-        pm.test_package("t", spec, no_cancel()).await,
-        PackageTestResult::Installed {
-            package: "server-x".into(),
-            version: "1.0.0".into()
-        }
-    );
     assert_eq!(l.launches(), 1);
 }
 
@@ -2014,15 +2002,18 @@ async fn the_test_step_resolves_latest_from_the_registry() {
         registry: Some(crate::config::Registry::Pypi),
         package: "mcp-server-fetch".into(),
         version: Some("latest".into()),
-        install_only: true,
         ..TestSpec::default()
     };
+    let r = pm.test_package("t", spec.clone(), no_cancel()).await;
+    let PackageTestResult::Ok {
+        package, version, ..
+    } = r
+    else {
+        panic!("{r:?}")
+    };
     assert_eq!(
-        pm.test_package("t", spec.clone(), no_cancel()).await,
-        PackageTestResult::Installed {
-            package: "mcp-server-fetch".into(),
-            version: "2025.4.7".into()
-        }
+        (package.as_str(), version.as_str()),
+        ("mcp-server-fetch", "2025.4.7")
     );
     let missing = TestSpec {
         package: "nope".into(),
@@ -2987,7 +2978,6 @@ async fn probe_era_logged(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (rd, wr, task) = FakeServer::pipe(FakeConfig {
-        tools: 3,
         era,
         boot,
         ..FakeConfig::default()

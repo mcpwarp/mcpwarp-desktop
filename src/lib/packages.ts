@@ -463,8 +463,6 @@ export function verdict(r: PackageTestResult, registry: Registry): Verdict {
   switch (r.result) {
     case "ok":
       return { ok: true, line: `Works: ${r.tool_count} ${r.tool_count === 1 ? "tool" : "tools"}` };
-    case "installed":
-      return { ok: true, line: "Installed" };
     case "choose_command":
       return { ok: false, line: "This package has more than one program.", detail: "Pick one under More options, then test again." };
     case "not_found":

@@ -1000,7 +1000,6 @@ Like the HTTP probe, but it installs and runs:
 | `tools/list` | 30 s |
 
 Results: `ok{package, version, server_info, tool_count, tool_names[..20]}`,
-`installed{package, version}` (`install_only`; the form does not use it),
 `choose_command{package, version, options}`, `not_found{detail}` (no such
 package or version), `install_failed{detail, log_tail}`,
 `exited{exit, log_tail}` (the most common: a missing API key makes the
@@ -1134,11 +1133,10 @@ type LogLine = { seq; name; ts; line; source: "app" | "stderr" | "stdout" };
   client held by `ProcessManager` (`lookup`, `suggest`), so typing reuses
   its connections.
 - `package_test(test_id, spec)` → `PackageTestResult` (§4), resolves when the
-  test ends. `spec` is the `server_add` package shape plus `install_only?`
-  (install, don't start; kept, though the form now always tests). `test_id` is a UUID minted by
-  the UI so it can cancel and match progress events. One test at a time; a
-  new one cancels the old. The test is registered before any check runs,
-  so a cancel sent meanwhile isn't lost.
+  test ends. `spec` is the `server_add` package shape. `test_id` is a UUID
+  minted by the UI so it can cancel and match progress events. One test at
+  a time; a new one cancels the old. The test is registered before any
+  check runs, so a cancel sent meanwhile isn't lost.
 - `package_test_cancel(test_id)`: kills the install or child; the result
   comes back `cancelled`. An id that isn't the running test is remembered
   (the last 16), since the cancel can overtake its `package_test`: a test
@@ -1370,7 +1368,7 @@ No network in any default test. Everything binds `127.0.0.1:0`.
 
 | Layer | How |
 |---|---|
-| Fake server | `stdio_bridge::testing::FakeServer` (feature `test-util`, as ws-mixer does): an in-process MCP server over any `AsyncRead/AsyncWrite`. The same code ships as bin `fake-mcp` (`src/bin/fake-mcp.rs`), reached from `crates/stdio-bridge/tests/*` via `env!("CARGO_BIN_EXE_fake-mcp")`. Pure Rust, all three OSes. Flags: `--tools N`, `--crash-after N`, `--exit-on-start CODE`, `--stdout-noise`, `--stderr-flood`, `--slow MS`, `--notify-every MS`, `--ignore-eof`, `--ignore-sigterm`, `--grandchild` (spawns a sleeper to test tree kill), `--echo-client-info`, `--close-stdout`, `--era modern` (a 2026-07-28 server; without it, 2025), `--http` / `--http-path` / `--http-port` (a web server package, §10); nothing lives past 60 s. Large results, server→client requests, progress, logging and dying mid-request are tools (`huge`, `sample`, `ping_client`, `progress`, `log`, `notify`, `exit`), not flags. The bin includes the same file via `#[path]`. |
+| Fake server | `stdio_bridge::testing::FakeServer` (feature `test-util`, as ws-mixer does): an in-process MCP server over any `AsyncRead/AsyncWrite`. The same code ships as bin `fake-mcp` (`src/bin/fake-mcp.rs`), reached from `crates/stdio-bridge/tests/*` via `env!("CARGO_BIN_EXE_fake-mcp")`. Pure Rust, all three OSes. Flags: `--exit-on-start CODE`, `--stdout-noise`, `--stderr-flood`, `--ignore-eof`, `--ignore-sigterm`, `--grandchild` (spawns a sleeper to test tree kill), `--close-stdout`, `--era modern` (a 2026-07-28 server; without it, 2025), `--http` (a web server package, §10); nothing lives past 60 s. Server→client requests, progress, logging and dying mid-request are tools (`sample`, `ping_client`, `progress`, `log`, `notify`, `exit`), not flags. The bin includes the same file via `#[path]`. |
 | Bridge, pipe layer (unit, in-process duplex) | id rewriting under concurrent sessions with clashing ids; initialize caching; 404/400 rules; 2026 stateless passthrough; progress token mapping; routing server→client requests; cancellation both ways; budgets (slow GET consumer dropped, others unaffected); oversize line; stdout noise; batch rejection; Host/token checks; SSE vs JSON by `Accept`. |
 | Bridge, process layer (integration, `fake-mcp`) | graceful stop order and timings (`--ignore-eof`, `--ignore-sigterm`); grandchild killed with the group/job; in-flight requests get the error on child death; stderr rate limit; exit code/signal reporting. |
 | Supervisor (core, unit) | `trait Launcher` with a scripted fake child; `tokio::time::pause()` for backoff; crash-loop cap; reset after 60 s uptime; spawn error = no retry; install backoff; pause/resume/remove stop and start; `ensure` with the same spec is a no-op; shutdown is bounded. |
@@ -1775,8 +1773,8 @@ on `PORT`; `Act::Web{path, port}` serves elsewhere and announces it;
 stdio launch `Act::Web` only says it listens and never answers, which is
 how `looks_like_http` is produced), built on
 `stdio_bridge::testing::serve_http` (any handler on a plain loopback
-port; a `Bridge` over `FakeServer::pipe` behind it). `fake-mcp` gains
-`--http` (on `$PORT`, else any), `--http-path P` and `--http-port N`
-(ignores `PORT`), and prints `fake-mcp listening on http://127.0.0.1:<port><path>`.
+port; a `Bridge` over `FakeServer::pipe` behind it). `fake-mcp --http`
+serves `/mcp` on `$PORT` (else any free port) and prints
+`fake-mcp listening on http://127.0.0.1:<port>/mcp`.
 The gated network test (`tests/packages.rs`) has no HTTP-mode package: no
 small, reliable public one was found to pin.

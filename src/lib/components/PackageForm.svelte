@@ -423,7 +423,7 @@
     revealMiss = true;
   }
 
-  function spec(pinned?: string, how: Transport = transport): Omit<PackageInput, "install_only" | "port_hint"> {
+  function spec(pinned?: string, how: Transport = transport): Omit<PackageInput, "port_hint"> {
     return {
       registry,
       package: found?.package ?? pkg,

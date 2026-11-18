@@ -81,9 +81,6 @@ pub struct PackageInput {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub cwd: Option<String>,
-    /// `package_test` only: install, don't start (Add without a test).
-    #[serde(default)]
-    pub install_only: bool,
     /// Stdio (the default) or a web server on a port (docs/PHASE3.md §10).
     #[serde(default)]
     pub transport: Transport,
@@ -200,7 +197,6 @@ impl PackageInput {
             env: env_values(self.env)?,
             cwd: working_folder(self.cwd.as_deref())?,
             args: self.args,
-            install_only: self.install_only,
             transport: checked_transport(self.transport)?,
             port_hint: self.port_hint.filter(|p| *p != 0),
         })
@@ -575,10 +571,9 @@ pub async fn package_suggest(
     Ok(state.processes().suggest(registry, &text).await)
 }
 
-/// Installs (or reuses) the package and, unless `install_only`, starts it
-/// once and lists its tools. `test_id` is minted by the UI; progress comes
-/// as `package:progress` with it. One test at a time: a new one cancels
-/// the one running.
+/// Installs (or reuses) the package, starts it once and lists its tools.
+/// `test_id` is minted by the UI; progress comes as `package:progress`
+/// with it. One test at a time: a new one cancels the one running.
 #[tauri::command]
 pub async fn package_test(
     state: State<'_, AppState>,
@@ -1201,11 +1196,10 @@ mod tests {
         .unwrap();
         assert!(spec.into_test_spec().unwrap_err().contains("A-B"));
         let spec: PackageInput = serde_json::from_value(serde_json::json!({
-            "registry": "pypi", "package": "mcp-server-fetch", "version": " ", "install_only": true
+            "registry": "pypi", "package": "mcp-server-fetch", "version": " "
         }))
         .unwrap();
-        let s = spec.into_test_spec().unwrap();
-        assert_eq!((s.version, s.install_only), (None, true));
+        assert_eq!(spec.into_test_spec().unwrap().version, None);
     }
 
     #[test]

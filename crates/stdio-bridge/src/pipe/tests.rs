@@ -1267,7 +1267,7 @@ async fn matrix_2025_client_on_2025_child_works() {
     )
     .await;
     assert_eq!(r["id"], 2);
-    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 9);
     assert!(r["result"].get("resultType").is_none());
 }
 
@@ -1338,7 +1338,7 @@ async fn matrix_2026_client_on_2026_child_works() {
     let r = modern_list(&b, 2).await;
     assert_eq!(r["result"]["resultType"], "complete");
     assert_eq!(r["result"]["ttlMs"], 0);
-    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 9);
     let r = last(
         b.handle(post(
             &stateless(tool(3, "echo", json!({"text":"hi"}))),
@@ -2035,7 +2035,7 @@ async fn a_dual_era_client_falls_back_to_initialize_on_a_legacy_child() {
                 .await,
         )
         .await;
-        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 9);
     }
 }
 

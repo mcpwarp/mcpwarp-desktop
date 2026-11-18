@@ -121,8 +121,6 @@ export interface PackageInput {
   cwd?: string;
   /** Left out: stdio. */
   transport?: Transport;
-  /** `package_test` only: install, don't start. */
-  install_only?: boolean;
   /** `package_test` only: a port the last test saw it announce. */
   port_hint?: number;
 }
@@ -138,7 +136,7 @@ export type TargetInput =
       cwd?: string;
       transport?: Transport;
     }
-  | ({ type: "package" } & Omit<PackageInput, "install_only" | "port_hint">);
+  | ({ type: "package" } & Omit<PackageInput, "port_hint">);
 
 /** What `package_lookup` read from the input (mirrors `src/lib/packages.ts`). */
 export interface ParsedInput {
@@ -188,7 +186,6 @@ export type PackageTestResult =
       /** How it ran, to save with it (a web server's path; its port only if fixed). */
       transport: Transport;
     }
-  | { result: "installed"; package: string; version: string }
   | { result: "choose_command"; package: string; version: string; options: string[] }
   | { result: "not_found"; detail: string }
   | { result: "install_failed"; detail: string; log_tail: string[] }

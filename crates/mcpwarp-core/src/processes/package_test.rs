@@ -22,7 +22,7 @@ use super::{Exit, NO_PROGRAM, ProcessManager, spawn_error};
 use crate::config::{Registry, Transport, exact_version, valid_package_name};
 use crate::probe::{self, McpServerInfo, ToolsError, ToolsPhase, ToolsTimeouts};
 
-/// What the form tests (or installs, with `install_only`).
+/// What the form tests.
 #[derive(Clone, Debug, Default)]
 pub struct TestSpec {
     pub registry: Option<Registry>,
@@ -34,8 +34,6 @@ pub struct TestSpec {
     /// Values typed in the form; nothing is saved yet.
     pub env: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
-    /// Install only (Add without a test): stop before starting it.
-    pub install_only: bool,
     pub transport: Transport,
     /// Web server mode: a port an earlier test saw it announce, also
     /// watched while waiting for it to listen (it still gets `PORT`).
@@ -66,11 +64,6 @@ pub enum PackageTestResult {
         /// answered at, and the port only if it's fixed (set by the user,
         /// or the program ignores `PORT`).
         transport: Transport,
-    },
-    /// `install_only`: installed, not started.
-    Installed {
-        package: String,
-        version: String,
     },
     /// More than one program and none named like the package.
     ChooseCommand {
@@ -323,9 +316,6 @@ impl ProcessManager {
                 };
             }
         };
-        if spec.install_only {
-            return PackageTestResult::Installed { package, version };
-        }
 
         emit(ProgressPhase::Starting, None);
         let no_port = |e: std::io::Error| PackageTestResult::InstallFailed {

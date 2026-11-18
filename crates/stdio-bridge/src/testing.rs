@@ -3,7 +3,7 @@
 //! newline-delimited JSON-RPC like a real stdio server.
 //!
 //! Tools: `echo {text}`, `slow {ms}` (cancellable), `progress {steps}`,
-//! `sample` (asks the client for `sampling/createMessage`), `huge {bytes}`,
+//! `sample` (asks the client for `sampling/createMessage`),
 //! `notify` (sends `notifications/tools/list_changed`), `log {text}`,
 //! `ping_client` (pings the client), `stats` (what the server has seen),
 //! `exit {code}` (dies mid-request; the bridge must answer for it),
@@ -33,19 +33,8 @@ use tokio::task::AbortHandle;
 
 #[derive(Clone, Debug, Default)]
 pub struct FakeConfig {
-    /// `tools/list` length; the named tools come first.
-    pub tools: usize,
-    /// Exit (end the session) after this many requests.
-    pub crash_after: Option<usize>,
     /// Print a banner on stdout before anything else (a common bug).
     pub stdout_noise: bool,
-    /// Default delay of `slow`.
-    pub slow_ms: u64,
-    /// Send `notifications/tools/list_changed` this often.
-    pub notify_every: Option<Duration>,
-    /// Put the client's `clientInfo` in the `initialize` result's
-    /// `serverInfo.title`.
-    pub echo_client_info: bool,
     /// Which protocol era the server speaks.
     pub era: FakeEra,
     /// Error code a `Legacy` era answers requests before `initialize` with
@@ -74,8 +63,8 @@ pub enum FakeEra {
     /// when the client's `protocolVersion` is a string, `requested`). Serves
     /// `subscriptions/listen` (acknowledging only `toolsListChanged` and
     /// `resourceSubscriptions`) and ends a listen on `notifications/cancelled`.
-    /// The `sample` and `ping_client` tools and `notify_every` still behave as
-    /// in 2025, which a 2026 server must not do.
+    /// The `sample` and `ping_client` tools still behave as in 2025, which a
+    /// 2026 server must not do.
     Modern,
 }
 
@@ -90,7 +79,7 @@ const META_SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
 pub enum FakeEnd {
     /// Stdin closed.
     Eof,
-    /// The `exit` tool or `crash_after` asked for this exit code.
+    /// The `exit` tool asked for this exit code.
     Exit(i32),
 }
 
@@ -127,12 +116,11 @@ struct Ctx {
     cfg: FakeConfig,
 }
 
-const NAMED: [&str; 10] = [
+const NAMED: [&str; 9] = [
     "echo",
     "slow",
     "progress",
     "sample",
-    "huge",
     "notify",
     "log",
     "ping_client",
@@ -174,17 +162,6 @@ impl FakeServer {
             }
             let _ = wr.shutdown().await;
         });
-        let ticker = cfg.notify_every.map(|every| {
-            let c = ctx.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(every).await;
-                    let _ = c
-                        .out
-                        .send(json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}));
-                }
-            })
-        });
         let mut lines = BufReader::new(rd).lines();
         let mut early_eof = false;
         if let Some(boot) = cfg.boot {
@@ -223,9 +200,6 @@ impl FakeServer {
                 }
             }
         };
-        if let Some(t) = ticker {
-            t.abort();
-        }
         for (_, h) in ctx.calls.lock().unwrap().drain() {
             h.abort();
         }
@@ -448,11 +422,6 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
         if method == "server/discover" {
             seen.discover += 1;
         }
-        if ctx.cfg.crash_after.is_some_and(|n| seen.requests > n) {
-            drop(seen);
-            die(ctx, 1);
-            return;
-        }
     }
     if refused_by_era(ctx, &id, &method, &msg) {
         return;
@@ -463,10 +432,6 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
             seen.initialize += 1;
             seen.legacy_ready = true;
             seen.client_info = msg["params"]["clientInfo"].clone();
-            let mut info = json!({"name":"fake-mcp","version":"1.0.0"});
-            if ctx.cfg.echo_client_info {
-                info["title"] = json!(seen.client_info.to_string());
-            }
             let version = msg["params"]["protocolVersion"]
                 .as_str()
                 .unwrap_or("2025-06-18")
@@ -477,7 +442,7 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
                 &id,
                 json!({"protocolVersion":version,
                        "capabilities":{"tools":{"listChanged":true},"logging":{}},
-                       "serverInfo":info}),
+                       "serverInfo":{"name":"fake-mcp","version":"1.0.0"}}),
             );
         }
         "ping" => reply(ctx, &id, json!({})),
@@ -528,15 +493,9 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
                 "params":{"_meta":{META_SUBSCRIPTION:id},"notifications":agreed}}));
         }
         "tools/list" => {
-            let n = ctx.cfg.tools.max(NAMED.len());
-            let tools: Vec<Value> = (0..n)
-                .map(|i| {
-                    let name = NAMED
-                        .get(i)
-                        .map(|s| (*s).to_owned())
-                        .unwrap_or_else(|| format!("tool_{i}"));
-                    json!({"name":name,"inputSchema":{"type":"object"}})
-                })
+            let tools: Vec<Value> = NAMED
+                .iter()
+                .map(|name| json!({"name":name,"inputSchema":{"type":"object"}}))
                 .collect();
             let mut result = json!({ "tools": tools });
             if is_modern(ctx) {
@@ -595,7 +554,7 @@ async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
     match msg["params"]["name"].as_str().unwrap_or("") {
         "echo" => reply(ctx, id, text(args["text"].as_str().unwrap_or(""))),
         "slow" => {
-            let ms = args["ms"].as_u64().unwrap_or(ctx.cfg.slow_ms);
+            let ms = args["ms"].as_u64().unwrap_or(0);
             tokio::time::sleep(Duration::from_millis(ms)).await;
             reply(ctx, id, text(format!("slept {ms}")));
         }
@@ -629,10 +588,6 @@ async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
         "ping_client" => {
             let r = ask(ctx, "ping", json!({})).await;
             reply(ctx, id, text(r.to_string()));
-        }
-        "huge" => {
-            let n = args["bytes"].as_u64().unwrap_or(1024) as usize;
-            reply(ctx, id, text("x".repeat(n)));
         }
         "notify" => {
             if is_modern(ctx) {
