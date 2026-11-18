@@ -24,6 +24,9 @@ pub(crate) enum Act {
     },
     /// A web server that accepts connections on `PORT` and never answers.
     Hang,
+    /// Launched as a web server, [`Act::Mcp`] that takes this long to stop,
+    /// listening meanwhile, as a real graceful stop can.
+    SlowStop(Duration),
     /// A plain web page on `PORT`: 200 HTML at `/`, no MCP anywhere.
     Html,
     /// The spawn fails.
@@ -135,7 +138,7 @@ impl RunningChild for FakeChild {
                     tokio::time::sleep_until(self.started + d).await;
                     code
                 }
-                Act::Mcp | Act::Web { .. } if self.mcp.is_some() => {
+                Act::Mcp | Act::Web { .. } | Act::SlowStop(_) if self.mcp.is_some() => {
                     let (bridge, task) = self.mcp.as_mut().expect("an mcp child");
                     let end = task.await.unwrap_or(FakeEnd::Eof);
                     bridge.close();
@@ -148,6 +151,7 @@ impl RunningChild for FakeChild {
                 | Act::Web { .. }
                 | Act::Hang
                 | Act::Html
+                | Act::SlowStop(_)
                 | Act::Forever
                 | Act::Fail(_) => std::future::pending().await,
             };
@@ -159,6 +163,9 @@ impl RunningChild for FakeChild {
 
     fn stop(mut self: Box<Self>) -> BoxFuture<'static, stdio_bridge::Exit> {
         Box::pin(async move {
+            if let Act::SlowStop(d) = self.act {
+                tokio::time::sleep(d).await;
+            }
             if let Some((bridge, task)) = self.mcp.take() {
                 bridge.close_input();
                 let _ = task.await;
@@ -263,7 +270,7 @@ impl Launcher for FakeLauncher {
                 }));
                 Ok(self.child(act, None, None, Some(theirs)))
             }
-            Act::Exit(..) | Act::Forever | Act::Hang | Act::Html => {
+            Act::Exit(..) | Act::Forever | Act::Hang | Act::Html | Act::SlowStop(_) => {
                 Ok(self.child(act, None, None, None))
             }
         }
@@ -279,7 +286,7 @@ impl Launcher for FakeLauncher {
         let (path, own) = match &act {
             Act::Fail(kind) => return Err(io::Error::from(*kind)),
             Act::Exit(..) | Act::Forever => return Ok(self.child(act, None, None, None)),
-            Act::Mcp => ("/mcp", None),
+            Act::Mcp | Act::SlowStop(_) => ("/mcp", None),
             Act::Web { path, port } => (*path, *port),
             Act::Hang | Act::Html => ("/", None),
         };
@@ -813,6 +820,52 @@ async fn stop_and_shutdown_leave_no_child() {
         pm.ensure("a", spec("srv")).await,
         Err(ProcessError::ShuttingDown)
     ));
+}
+
+/// Quit drains while an `ensure` is past its first shutting-down check and
+/// blocked on the processes lock the test holds (its clearing `tested`
+/// marks it past the check); `shutdown` sets its flag before the lock is
+/// released. The `ensure` is refused and leaves no entry behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ensure_in_flight_at_shutdown_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = package_manager(
+        FakeLauncher::new(Act::Forever),
+        dir.path(),
+        Arc::new(FakeRunner::new()),
+        RestartPolicy::default(),
+    );
+    let pkg = npm("server-x", "1.0.0");
+    *pm.inner.tested.lock().unwrap() = Some(pkg.key());
+    let rt = tokio::runtime::Handle::current();
+    let held = pm.procs();
+    let ensuring = {
+        let (pm, rt) = (pm.clone(), rt.clone());
+        let spec = package_spec(&pkg, &[]);
+        std::thread::spawn(move || rt.block_on(pm.ensure("late", spec)))
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pm.inner.tested.lock().unwrap().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "ensure never got past its first check"
+        );
+        std::thread::yield_now();
+    }
+    let quitting = {
+        let pm = pm.clone();
+        std::thread::spawn(move || rt.block_on(pm.shutdown()))
+    };
+    while !pm.inner.shut_down.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "shutdown never set its flag");
+        std::thread::yield_now();
+    }
+    drop(held);
+    quitting.join().unwrap();
+    let r = ensuring.join().unwrap();
+    assert!(matches!(r, Err(ProcessError::ShuttingDown)), "{r:?}");
+    assert!(pm.procs().is_empty());
+    assert!(pm.states().is_empty());
 }
 
 #[tokio::test]
@@ -2598,6 +2651,45 @@ async fn a_replaced_fixed_port_child_waits_for_its_predecessor() {
         "{:?}",
         seen.lock().unwrap()
     );
+    assert_eq!(l.live(), 1);
+    pm.shutdown().await;
+}
+
+/// A fixed-port server paused and resumed (or removed and added again)
+/// while its old child is still stopping: the new child waits for the
+/// port, rather than taking the old one for another program.
+#[tokio::test]
+async fn a_fixed_port_child_resumed_while_the_old_one_stops_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Mcp);
+    l.then([Act::SlowStop(Duration::from_millis(500))]);
+    let pm = manager(l.clone(), dir.path(), quick_web_policy());
+    let port = fixed_test_port().await;
+    pm.ensure("fixed", web_spec(Some(port), None))
+        .await
+        .unwrap();
+    assert!(running_now(&pm, "fixed").await);
+    let stopping = pm.stop("fixed");
+    let seen = record_states(&pm, "fixed");
+    pm.ensure("fixed", web_spec(Some(port), None))
+        .await
+        .unwrap();
+    assert!(
+        running_now(&pm, "fixed").await,
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| matches!(s, ProcessState::Crashed { .. })),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    stopping.await;
+    assert_eq!(l.launches(), 2);
     assert_eq!(l.live(), 1);
     pm.shutdown().await;
 }

@@ -381,6 +381,9 @@ struct Proc {
 /// A supervisor told to stop that may still be stopping its child, and
 /// the install its child runs from (kept until it is done).
 struct Stopping {
+    /// A web server child's port, which a successor on the same fixed
+    /// port waits for.
+    web_port: Option<u16>,
     install: Option<String>,
     done: watch::Receiver<bool>,
 }
@@ -819,6 +822,11 @@ impl ProcessManager {
         let generation = self.inner.next_gen.fetch_add(1, Ordering::SeqCst);
         let old = {
             let mut procs = self.procs();
+            // `shutdown` sets the flag before it drains under this lock:
+            // either the flag is set here, or its drain takes this entry.
+            if self.inner.shut_down.load(Ordering::SeqCst) {
+                return Err(ProcessError::ShuttingDown);
+            }
             // Another `ensure` for the same spec may have won while we bound.
             if let Some(p) = procs.get(name)
                 && p.spec == spec
@@ -851,12 +859,24 @@ impl ProcessManager {
         });
         // A web server child on the fixed port its predecessor had starts
         // once that one is gone, or it would find the old one listening.
-        if let (Wire::Web(w), Some(o)) = (&mut wire, &old)
-            && matches!(o.spec.transport, Transport::Http { .. })
+        // With no entry to replace (a pause or a remove just before), it
+        // is any stopping child on that port, whatever server it was.
+        if let Wire::Web(w) = &mut wire
             && w.fixed
-            && o.url.port() == Some(w.port)
         {
-            w.predecessor = Some(o.done.clone());
+            w.predecessor = match &old {
+                Some(o) => (matches!(o.spec.transport, Transport::Http { .. })
+                    && o.url.port() == Some(w.port))
+                .then(|| o.done.clone()),
+                None => self
+                    .inner
+                    .stopping
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|s| s.web_port == Some(w.port) && !*s.done.borrow())
+                    .map(|s| s.done.clone()),
+            };
         }
         if let Some(old) = old {
             // A config edit: the old child goes, a new one starts at once.
@@ -883,6 +903,10 @@ impl ProcessManager {
             .unwrap_or_else(|e| e.into_inner());
         stopping.retain(|s| !*s.done.borrow());
         stopping.push(Stopping {
+            web_port: match p.spec.transport {
+                Transport::Http { .. } => p.url.port(),
+                Transport::Stdio => None,
+            },
             install: p.spec.package.as_ref().map(|r| r.pkg.key()),
             done: p.done,
         });
@@ -1026,15 +1050,11 @@ impl Inner {
                 .any(|s| !*s.done.borrow() && s.install.as_deref() == Some(key))
     }
 
-    /// Publishes `state` unless this supervisor was replaced or stopped.
+    /// Publishes `state` unless this supervisor was replaced or stopped;
+    /// under the processes lock, as in [`set_reach`](Self::set_reach).
     fn set(&self, name: &str, generation: u64, state: ProcessState) {
-        let current = self
-            .procs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .is_some_and(|p| p.generation == generation);
-        if current {
+        let procs = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+        if procs.get(name).is_some_and(|p| p.generation == generation) {
             self.states.send_if_modified(|m| {
                 if m.get(name) == Some(&state) {
                     return false;
