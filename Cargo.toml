@@ -42,6 +42,10 @@ url = { version = "2", features = ["serde"] }
 tempfile = "3"
 wiremock = "0.6"
 
+# macOS keeps unpacked debug .o files per build hash and cargo never GCs them; dependency debug info is most of it.
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 codegen-units = 1
 lto = true
