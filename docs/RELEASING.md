@@ -12,8 +12,9 @@ someone presses Publish on the draft.
 
 **No macOS x86_64 build yet** (docs/PHASE3.md §9, decision 4): Intel Macs
 are left out until users ask, and there is no universal build. Adding one
-is a matrix row (`x86_64-apple-darwin`, `macos-latest`) plus a `darwin-x64`
-stage in `scripts/runtimes.mjs`, the lock and `tauri.macos.conf.json`.
+is a matrix row (`x86_64-apple-darwin`, `macos-latest`; the rows are in the
+`prepare` job's "Build matrix" step) plus a `darwin-x64` stage in
+`scripts/runtimes.mjs`, the lock and `tauri.macos.conf.json`.
 
 **Linux glibc floor: 2.35.** The app binary links against the glibc of the
 runner that builds it (`ubuntu-22.04`), so the floor moves with that image:
@@ -33,15 +34,47 @@ retires 22.04 the floor goes up with whatever replaces it.
 4. Go through the checklist below, then publish the draft.
 
 A manual run (**Actions → release → Run workflow**) builds all three from
-any branch, always unsigned, and keeps the installers as workflow artifacts
-on the run page; it never creates or touches a release. Use it to try the
-pipeline without a tag.
+any branch, unsigned, and keeps the installers as workflow artifacts on the
+run page; it never creates or touches a release. Use it to try the
+pipeline without a tag. With **signed** ticked it is a signed dry run
+instead (below).
 
 Each build runs `pnpm runtimes --target <triple>` first (downloads Node and
 uv and checks them against `scripts/runtimes.lock.json`; a checksum
 mismatch fails the build), then `tauri build`, whose `beforeBuildCommand`
 runs `pnpm runtimes && pnpm build` again (a no-op on a staged tree, except
 re-signing on macOS).
+
+### Signed dry run
+
+A manual run with **signed** ticked builds macOS arm64 alone, in the
+`release` environment, signed, notarized and stapled exactly as on a tag
+(app and DMG), but without a release: the draft step and the release asset
+swap are skipped, and the DMG is kept as the workflow artifact
+`signed-dmg` for 3 days. Use it to get notarization working without
+burning version tags. Unlike a tag run it fails, instead of building
+unsigned, when the signing secrets or a complete notarization set don't
+reach the job, and it keeps the DMG only once notarized. Run it from
+`main`, after adding the branch rule `main` to the environment (see
+Secrets):
+
+```sh
+gh workflow run release.yml --ref main -f signed=true
+gh run list -w release.yml -L 1 --json databaseId -q '.[0].databaseId'   # the run id
+gh run download <run-id> -n signed-dmg   # the DMG lands in the current directory
+```
+
+On a Mac, for the downloaded DMG:
+
+```sh
+xcrun stapler validate mcpwarp_<v>_aarch64.dmg
+spctl -a -vv -t open --context context:primary-signature mcpwarp_<v>_aarch64.dmg
+```
+
+`stapler validate` says "The validate action worked!", and `spctl` prints
+`mcpwarp_<v>_aarch64.dmg: accepted` with `source=Notarized Developer ID`
+on the next line. Then mount it and check the app the same way as in the
+checklist below.
 
 ### After the build: checklist
 
@@ -94,13 +127,23 @@ Where they live:
 
 | Name | Kind | Where | Used by |
 |---|---|---|---|
-| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_KEY_P8` (or `APPLE_ID`, `APPLE_PASSWORD` instead of the API key) | secrets | Settings → Environments → **`release`** → Environment secrets | `release.yml`, tag runs only |
+| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_KEY_P8` (or `APPLE_ID`, `APPLE_PASSWORD` instead of the API key) | secrets | Settings → Environments → **`release`** → Environment secrets | `release.yml`, tag runs and signed dry runs |
 
-Create the `release` environment with "Deployment branches and tags" set
-to **Selected**, rule: tag `v*`, so nothing but a version tag can read the
-Apple secrets (add required reviewers too if you want a human gate). The
-build job uses that environment only on tag pushes; manual runs don't, and
-build unsigned.
+The `release` environment has "Deployment branches and tags" set to
+**Selected**, with the rule tag `v*` (add required reviewers too if you
+want a human gate). The build job uses that environment on tag pushes and
+signed dry runs; other manual runs don't, and build unsigned. Before the
+first signed dry run, add the branch rule `main` once: Settings →
+Environments → `release` → Deployment branches and tags → Add deployment
+branch or tag rule → Ref type: Branch, `main`.
+
+GitHub documents environments, environment secrets and deployment branch
+rules in private repositories as needing GitHub Pro, Team or Enterprise.
+The `mcpwarp` org is on Free and this repository is private, so until it
+is public or the plan changes it is unverified whether the environment's
+secrets reach the job at all, and the ref rules are no real boundary. The
+first signed dry run is the test: it fails with an error when the signing
+secrets don't arrive.
 
 `GITHUB_TOKEN` is the workflow's own (`contents: write` for the release).
 
@@ -141,9 +184,10 @@ App-Specific Passwords), with `APPLE_TEAM_ID`.
 ### Unsigned without the secrets
 
 The secrets are set in `mcpwarp/mcpwarp-desktop`'s `release` environment,
-so tag runs sign and notarize. Without the secrets the workflow builds
-unsigned. Not by tauri-action itself: the Tauri CLI reads the `APPLE_*`
-variables with `var_os`, so a variable that is set but empty (what
+so tag runs sign and notarize. Without the secrets a tag run builds
+unsigned (a signed dry run fails instead). Not by tauri-action itself:
+the Tauri CLI reads the `APPLE_*` variables with `var_os`, so a variable
+that is set but empty (what
 `${{ secrets.X }}` gives when X doesn't exist) counts as set, and Tauri
 would run `codesign -s ""` or try to notarize with empty credentials. So
 the workflow never puts the secrets in `env:` directly; its "Signing
@@ -151,8 +195,8 @@ secrets" step exports only the ones that are non-empty, and only when both
 `APPLE_CERTIFICATE` and `APPLE_SIGNING_IDENTITY` are there. Without them
 Tauri finds no identity and skips signing and notarization. With them but
 without a complete notarization set (`APPLE_API_ISSUER`/`APPLE_API_KEY`/
-`APPLE_API_KEY_P8`, or `APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`), the app
-is signed but not notarized (a warning in the log).
+`APPLE_API_KEY_P8`, or `APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`), a tag
+run's app is signed but not notarized (a warning in the log).
 
 An unsigned macOS build opens only after the user allows it in System
 Settings → Privacy & Security; fine for testing, not for users.
@@ -177,8 +221,10 @@ out:
 5. **Notarize the DMG** (workflow step "Notarize the DMG"): Tauri leaves
    the DMG itself unnotarized, so Gatekeeper would reject the download
    (`spctl -t open`: "Unnotarized Developer ID") even though the app inside
-   passes. The step submits it with `notarytool`, staples it, and replaces
-   the release asset tauri-action uploaded.
+   passes. The step submits it with `notarytool` and staples it; on a tag
+   "Replace the release DMG" then swaps it for the release asset
+   tauri-action uploaded, on a signed dry run "Keep the DMG" uploads it as
+   the workflow artifact.
 
 ### Windows signing
 

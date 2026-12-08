@@ -3,13 +3,21 @@
 #
 # A `v*` tag push builds into one draft GitHub release, with the Apple
 # signing secrets from the `release` environment (unsigned while they don't
-# exist). A manual run builds unsigned and uploads workflow artifacts only.
+# exist). A manual run builds unsigned and uploads workflow artifacts only;
+# with "signed" ticked it is a signed dry run instead: the macOS build
+# alone, signed and notarized with the `release` secrets like a tag run,
+# its DMG kept as a workflow artifact. No manual run touches a release.
 name: release
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      signed:
+        description: "Signed dry run: macOS only, signed and notarized, no release"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -35,6 +43,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       release_id: ${{ steps.release.outputs.id }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,6 +66,24 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME doesn't match the app version v$conf"; exit 1
           fi
           echo "version=$conf" >> "$GITHUB_OUTPUT"
+
+      # The build rows, or only the macOS ones for a signed dry run (nothing
+      # else signs yet). Built here because a matrix `exclude` can't drop
+      # rows that come from `include`.
+      - name: Build matrix
+        id: matrix
+        env:
+          SIGNED: ${{ inputs.signed == true }}
+        run: |
+          matrix=$(jq -nc --argjson signed "$SIGNED" '[
+            {os: "macos-latest", target: "aarch64-apple-darwin", stage: "darwin-arm64", bundles: "app,dmg"},
+            {os: "windows-latest", target: "x86_64-pc-windows-msvc", stage: "win32-x64", bundles: "nsis,msi"},
+            # The oldest supported runner: the glibc floor of the app binary
+            # is that of the build machine (2.35 on 22.04), above what Node
+            # itself needs (2.28). It moves up when this image changes.
+            {os: "ubuntu-22.04", target: "x86_64-unknown-linux-gnu", stage: "linux-x64", bundles: "deb,appimage"}
+          ] | map(select(($signed | not) or (.os | startswith("macos")))) | {include: .}')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
       - name: Draft release
         id: release
@@ -97,29 +124,14 @@ jobs:
   build:
     name: build (${{ matrix.stage }})
     needs: prepare
-    # The Apple secrets live in this environment, so only tag runs see them.
-    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    # The Apple secrets live in this environment, so only tag runs and signed
+    # dry runs see them.
+    environment: ${{ (github.event_name == 'push' || inputs.signed) && 'release' || '' }}
     permissions:
       contents: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            stage: darwin-arm64
-            bundles: app,dmg
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            stage: win32-x64
-            bundles: nsis,msi
-          # The oldest supported runner: the app binary's glibc floor is the
-          # build machine's (2.35 on 22.04), above Node's own 2.28. It moves
-          # up when this image changes.
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            stage: linux-x64
-            bundles: deb,appimage
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -156,15 +168,17 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # Signing secrets (tag runs only). The Tauri CLI treats a variable that
-      # is set but empty as set (`var_os`): an empty APPLE_SIGNING_IDENTITY
-      # makes it run `codesign -s ""`, empty APPLE_ID/APPLE_PASSWORD/
-      # APPLE_TEAM_ID make it try to notarize. Missing secrets expand to "",
-      # so they are never put in `env:` directly; only the non-empty ones are
-      # exported here.
+      # Signing secrets (tag runs and signed dry runs). The Tauri CLI treats
+      # a variable that is set but empty as set (`var_os`): an empty
+      # APPLE_SIGNING_IDENTITY makes it run `codesign -s ""`, empty APPLE_ID/
+      # APPLE_PASSWORD/APPLE_TEAM_ID make it try to notarize. Missing secrets
+      # expand to "", so they are never put in `env:` directly; only the
+      # non-empty ones are exported here. A tag run without them builds
+      # unsigned; a signed dry run fails instead, since signing is its point.
       - name: Signing secrets (macOS)
-        if: runner.os == 'macOS' && github.event_name == 'push'
+        if: runner.os == 'macOS' && (github.event_name == 'push' || inputs.signed)
         env:
+          SIGNED: ${{ inputs.signed == true }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -176,6 +190,9 @@ jobs:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: |
           if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            if [ "$SIGNED" = true ]; then
+              echo "::error::Signed dry run, but APPLE_CERTIFICATE or APPLE_SIGNING_IDENTITY didn't reach the job (release environment secrets)."; exit 1
+            fi
             echo "::notice::No Apple signing secrets: building an unsigned app."
             exit 0
           fi
@@ -187,6 +204,7 @@ jobs:
           keychain_password=$(openssl rand -hex 24)
           echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
           security create-keychain -p "$keychain_password" "$keychain"
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
           security set-keychain-settings -lut 21600 "$keychain"
           security unlock-keychain -p "$keychain_password" "$keychain"
           security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
@@ -197,7 +215,6 @@ jobs:
           # shellcheck disable=SC2046
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
           security find-identity -v -p codesigning "$keychain"
-          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
           echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
           # Notarization: the App Store Connect API key when all three of its
           # secrets are there, else the Apple ID trio; Tauri skips it (with a
@@ -218,6 +235,8 @@ jobs:
               echo "APPLE_PASSWORD=$APPLE_PASSWORD"
               echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
             } >> "$GITHUB_ENV"
+          elif [ "$SIGNED" = true ]; then
+            echo "::error::Signed dry run without complete notarization credentials (APPLE_API_* or APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID)."; exit 1
           else
             echo "::warning::No complete notarization credentials (APPLE_API_* or APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID): the app is signed but not notarized."
           fi
@@ -238,25 +257,24 @@ jobs:
       #   if: runner.os == 'Windows' && github.event_name == 'push'
       #   run: ...
 
-      # Tag runs upload into the draft `prepare` made; manual runs keep the
-      # installers as workflow artifacts.
+      # Tag runs upload into the draft `prepare` made; unsigned manual runs
+      # keep the installers as workflow artifacts. A signed dry run has no
+      # release id either, so this only builds; its DMG is kept further down,
+      # once notarized (the one this would keep is not).
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           releaseId: ${{ needs.prepare.outputs.release_id }}
           uploadUpdaterJson: false
-          uploadWorkflowArtifacts: ${{ github.event_name == 'workflow_dispatch' }}
+          uploadWorkflowArtifacts: ${{ github.event_name == 'workflow_dispatch' && !inputs.signed }}
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
-      # Tauri notarizes and staples the .app, not the DMG around it; tauri-action
-      # has uploaded that DMG as-is (asset name = file name). Notarize and staple
-      # the DMG too, then swap the release asset for it, by the release id.
+      # Tauri notarizes and staples the .app, not the DMG around it. Notarize
+      # and staple the DMG too.
       - name: Notarize the DMG (macOS)
-        if: runner.os == 'macOS' && github.event_name == 'push' && (env.APPLE_API_KEY_PATH != '' || env.APPLE_ID != '')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        id: dmg
+        if: runner.os == 'macOS' && (github.event_name == 'push' || inputs.signed) && (env.APPLE_API_KEY_PATH != '' || env.APPLE_ID != '')
         run: |
           dmg=$(printf '%s\n' target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -1)
           test -f "$dmg" || { echo "::error::no DMG under target/${{ matrix.target }}/release/bundle/dmg"; exit 1; }
@@ -269,7 +287,18 @@ jobs:
           [ "$(jq -r .status notarize.json)" = "Accepted" ] || { echo "::error::DMG notarization not accepted"; exit 1; }
           xcrun stapler staple "$dmg"
           spctl -a -vv -t open --context context:primary-signature "$dmg"
-          name=$(basename "$dmg")
+          echo "path=$dmg" >> "$GITHUB_OUTPUT"
+
+      # tauri-action has uploaded the DMG as-is (asset name = file name); swap
+      # the release asset for the notarized one, by the release id.
+      - name: Replace the release DMG (macOS)
+        if: steps.dmg.outcome == 'success' && github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          DMG: ${{ steps.dmg.outputs.path }}
+        run: |
+          name=$(basename "$DMG")
           old=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate \
             --jq ".[] | select(.name == \"$name\") | .id")
           for id in $old; do
@@ -278,9 +307,20 @@ jobs:
           curl -fsS -X POST \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Content-Type: application/x-apple-diskimage" \
-            --data-binary @"$dmg" \
+            --data-binary @"$DMG" \
             "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name&label=$name" \
             | jq -r '"uploaded \(.name) (\(.size) bytes)"'
+
+      # Zipped (`gh run download` extracts only zip artifacts), with the DMG
+      # at the root of the zip. Only a notarized DMG is kept.
+      - name: Keep the DMG (signed dry run)
+        if: steps.dmg.outcome == 'success' && inputs.signed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-dmg
+          path: target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 3
 
       # Resources keep their mode in both formats (the bundler copies with
       # fs::copy and writes the deb's tar with the user exec bit kept); this
