@@ -3,6 +3,9 @@
   "bundle": {
     "resources": {
       "runtimes/darwin-arm64/": "runtimes/"
+    },
+    "macOS": {
+      "minimumSystemVersion": "13.5"
     }
   }
 }
