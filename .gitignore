@@ -10,6 +10,7 @@ vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 /target
 /.cargo/
+/*.dmg
 /src-tauri/runtimes/cache/
 /src-tauri/runtimes/*/*
 !/src-tauri/runtimes/*/.keep
