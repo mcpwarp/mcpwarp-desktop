@@ -15,6 +15,7 @@ import {
   type ServerView,
   type SettingsView,
   type TunnelState,
+  type UpdateView,
 } from "./api";
 import type { ConnectClient } from "./docs";
 import { LayerStack } from "./layers";
@@ -52,6 +53,7 @@ class AppStore {
     platform: "macos",
   });
   features = $state<Features>({ dev_custom_command: false, runtimes: false });
+  update = $state<UpdateView>({ enabled: true, available: null });
   /** The client last picked in the Connect popover; this session only. */
   connectClient = $state<ConnectClient>("claude");
 
@@ -77,6 +79,7 @@ class AppStore {
       }),
       on("server:log", (l) => this.#pushLog(l)),
       on("keep_awake:changed", (k) => (this.keepAwake = k)),
+      on("update:changed", (u) => (this.update = u)),
       on("notice", (n) => this.#addBanner(n)),
     ]);
     setInterval(() => (this.now = Date.now()), 1000);
@@ -93,6 +96,7 @@ class AppStore {
     this.keepAwake = snap.keep_awake;
     this.presence = snap.presence;
     this.features = snap.features;
+    this.update = snap.update;
     for (const n of snap.notices) this.#addBanner(n);
   }
 
@@ -253,6 +257,12 @@ class AppStore {
   async setPresence(edit: { icon?: boolean; trayOnly?: boolean }) {
     await this.attempt(async () => {
       this.presence = await api.presenceSet(edit);
+    });
+  }
+
+  async setUpdateCheck(enabled: boolean) {
+    await this.attempt(async () => {
+      this.update = await api.updateCheckSet(enabled);
     });
   }
 

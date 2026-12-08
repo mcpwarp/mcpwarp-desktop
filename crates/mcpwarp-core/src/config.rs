@@ -575,6 +575,10 @@ pub struct AppConfig {
     /// the tray only, which therefore stays visible.
     #[serde(default)]
     pub tray_only: bool,
+    /// No daily check for a newer release on GitHub. Off when missing, so
+    /// the check is on.
+    #[serde(default)]
+    pub skip_update_check: bool,
     /// Shows the developer-only "Custom command" card. `MCPWARP_DEV=1`
     /// forces it on.
     #[serde(default)]
@@ -785,6 +789,7 @@ mod tests {
         cfg.keep_awake = true;
         cfg.hide_tray_icon = true;
         cfg.tray_only = true;
+        cfg.skip_update_check = true;
         cfg.dev_custom_command = true;
         cfg.save(&path).unwrap();
         assert_eq!(AppConfig::load(&path).unwrap(), cfg);
@@ -847,6 +852,7 @@ mod tests {
         assert!(!cfg.servers[0].enabled);
         assert!(cfg.traffic_stopped && cfg.keep_awake);
         assert!(!cfg.dev_custom_command);
+        assert!(!cfg.skip_update_check);
         cfg.save(&path).unwrap();
         let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(written["version"], 2);
@@ -1153,6 +1159,7 @@ mod tests {
         assert!(!old.traffic_stopped);
         assert!(!old.keep_awake);
         assert!(!old.hide_tray_icon && !old.tray_only);
+        assert!(!old.skip_update_check, "the update check is on");
         assert_eq!(old.servers.len(), 1);
         let v = AppConfig {
             traffic_stopped: true,
@@ -1162,7 +1169,8 @@ mod tests {
         assert_eq!(
             v,
             json!({"version": 2, "servers": [], "traffic_stopped": true, "keep_awake": false,
-                   "hide_tray_icon": false, "tray_only": false, "dev_custom_command": false})
+                   "hide_tray_icon": false, "tray_only": false, "skip_update_check": false,
+                   "dev_custom_command": false})
         );
     }
 

@@ -15,6 +15,7 @@
 //! kill switch agree; every runtime is spawned with it. Keep awake: the
 //! assertion follows [`should_hold`], re-evaluated by
 //! [`AppState::reconcile_keep_awake`] whenever one of its inputs changes.
+//! Update check: on unless `skip_update_check`; see [`UpdateCheck`].
 //!
 //! Child processes: one [`ProcessManager`] for the app's lifetime, shared
 //! by every runtime, so an endpoint restart keeps children running. Stop
@@ -46,6 +47,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::awake::{Awake, should_hold};
 use crate::events::{self, AuthChanged, FlowOutcome};
 use crate::tray::{self, PresenceView, TRAY_ONLY_SUPPORTED, Tray};
+use crate::update::{UpdateCheck, UpdateView};
 
 const TOO_NEW: &str = "This settings file was made by a newer mcpwarp.";
 const KEEP_AWAKE_FAILED: &str = "Couldn't keep this computer awake on this system.";
@@ -92,6 +94,7 @@ pub struct AppState {
     shutdown_once: tokio::sync::OnceCell<()>,
     shut_down: AtomicBool,
     awake: Awake,
+    update: UpdateCheck,
 }
 
 /// What `snapshot` returns: everything the UI rebuilds from.
@@ -104,6 +107,7 @@ pub struct AppSnapshot {
     pub keep_awake: KeepAwakeView,
     pub presence: PresenceView,
     pub features: Features,
+    pub update: UpdateView,
 }
 
 /// What this build or setup turns on.
@@ -213,6 +217,7 @@ impl AppState {
         .with_runtimes(runtimes.clone());
         let auth = new_auth(&endpoints)?;
         let referenced = packages_of(&config.servers);
+        let check_updates = !config.skip_update_check;
         let rt = spawn_runtime(
             app,
             endpoints,
@@ -240,7 +245,9 @@ impl AppState {
             shutdown_once: tokio::sync::OnceCell::new(),
             shut_down: AtomicBool::new(false),
             awake: Awake::new(),
+            update: UpdateCheck::default(),
         };
+        state.update.set(app, check_updates);
         // A config moved aside or from a newer app: its servers aren't
         // known, so their installs must not be collected.
         let config_trusted = notice.is_none();
@@ -361,6 +368,7 @@ impl AppState {
             keep_awake,
             presence,
             features,
+            update: self.update.view(),
         }
     }
 
@@ -535,6 +543,28 @@ impl AppState {
             t.apply_presence(app, view);
         }
         Ok(view)
+    }
+
+    /// Saves the update-check setting and starts or stops the checks at
+    /// once. Applied under the config lock, so overlapping calls end in
+    /// the order they saved.
+    pub async fn set_update_check(
+        &self,
+        app: &AppHandle,
+        enabled: bool,
+    ) -> Result<UpdateView, String> {
+        if self.config_read_failed {
+            return Err(unread_config(&self.config_path));
+        }
+        let mut cfg = self.config.lock().await;
+        if cfg.skip_update_check == enabled {
+            cfg.skip_update_check = !enabled;
+            if let Err(e) = self.save(&cfg, "settings").await {
+                cfg.skip_update_check = enabled;
+                return Err(e);
+            }
+        }
+        Ok(self.update.set(app, enabled))
     }
 
     /// Holds or releases the keep-awake assertion per [`should_hold`].

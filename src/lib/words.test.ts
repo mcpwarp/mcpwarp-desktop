@@ -12,6 +12,7 @@ import {
   runsAs,
   serverStatus,
   tunnelStatus,
+  updateWords,
 } from "./words";
 
 const connected: TunnelState = { state: "connected" };
@@ -378,6 +379,16 @@ describe("app bar", () => {
     expect(presenceLabels("linux").launchHint).toMatch(/minimized in the taskbar/);
     expect(presenceLabels("windows").launchHint).toMatch(/system tray/);
     expect(LABELS.quitHintLinux).not.toMatch(/hidden/);
+  });
+
+  it("names the newer version and promises nothing is installed", () => {
+    const w = updateWords("0.2.0");
+    expect(w.label).toBe("Update available: 0.2.0");
+    expect(w.short).toBe("Update");
+    expect(w.title).toBe("mcpwarp 0.2.0 is out. Opens its release page; nothing is installed.");
+    expect(LABELS.checkUpdates).toBe("Check for updates");
+    expect(LABELS.checkUpdatesHint).toMatch(/GitHub once a day/);
+    expect(LABELS.checkUpdatesHint).toMatch(/Nothing is downloaded or installed/);
   });
 });
 

@@ -40,6 +40,16 @@ pnpm tauri dev
 
 `MCPWARP_AUTH_REALM` and `MCPWARP_AUTH_CLIENT_ID` are also honoured.
 
+The app asks GitHub once a day whether a newer release is published
+(unauthenticated, no token; GitHub sees the IP and the `mcpwarp-desktop/<version>`
+user agent). Settings → "Check for updates" turns it off; see
+`docs/ARCHITECTURE.md`, "Update check". `MCPWARP_RELEASES_URL` points it at
+another `releases/latest` endpoint, e.g. a public repo with `v<semver>` tags
+(`https://api.github.com/repos/cli/cli/releases/latest`), to see the notice.
+The notice still links to this project's release page for that version
+(`…/mcpwarp-desktop/releases/tag/v<version>`), so with another repository's
+releases that link is expected to 404.
+
 ### Stop the keychain prompt on every rebuild (macOS)
 
 `pnpm tauri dev` builds are ad-hoc signed, so each Rust rebuild gets a new

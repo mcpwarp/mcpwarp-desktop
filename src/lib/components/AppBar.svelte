@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { flushSync, tick } from "svelte";
   import { DOCS_URL } from "$lib/docs";
   import { app } from "$lib/state.svelte";
-  import { LABELS, appStatus } from "$lib/words";
+  import { LABELS, appStatus, updateWords } from "$lib/words";
 
   let {
     onsettings,
@@ -19,8 +20,49 @@
   const spoken = $derived(
     app.tunnel.state === "backoff" && status.tone === "busy" ? "Reconnecting" : status.word,
   );
+  const update = $derived(app.update.available);
+  const updateText = $derived(update ? updateWords(update.version) : null);
   let reconnecting = $state(false);
   let height = $state(0);
+
+  // While an update is shown, what gives way when the line is full, one
+  // step at a time: 1 the short update label, 2 also "Staying awake", 3
+  // the update button's icon only. Measured, not guessed from breakpoints.
+  const MOST_SQUEEZED = 3;
+  let squeeze = $state(0);
+  let lineWidth = $state(0);
+  let line: HTMLDivElement | undefined = $state();
+  let statusEl: HTMLParagraphElement | undefined = $state();
+  let accountEl: HTMLSpanElement | undefined = $state();
+  let detailEl: HTMLSpanElement | undefined = $state();
+  // A string, so the per-second clock only counts when the text changes.
+  const lineText = $derived([status.word, status.account, status.count, status.detail].join("\n"));
+
+  /**
+   * Something spills over, the explanation is cut short, or the account is
+   * cut shorter than its own cap.
+   */
+  function crowded(): boolean {
+    if (!line || !statusEl) return false;
+    if (line.scrollWidth > line.clientWidth || statusEl.scrollWidth > statusEl.clientWidth) return true;
+    if (detailEl && detailEl.scrollWidth > detailEl.clientWidth) return true;
+    if (!accountEl) return false;
+    const cap = parseFloat(getComputedStyle(accountEl).maxWidth);
+    return accountEl.clientWidth < Math.min(accountEl.scrollWidth, cap) - 1;
+  }
+
+  $effect(() => {
+    // Everything that changes the line's width or contents.
+    void [lineWidth, lineText, canReconnect, app.auth.state, app.keepAwake.held, updateText];
+    squeeze = 0;
+    if (!updateText) return;
+    tick().then(() => {
+      while (squeeze < MOST_SQUEEZED && crowded()) {
+        squeeze++;
+        flushSync();
+      }
+    });
+  });
 
   // Sheets and the logs drawer open just below the bar, whatever its height.
   $effect(() => {
@@ -37,11 +79,11 @@
 
 <header class="bar" bind:offsetHeight={height}>
   <span class="sr-only" aria-live="polite">{spoken}{status.detail ? `. ${status.detail}` : ""}</span>
-  <div class="line">
-    <p class="status">
+  <div class="line" bind:this={line} bind:clientWidth={lineWidth}>
+    <p class="status" bind:this={statusEl}>
       <span class="dot {status.tone}" aria-hidden="true"></span>
       <span class="word">{status.word}</span>
-      {#if status.account}<span class="part account" title={status.account}>{status.account}</span>{/if}
+      {#if status.account}<span class="part account" title={status.account} bind:this={accountEl}>{status.account}</span>{/if}
       {#if status.count}<span class="part count">{status.count}</span>{/if}
     </p>
     {#if canReconnect}
@@ -51,10 +93,39 @@
       <button class="btn" type="button" aria-haspopup="dialog" onclick={onsignout}>{LABELS.signOut}</button>
     {/if}
     {#if status.detail}
-      <span class="detail" title={status.detail} aria-hidden="true">{status.detail}</span>
+      <span class="detail" title={status.detail} aria-hidden="true" bind:this={detailEl}>{status.detail}</span>
     {/if}
     <span class="end">
-      {#if app.keepAwake.held}
+      {#if update && updateText}
+        <button
+          class="btn"
+          type="button"
+          title={updateText.title}
+          aria-label={updateText.label}
+          onclick={() => app.open(update.url)}
+        >
+          {#if squeeze < MOST_SQUEEZED}
+            {squeeze === 0 ? updateText.label : updateText.short} <span aria-hidden="true">↗</span>
+          {:else}
+            <svg
+              viewBox="0 0 24 24"
+              width="16"
+              height="16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="10" />
+              <path d="m16 12-4-4-4 4" />
+              <path d="M12 16V8" />
+            </svg>
+          {/if}
+        </button>
+      {/if}
+      {#if app.keepAwake.held && squeeze < 2}
         <span class="awake" title="mcpwarp keeps this computer from going to sleep while idle">{LABELS.stayingAwake}</span>
       {/if}
       <button class="btn" type="button" title={app.dashboardUrl} onclick={() => app.openTarget("dashboard")}>

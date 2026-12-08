@@ -10,3 +10,4 @@ pub mod processes;
 pub mod relay;
 pub mod settings;
 mod tls;
+pub mod update;

@@ -13,6 +13,7 @@ mod normalize;
 mod runtimes;
 mod state;
 mod tray;
+mod update;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -110,6 +111,7 @@ pub fn run() {
             commands::settings_set,
             commands::keep_awake_set,
             commands::presence_set,
+            commands::update_check_set,
             commands::app_quit,
             commands::server_logs,
             commands::server_logs_clear,

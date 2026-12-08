@@ -16,6 +16,8 @@
   let savingPresence = $state(false);
   let iconInput: HTMLInputElement | undefined = $state();
   let trayOnlyInput: HTMLInputElement | undefined = $state();
+  let savingUpdate = $state(false);
+  let updateInput: HTMLInputElement | undefined = $state();
   const words = $derived(presenceLabels(app.presence.platform));
 
   const initial: UrlSet = {
@@ -95,6 +97,14 @@
     // As with keep-awake: a refused change leaves the value as it was.
     if (iconInput) iconInput.checked = app.presence.icon;
     if (trayOnlyInput) trayOnlyInput.checked = app.presence.tray_only;
+  }
+
+  async function setUpdateCheck(on: boolean) {
+    savingUpdate = true;
+    await app.setUpdateCheck(on);
+    savingUpdate = false;
+    // As with keep-awake: a failed save leaves the value as it was.
+    if (updateInput) updateInput.checked = app.update.enabled;
   }
 
   // Not `disabled` while saving, which would drop keyboard focus to the
@@ -212,6 +222,21 @@
           bind:this={awakeInput}
           disabled={savingAwake}
           onchange={onAwakeChange}
+        />
+      </label>
+      <label class="line toggle">
+        <span>
+          {LABELS.checkUpdates}
+          <span class="hint block">{LABELS.checkUpdatesHint}</span>
+        </span>
+        <input
+          type="checkbox"
+          role="switch"
+          checked={app.update.enabled}
+          bind:this={updateInput}
+          aria-disabled={savingUpdate}
+          onclick={(e) => savingUpdate && e.preventDefault()}
+          onchange={(e) => setUpdateCheck(e.currentTarget.checked)}
         />
       </label>
       <div class="line">

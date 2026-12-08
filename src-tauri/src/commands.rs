@@ -29,6 +29,7 @@ use crate::state::{
     AppSnapshot, AppState, Features, KeepAwakeView, SettingsView, UrlEdit, emit_flow,
 };
 use crate::tray::PresenceView;
+use crate::update::UpdateView;
 
 type Res<T> = Result<T, String>;
 
@@ -904,6 +905,18 @@ pub async fn presence_set(
 ) -> Res<PresenceView> {
     let _guard = state.guard().await;
     state.set_presence(&app, icon, tray_only).await
+}
+
+/// Saves "Check for updates" and applies it at once: off stops the checks
+/// and clears a shown notice, on checks again shortly.
+#[tauri::command]
+pub async fn update_check_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Res<UpdateView> {
+    let _guard = state.guard().await;
+    state.set_update_check(&app, enabled).await
 }
 
 fn validate_urls(u: UrlEdit) -> Res<UrlEdit> {

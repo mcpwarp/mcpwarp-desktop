@@ -43,6 +43,8 @@ export const LABELS = {
   resume: "Resume traffic",
   reconnect: "Reconnect",
   stayingAwake: "Staying awake",
+  checkUpdates: "Check for updates",
+  checkUpdatesHint: "Asks GitHub once a day whether a newer mcpwarp is out. Nothing is downloaded or installed.",
   quit: "Quit mcpwarp",
   quitHint: "With the tray icon hidden, quit from here. Your servers go offline.",
   quitHintLinux: "Closing only minimizes mcpwarp. Quit from here; your servers go offline.",
@@ -71,6 +73,15 @@ export const LABELS = {
 export function presenceLabels(platform: Platform) {
   if (platform === "macos") return LABELS.presence.macos;
   return platform === "linux" ? LABELS.presence.linux : LABELS.presence.other;
+}
+
+/** The app bar's update button: its label, the shorter one narrow windows show, and its tooltip. */
+export function updateWords(version: string): { label: string; short: string; title: string } {
+  return {
+    label: `Update available: ${version}`,
+    short: "Update",
+    title: `mcpwarp ${version} is out. Opens its release page; nothing is installed.`,
+  };
 }
 
 /** `stopped`: all traffic stopped by the user (a hollow red dot). */

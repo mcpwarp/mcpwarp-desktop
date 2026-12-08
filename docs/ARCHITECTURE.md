@@ -47,6 +47,7 @@ depend on `tauri`. The Tauri layer is glue only.
 | OAuth client id | `mcpwarp-cli` (public client, PKCE S256 required) | env `MCPWARP_AUTH_CLIENT_ID` |
 | Tunnel | `wss://connect.mcpwarp.io` | env `MCPWARP_CONNECT_URL` |
 | Dashboard | `https://web.mcpwarp.io` | env `MCPWARP_WEB_URL` |
+| Update check | `https://api.github.com/repos/mcpwarp/mcpwarp-desktop/releases/latest` | env `MCPWARP_RELEASES_URL` (not in the advanced settings) |
 
 Dev environment mirrors these under `*.dev.mcpwarp.io`. Settings must be
 overridable from the app (hidden "advanced" section is fine) so dev can be
@@ -201,6 +202,7 @@ missing = 1; a newer version is refused, not overwritten), `servers`,
 `endpoints`, and three switches, all `false` when missing (older configs):
 `traffic_stopped` (the kill switch, below), `keep_awake` and
 `dev_custom_command` (shows the developer-only "Custom command" card).
+`skip_update_check` is `false` when missing too, so the update check is on.
 
 ### Stop all traffic (kill switch)
 
@@ -236,6 +238,30 @@ released on shutdown/Quit. If this system can't hold it, the setting is
 turned back off, saved, and a `notice` says so. Closing a laptop lid still
 sleeps the machine.
 
+### Update check
+
+While "Check for updates" is on (the default), one task asks GitHub for the
+latest published release 30 s after launch (`mcpwarp_core::update`,
+`src-tauri/src/update.rs`). After an answer (newer, not newer, or a 404:
+no published release, which is also what a private repo answers) the next
+check is 24 h later; after a failure (offline, timeout, another error
+status such as a rate limit, an unreadable answer) it is 1 h later, since a
+launch at login may come before the network. The timers count time the
+app is running and awake, so a laptop that sleeps checks less often than
+once a calendar day. A `v<semver>` tag newer than the running version and
+not a pre-release shows "Update available: <version>" in the app bar,
+which opens
+`https://github.com/mcpwarp/mcpwarp-desktop/releases/tag/v<version>`, a
+URL built from the version, never taken from the answer. Nothing is
+downloaded or installed. Failures are silent, logged at debug level only.
+Turning it off aborts the task and clears the notice; turning it on starts
+a new one.
+
+Privacy: the request is an unauthenticated `GET` to `api.github.com` with
+the app's `User-Agent` (`mcpwarp-desktop/<version>`); GitHub sees that and
+the computer's IP address about once a day (hourly while checks fail). No
+token, account or server information is sent.
+
 ## Core <-> UI contract (Tauri)
 
 Commands (UI → Rust): `auth_status`, `auth_begin_device_flow` (returns
@@ -261,12 +287,14 @@ search for the Package field's autocomplete; `[]` for PyPI),
 `package_test(test_id, spec)` (`spec.transport?`, `spec.port_hint?` for a
 web server package, PHASE3.md §10),
 `package_test_cancel(test_id)` (PHASE3.md §5),
-`snapshot` (auth, tunnel, servers, pending notices, `keep_awake` and
-`features` in one read), `tunnel_status`, `tunnel_reconnect` (close the tunnel and dial again;
+`snapshot` (auth, tunnel, servers, pending notices, `keep_awake`,
+`features` and `update` in one read), `tunnel_status`, `tunnel_reconnect` (close the tunnel and dial again;
 a no-op while traffic is stopped), `traffic_set_stopped(stopped)` (the kill
 switch; rolled back if saving fails, applied unsaved if the config couldn't
 be read), `settings_get`, `settings_set(urls)`,
 `keep_awake_set(enabled)` (returns `{enabled, held}`; no runtime restart),
+`update_check_set(enabled)` (returns `{enabled, available}`, `available`
+`{version, url}` or `null`),
 `server_logs(name)`,
 `server_logs_clear(name)`, `copy_to_clipboard(text)`, `open_url(url)`.
 
@@ -280,6 +308,7 @@ Events (Rust → UI): `auth:changed`, `tunnel:state` (Idle/Dialing/Connected/
 Backoff{retry_in}/Closed{fatal, hint}/SignedOut/Stopped), `servers:changed`
 (`{tunnel, servers}`, the full list), `server:log` (`{seq, name, ts, line, source}`, source `app`|`stderr`|`stdout`)
 — bounded ring buffer in Rust, `keep_awake:changed` (`{enabled, held}`),
+`update:changed` (`{enabled, available}`),
 `package:progress` (`{test_id, name, phase, line?}`, PHASE3.md §5),
 `notice` (a message for a dismissible banner, e.g. the config couldn't be
 read or a tray action failed).

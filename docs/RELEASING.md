@@ -31,7 +31,9 @@ retires 22.04 the floor goes up with whatever replaces it.
 3. The `prepare` job checks that the tag is exactly `v` + that version,
    then creates the draft release `v<version>` (or reuses it on a re-run).
    The three builds upload into that one draft.
-4. Go through the checklist below, then publish the draft.
+4. Go through the checklist below, then publish the draft. Publishing is
+   what announces it: running apps (with "Check for updates" on) show
+   "Update available" within a day.
 
 A manual run (**Actions → release → Run workflow**) builds all three from
 any branch, unsigned, and keeps the installers as workflow artifacts on the

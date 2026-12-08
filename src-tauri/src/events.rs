@@ -10,6 +10,9 @@ pub const SERVERS_CHANGED: &str = "servers:changed";
 pub const SERVER_LOG: &str = "server:log";
 /// `{enabled, held}`, whenever the keep-awake setting or assertion changes.
 pub const KEEP_AWAKE_CHANGED: &str = "keep_awake:changed";
+/// `{enabled, available}`, when the update check is turned on or off or
+/// finds a newer release.
+pub const UPDATE_CHANGED: &str = "update:changed";
 /// No payload: the tray's Settings… asks the window to open its Settings.
 pub const SETTINGS_OPEN: &str = "settings:open";
 /// A plain-text message for a dismissible banner.

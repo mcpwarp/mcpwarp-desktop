@@ -13,14 +13,22 @@ Left: the status as plain text, not a button:
 when the account has a name; the count only while connected with at least
 one server. Only the account truncates at narrow widths; nothing wraps.
 After it, when they apply: "Reconnect", **Sign out** (while signed in), and
-the state's one-line explanation. Right: "Staying awake" (only while held),
-then **Dashboard ↗** and **Settings** (16 px outline gear + label). Sign out
-is an account action, not a setting, so it lives in the bar, and the
-Settings sheet has no Account section (Dashboard is in the bar too). Sign
-out asks first in a small dialog centred in the window (a `centered` Sheet:
-scrim, page behind inert): "Sign out of mcpwarp?" / "Your servers stop
-being public until you sign in again." with **Cancel** and **Sign out**
-(filled danger). Focus starts on Cancel; Esc, the scrim or Cancel close it
+the state's one-line explanation. Right: **Update available: 0.2.0 ↗**
+(only when a newer release is out; opens its release page), "Staying awake"
+(only while held), then **Dashboard ↗**, **Docs ↗** and **Settings** (16 px
+outline gear + label). While the update button shows, the bar measures
+itself and gives way one step at a time when the line is full, the
+explanation is cut short, or the account is cut below its own 22ch cap:
+the button reads **Update ↗**, then "Staying awake" hides (the setting
+stays in Settings), then the button is a 16 px up-arrow-in-circle icon.
+Its accessible name ("Update available: 0.2.0") and tooltip stay the same
+in every step. After that the account and the explanation truncate, as
+before. Sign out is an account action, not a setting, so it lives in the
+bar, and the Settings sheet has no Account section (Dashboard is in the
+bar too). Sign out asks first in a small dialog centred in the window (a
+`centered` Sheet: scrim, page behind inert): "Sign out of mcpwarp?" /
+"Your servers stop being public until you sign in again." with **Cancel**
+and **Sign out** (filled danger). Focus starts on Cancel; Esc, the scrim or Cancel close it
 and focus goes back to the Sign out button. The app has no native dialog
 plugin, so this is in-app rather than a system alert.
 
@@ -34,10 +42,10 @@ traffic** (primary) instead. Signed out, there is no footer. It writes its
 height into `--footer-h` (0 when hidden), so sheets and the logs drawer stop
 above it.
 
-Header and footer buttons (Reconnect, Sign out, Dashboard, Settings, Stop)
-share one style: 32 px tall, 13 px text, 12 px side padding, white
-`--surface` fill and a `--line-strong` border. Resume traffic is the same
-size in the primary colours.
+Header and footer buttons (Reconnect, Sign out, Update, Dashboard,
+Settings, Stop) share one style: 32 px tall, 13 px text, 12 px side
+padding, white `--surface` fill and a `--line-strong` border. Resume
+traffic is the same size in the primary colours.
 
 | State | App bar | Footer |
 |---|---|---|

@@ -37,3 +37,4 @@ tauri-plugin-single-instance = "2"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

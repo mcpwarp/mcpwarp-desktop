@@ -250,6 +250,18 @@ export interface KeepAwakeView {
   held: boolean;
 }
 
+/** A newer mcpwarp release; `url` is its release page. */
+export interface AvailableUpdate {
+  version: string;
+  url: string;
+}
+
+/** The daily update check, and what it found. Turning it off clears `available`. */
+export interface UpdateView {
+  enabled: boolean;
+  available: AvailableUpdate | null;
+}
+
 /** Rust's `std::env::consts::OS` for the platforms mcpwarp ships on. */
 export type Platform = "macos" | "windows" | "linux";
 
@@ -292,6 +304,7 @@ export interface AppSnapshot extends EngineSnapshot {
   keep_awake: KeepAwakeView;
   presence: PresenceView;
   features: Features;
+  update: UpdateView;
 }
 
 /** `app`: mcpwarp itself; `stderr` / `stdout`: the server's own process. */
@@ -420,6 +433,8 @@ export const api = {
   /** A field left out keeps its value. Hiding the icon while tray only is on is refused. */
   presenceSet: (edit: { icon?: boolean; trayOnly?: boolean }) =>
     invoke<PresenceView>("presence_set", { icon: edit.icon ?? null, trayOnly: edit.trayOnly ?? null }),
+  /** Off stops the checks and clears a shown notice; on checks again shortly. */
+  updateCheckSet: (enabled: boolean) => invoke<UpdateView>("update_check_set", { enabled }),
 
   /** Same as the tray's Quit: closes the tunnel, stops servers, exits. */
   appQuit: () => invoke<void>("app_quit"),
@@ -436,6 +451,7 @@ export interface EventMap {
   "servers:changed": EngineSnapshot;
   "server:log": LogLine;
   "keep_awake:changed": KeepAwakeView;
+  "update:changed": UpdateView;
   /** The tray's Settings…: open the Settings sheet. */
   "settings:open": null;
   notice: string;
