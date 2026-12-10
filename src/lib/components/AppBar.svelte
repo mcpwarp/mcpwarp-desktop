@@ -26,9 +26,10 @@
   let height = $state(0);
 
   // While an update is shown, what gives way when the line is full, one
-  // step at a time: 1 the short update label, 2 also "Staying awake", 3
-  // the update button's icon only. Measured, not guessed from breakpoints.
-  const MOST_SQUEEZED = 3;
+  // step at a time: 1 the label without the version, 2 the short label, 3
+  // also "Staying awake", 4 the update button's icon only. Measured, not
+  // guessed from breakpoints.
+  const MOST_SQUEEZED = 4;
   let squeeze = $state(0);
   let lineWidth = $state(0);
   let line: HTMLDivElement | undefined = $state();
@@ -98,14 +99,14 @@
     <span class="end">
       {#if update && updateText}
         <button
-          class="btn"
+          class="btn update"
           type="button"
           title={updateText.title}
           aria-label={updateText.label}
           onclick={() => app.open(update.url)}
         >
           {#if squeeze < MOST_SQUEEZED}
-            {squeeze === 0 ? updateText.label : updateText.short} <span aria-hidden="true">↗</span>
+            {[updateText.label, updateText.medium, updateText.short][squeeze]} <span aria-hidden="true">↗</span>
           {:else}
             <svg
               viewBox="0 0 24 24"
@@ -125,7 +126,7 @@
           {/if}
         </button>
       {/if}
-      {#if app.keepAwake.held && squeeze < 2}
+      {#if app.keepAwake.held && squeeze < 3}
         <span class="awake" title="mcpwarp keeps this computer from going to sleep while idle">{LABELS.stayingAwake}</span>
       {/if}
       <button class="btn" type="button" title={app.dashboardUrl} onclick={() => app.openTarget("dashboard")}>
@@ -249,5 +250,18 @@
   .bar .btn svg {
     flex: none;
     color: var(--ink-2);
+  }
+  /* Tinted, not filled: a notice that leaves "Add server" the one primary. */
+  .bar .btn.update {
+    background: var(--warp-soft);
+    border-color: color-mix(in srgb, var(--warp) 45%, transparent);
+    color: var(--warp);
+  }
+  .bar .btn.update:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--warp) 6%, var(--warp-soft));
+    border-color: var(--warp);
+  }
+  .bar .btn.update svg {
+    color: inherit;
   }
 </style>

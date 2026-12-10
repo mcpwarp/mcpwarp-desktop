@@ -19,8 +19,9 @@ the state's one-line explanation. Right: **Update available: 0.2.0 ↗**
 outline gear + label). While the update button shows, the bar measures
 itself and gives way one step at a time when the line is full, the
 explanation is cut short, or the account is cut below its own 22ch cap:
-the button reads **Update ↗**, then "Staying awake" hides (the setting
-stays in Settings), then the button is a 16 px up-arrow-in-circle icon.
+the button reads **Update available ↗**, then **Update ↗**, then "Staying
+awake" hides (the setting stays in Settings), then the button is a 16 px
+up-arrow-in-circle icon.
 Its accessible name ("Update available: 0.2.0") and tooltip stay the same
 in every step. After that the account and the explanation truncate, as
 before. Sign out is an account action, not a setting, so it lives in the
@@ -45,7 +46,11 @@ above it.
 Header and footer buttons (Reconnect, Sign out, Update, Dashboard,
 Settings, Stop) share one style: 32 px tall, 13 px text, 12 px side
 padding, white `--surface` fill and a `--line-strong` border. Resume
-traffic is the same size in the primary colours.
+traffic is the same size in the primary colours. Update is tinted so it
+stands out without competing with **Add server**, the page's one primary
+action: `--warp-soft` fill, a 45 % `--warp` border and `--warp` text, arrow
+and icon; on hover the fill takes 6 % more `--warp` and the border goes
+solid.
 
 | State | App bar | Footer |
 |---|---|---|

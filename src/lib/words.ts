@@ -75,10 +75,11 @@ export function presenceLabels(platform: Platform) {
   return platform === "linux" ? LABELS.presence.linux : LABELS.presence.other;
 }
 
-/** The app bar's update button: its label, the shorter one narrow windows show, and its tooltip. */
-export function updateWords(version: string): { label: string; short: string; title: string } {
+/** The app bar's update button: its label, the shorter ones narrow windows show, and its tooltip. */
+export function updateWords(version: string): { label: string; medium: string; short: string; title: string } {
   return {
     label: `Update available: ${version}`,
+    medium: "Update available",
     short: "Update",
     title: `mcpwarp ${version} is out. Opens its release page; nothing is installed.`,
   };

@@ -384,6 +384,7 @@ describe("app bar", () => {
   it("names the newer version and promises nothing is installed", () => {
     const w = updateWords("0.2.0");
     expect(w.label).toBe("Update available: 0.2.0");
+    expect(w.medium).toBe("Update available");
     expect(w.short).toBe("Update");
     expect(w.title).toBe("mcpwarp 0.2.0 is out. Opens its release page; nothing is installed.");
     expect(LABELS.checkUpdates).toBe("Check for updates");
