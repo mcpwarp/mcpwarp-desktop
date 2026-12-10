@@ -1,10 +1,11 @@
 //! Finds the bundled Node.js and uv (docs/PHASE3.md §3, "Resolution at
 //! runtime"). Order, in debug builds only: `MCPWARP_RUNTIMES_DIR`, then the
-//! stage `pnpm runtimes` writes (`src-tauri/runtimes/<os>-<arch>`), so a
+//! stage `pnpm runtimes` writes (`src-tauri/runtimes/current`), so a
 //! fresh one wins over a stale copy in `target/debug/runtimes`; then, in
 //! every build, the app's resources (`<Resource>/runtimes`, from
-//! `bundle.resources`). The first folder with a `runtimes.json` wins; none
-//! means "missing" and custom commands use the system's tools.
+//! `bundle.resources`). The first folder with a `runtimes.json` wins; none,
+//! or one staged for another target, means "missing" and custom commands
+//! use the system's tools.
 
 use std::path::{Path, PathBuf};
 
@@ -14,14 +15,9 @@ use serde::Serialize;
 use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Manager};
 
-/// The stage name `scripts/runtimes.mjs` uses for this build's target.
-pub fn host_stage() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Some("darwin-arm64"),
-        ("windows", "x86_64") => Some("win32-x64"),
-        ("linux", "x86_64") => Some("linux-x64"),
-        _ => None,
-    }
+/// Where `scripts/runtimes.mjs` stages, whichever target it staged for.
+fn dev_stage() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("runtimes/current")
 }
 
 /// The first candidate holding a manifest.
@@ -48,11 +44,7 @@ pub fn resolve(app: &AppHandle) -> (Runtimes, Option<PathBuf>) {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let resource_dir = app.path().resolve("runtimes", BaseDirectory::Resource).ok();
-    let dev_dir = cfg!(debug_assertions).then(host_stage).flatten().map(|s| {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("runtimes")
-            .join(s)
-    });
+    let dev_dir = cfg!(debug_assertions).then(dev_stage);
     match locate(override_dir, dev_dir, resource_dir) {
         Some(dir) => (Runtimes::load(&dir), Some(dir)),
         None => (Runtimes::default(), None),
@@ -111,7 +103,7 @@ mod tests {
         let (ov, res, dev) = (
             root.path().join("override"),
             root.path().join("Resources/runtimes"),
-            root.path().join("src-tauri/runtimes/darwin-arm64"),
+            root.path().join("src-tauri/runtimes/current"),
         );
         // Release: no dev folder is passed, the bundle's resources win.
         manifest(&res);
@@ -164,17 +156,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn this_host_has_a_stage_name() {
-        if cfg!(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(windows, target_arch = "x86_64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        )) {
-            assert!(host_stage().is_some());
-        }
-    }
-
     /// Runs the staged tools for real, with the child environment the app
     /// gives servers. `MCPWARP_RUNTIMES_TEST=1` after `pnpm runtimes`;
     /// `MCPWARP_RUNTIMES_DIR` points at a copy elsewhere (CI: a Windows
@@ -187,11 +168,7 @@ mod tests {
         let dir = std::env::var_os("MCPWARP_RUNTIMES_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("runtimes")
-                    .join(host_stage().expect("a supported host"))
-            });
+            .unwrap_or_else(dev_stage);
         let r = Runtimes::load(&dir);
         assert!(
             r.complete(),

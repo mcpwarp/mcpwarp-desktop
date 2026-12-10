@@ -4,7 +4,7 @@
 # the app, its main binary, frameworks and externalBin, but not Mach-O files
 # under Resources, so node/uv must be signed here, inside out, first.
 #
-#   scripts/sign-runtimes.sh <stage dir>     e.g. src-tauri/runtimes/darwin-arm64
+#   scripts/sign-runtimes.sh <stage dir>     e.g. src-tauri/runtimes/current
 #
 # A no-op unless APPLE_SIGNING_IDENTITY is set (local unsigned builds).
 set -eu

@@ -10,6 +10,9 @@ use serde::Deserialize;
 /// The stage's manifest, written by `scripts/runtimes.mjs`.
 pub const MANIFEST: &str = "runtimes.json";
 
+/// The Rust target triple this build runs on; a stage's `triple` must match.
+const TRIPLE: &str = env!("MCPWARP_TARGET");
+
 /// Absolute paths to the bundled tools. A runtime is `None` when this copy
 /// doesn't have it (a dev build without `pnpm runtimes`, a damaged install).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -37,6 +40,9 @@ pub struct Uv {
 #[derive(Deserialize)]
 struct Manifest {
     v: u32,
+    /// Missing from an older stage, which then doesn't count.
+    #[serde(default)]
+    triple: Option<String>,
     node: Option<NodeEntry>,
     uv: Option<UvEntry>,
 }
@@ -90,7 +96,8 @@ fn executable(p: &Path) -> bool {
 impl Runtimes {
     /// Reads `<dir>/runtimes.json`. A runtime whose files are missing (or
     /// not executable) is left out, including Node without its `npm`/`npx`
-    /// launchers; a missing or unreadable manifest means neither is there.
+    /// launchers; a missing or unreadable manifest, or one staged for
+    /// another target, means neither is there.
     pub fn load(dir: &Path) -> Self {
         let manifest = match std::fs::read(dir.join(MANIFEST)) {
             Ok(b) => b,
@@ -110,6 +117,15 @@ impl Runtimes {
                 return Self::default();
             }
         };
+        if m.triple.as_deref() != Some(TRIPLE) {
+            tracing::warn!(
+                staged = m.triple.as_deref().unwrap_or("unknown"),
+                expected = TRIPLE,
+                dir = %dir.display(),
+                "bundled runtimes are for another target"
+            );
+            return Self::default();
+        }
         let node = m.node.and_then(|n| {
             let npm = inside(dir, n.npm.as_deref()?)?;
             let npx = inside(dir, n.npx.as_deref()?)?;
@@ -459,7 +475,7 @@ mod tests {
         std::fs::write(
             dir.join(MANIFEST),
             serde_json::json!({
-                "v": 1, "target": "darwin-arm64",
+                "v": 1, "target": "darwin-arm64", "triple": TRIPLE,
                 "node": {"version": "24.21.0", "sha256": "x", "exe": "node/bin/node",
                          "npm_cli": "node/lib/node_modules/npm/bin/npm-cli.js",
                          "npx_cli": "node/lib/node_modules/npm/bin/npx-cli.js",
@@ -528,6 +544,29 @@ mod tests {
         std::fs::write(&path, m.to_string()).unwrap();
         let r = Runtimes::load(old.path());
         assert!(r.node.is_none() && r.uv.is_some());
+    }
+
+    #[test]
+    fn a_stage_for_another_target_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        stage(dir.path(), true, true);
+        assert!(Runtimes::load(dir.path()).complete());
+        let path = dir.path().join(MANIFEST);
+        let mut m: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        // `pnpm runtimes --target linux-arm64` on any other host.
+        let other = if TRIPLE == "aarch64-unknown-linux-gnu" {
+            "x86_64-unknown-linux-gnu"
+        } else {
+            "aarch64-unknown-linux-gnu"
+        };
+        m["triple"] = serde_json::json!(other);
+        std::fs::write(&path, m.to_string()).unwrap();
+        assert_eq!(Runtimes::load(dir.path()), Runtimes::default());
+        // A stage from before the manifest named its triple.
+        m.as_object_mut().unwrap().remove("triple");
+        std::fs::write(&path, m.to_string()).unwrap();
+        assert_eq!(Runtimes::load(dir.path()), Runtimes::default());
     }
 
     #[test]

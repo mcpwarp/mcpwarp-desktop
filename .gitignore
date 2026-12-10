@@ -11,6 +11,9 @@ vite.config.ts.timestamp-*
 /target
 /.cargo/
 /*.dmg
-/src-tauri/runtimes/cache/
-/src-tauri/runtimes/*/*
-!/src-tauri/runtimes/*/.keep
+/*.deb
+/*.AppImage
+/src-tauri/runtimes/*
+!/src-tauri/runtimes/current/
+/src-tauri/runtimes/current/*
+!/src-tauri/runtimes/current/.keep

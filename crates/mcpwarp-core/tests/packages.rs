@@ -23,15 +23,7 @@ fn stage() -> PathBuf {
     if let Some(d) = std::env::var_os("MCPWARP_RUNTIMES_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(d);
     }
-    let name = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "darwin-arm64",
-        ("windows", "x86_64") => "win32-x64",
-        ("linux", "x86_64") => "linux-x64",
-        other => panic!("no runtimes stage for {other:?}"),
-    };
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../src-tauri/runtimes")
-        .join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/runtimes/current")
 }
 
 async fn test_one(pm: &ProcessManager, registry: Registry, package: &str) -> (String, String) {

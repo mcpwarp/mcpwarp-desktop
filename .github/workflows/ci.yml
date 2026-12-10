@@ -140,7 +140,7 @@ jobs:
           $tmp = Join-Path $profileDir "AppData\Local\Temp"
           $stage = Join-Path $profileDir "AppData\Local\mcpwarp\runtimes"
           New-Item -ItemType Directory -Force -Path $tmp, $stage | Out-Null
-          Copy-Item -Recurse -Force "src-tauri\runtimes\${{ matrix.stage }}\*" $stage
+          Copy-Item -Recurse -Force "src-tauri\runtimes\current\*" $stage
           # Cargo and rustup find their homes through USERPROFILE unless told.
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
           $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }

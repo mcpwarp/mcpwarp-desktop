@@ -8,18 +8,27 @@ someone presses Publish on the draft.
 |---|---|---|
 | macOS arm64 | `.dmg` (and the `.app` inside it) | `macos-latest` |
 | Windows x64 | NSIS `-setup.exe` and `.msi` | `windows-latest` |
-| Linux x64 | `.deb` and `.AppImage` | `ubuntu-22.04` |
+| Linux x64 | `mcpwarp_<v>_amd64.deb` and `mcpwarp_<v>_amd64.AppImage` | `ubuntu-22.04` |
+| Linux arm64 | `mcpwarp_<v>_arm64.deb` and `mcpwarp_<v>_aarch64.AppImage` (expected names, from Tauri's naming; not yet confirmed by a run) | `ubuntu-22.04-arm` |
 
 **No macOS x86_64 build yet** (docs/PHASE3.md §9, decision 4): Intel Macs
 are left out until users ask, and there is no universal build. Adding one
 is a matrix row (`x86_64-apple-darwin`, `macos-latest`; the rows are in the
-`prepare` job's "Build matrix" step) plus a `darwin-x64` stage in
-`scripts/runtimes.mjs`, the lock and `tauri.macos.conf.json`.
+`prepare` job's "Build matrix" step), a `darwin-x64` stage in
+`scripts/runtimes.mjs` and the lock, and a `darwin-x64` option in the
+workflow's `platforms` input.
 
-**Linux glibc floor: 2.35.** The app binary links against the glibc of the
-runner that builds it (`ubuntu-22.04`), so the floor moves with that image:
-switching the release job to a newer Ubuntu raises it, and when GitHub
-retires 22.04 the floor goes up with whatever replaces it.
+**No Windows arm64 build yet.** Its runtimes are in the script and the lock
+(`win32-arm64`), so it is a matrix row away (`aarch64-pc-windows-msvc`, a
+Windows arm64 runner, `nsis,msi`). Until then `platforms=win32-arm64`
+fails in `prepare` with "nothing to build".
+
+**Linux glibc floor: 2.35, x64 and arm64 alike.** The app binary links
+against the glibc of the runner that builds it (`ubuntu-22.04` and
+`ubuntu-22.04-arm`), so the floor moves with those images: switching the
+release job to a newer Ubuntu raises it, and when GitHub retires 22.04 the
+floor goes up with whatever replaces it. The bundled tools need less (Node
+24's Linux builds and uv's aarch64 build: glibc 2.28).
 
 ## Cutting a release
 
@@ -30,16 +39,24 @@ retires 22.04 the floor goes up with whatever replaces it.
    `git tag v0.2.0 && git push origin v0.2.0`.
 3. The `prepare` job checks that the tag is exactly `v` + that version,
    then creates the draft release `v<version>` (or reuses it on a re-run).
-   The three builds upload into that one draft.
+   Every build uploads into that one draft.
 4. Go through the checklist below, then publish the draft. Publishing is
    what announces it: running apps (with "Check for updates" on) show
    "Update available" within a day.
 
-A manual run (**Actions → release → Run workflow**) builds all three from
-any branch, unsigned, and keeps the installers as workflow artifacts on the
-run page; it never creates or touches a release. Use it to try the
-pipeline without a tag. With **signed** ticked it is a signed dry run
-instead (below).
+A manual run (**Actions → release → Run workflow**) builds from any branch,
+unsigned, and keeps each build's installers as the workflow artifact
+`bundles-<stage>` (e.g. `bundles-linux-arm64`) for 3 days; it never
+creates or touches a release. Use it to try the pipeline without a tag.
+**platforms** picks the builds: `all` (the default), a whole OS (`linux`,
+`win32`) or one stage (`linux-arm64`, `linux-x64`, `win32-arm64`,
+`win32-x64`, `darwin-arm64`). A choice with no build row fails in
+`prepare`. With **signed** ticked it is a signed dry run instead (below).
+
+```sh
+gh workflow run release.yml --ref <branch> -f platforms=linux-arm64
+gh run download <run-id> -n bundles-linux-arm64   # the installers land in deb/ and appimage/
+```
 
 Each build runs `pnpm runtimes --target <triple>` first (downloads Node and
 uv and checks them against `scripts/runtimes.lock.json`; a checksum
@@ -49,7 +66,8 @@ re-signing on macOS).
 
 ### Signed dry run
 
-A manual run with **signed** ticked builds macOS arm64 alone, in the
+A manual run with **signed** ticked builds macOS arm64 alone (leave
+**platforms** at `all` or pick `darwin-arm64`; anything else fails), in the
 `release` environment, signed, notarized and stapled exactly as on a tag
 (app and DMG), but without a release: the draft step and the release asset
 swap are skipped, and the DMG is kept as the workflow artifact
@@ -94,6 +112,8 @@ checklist below.
 - **Linux** (Ubuntu 22.04 or newer): `sudo apt install ./mcpwarp_<v>_amd64.deb`,
   start it from the menu; separately `chmod +x mcpwarp_<v>_amd64.AppImage`
   and run it. A package server works in both; Quit leaves no `node`/`uv`.
+  The same on an arm64 machine with `mcpwarp_<v>_arm64.deb` and
+  `mcpwarp_<v>_aarch64.AppImage`.
 
 ## ws-mixer version
 
@@ -232,7 +252,7 @@ out:
 
 Not configured; installers are unsigned and SmartScreen warns on first
 run. When it is: a certificate thumbprint or a `signCommand` (e.g. Azure
-Trusted Signing) under `bundle.windows` in `tauri.windows.conf.json`, its
+Trusted Signing) under `bundle.windows` in a new `tauri.windows.conf.json`, its
 secrets in the `release` environment, exported in the commented placeholder
 step of `release.yml`. The bundled `node.exe`/`uv.exe` need no re-signing
 (upstream-signed; Windows doesn't check nested executables).

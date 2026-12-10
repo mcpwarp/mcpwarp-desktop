@@ -1,12 +1,15 @@
 # Installers (docs/RELEASING.md): macOS arm64 DMG, Windows x64 NSIS + MSI,
-# Linux x64 deb + AppImage (docs/PHASE3.md §9, decision 4; no macOS x86_64).
+# Linux x64 and arm64 deb + AppImage (docs/PHASE3.md §9, decision 4; no
+# macOS x86_64). The runtimes stage for Windows arm64 too, but it has no
+# build row yet.
 #
-# A `v*` tag push builds into one draft GitHub release, with the Apple
-# signing secrets from the `release` environment (unsigned while they don't
-# exist). A manual run builds unsigned and uploads workflow artifacts only;
-# with "signed" ticked it is a signed dry run instead: the macOS build
-# alone, signed and notarized with the `release` secrets like a tag run,
-# its DMG kept as a workflow artifact. No manual run touches a release.
+# A `v*` tag push builds every row into one draft GitHub release, with the
+# Apple signing secrets from the `release` environment (unsigned while they
+# don't exist). A manual run builds the rows "platforms" picks, unsigned,
+# and keeps each row's installers as a workflow artifact for 3 days; with
+# "signed" ticked it is a signed dry run instead: the macOS build alone,
+# signed and notarized with the `release` secrets like a tag run, its DMG
+# kept as a workflow artifact. No manual run touches a release.
 name: release
 
 on:
@@ -18,6 +21,11 @@ on:
         description: "Signed dry run: macOS only, signed and notarized, no release"
         type: boolean
         default: false
+      platforms:
+        description: "Which builds (manual runs; a signed dry run is macOS only)"
+        type: choice
+        default: all
+        options: [all, linux, win32, linux-arm64, linux-x64, win32-arm64, win32-x64, darwin-arm64]
 
 permissions:
   contents: read
@@ -34,7 +42,7 @@ defaults:
     shell: bash
 
 jobs:
-  # One job checks the inputs and creates the draft, so the three builds
+  # One job checks the inputs and creates the draft, so the builds
   # upload into the same release instead of racing to create one each.
   prepare:
     runs-on: ubuntu-latest
@@ -67,22 +75,30 @@ jobs:
           fi
           echo "version=$conf" >> "$GITHUB_OUTPUT"
 
-      # The build rows, or only the macOS ones for a signed dry run (nothing
+      # The build rows "platforms" picks (a whole OS or one stage; tag pushes
+      # take all), and only the macOS ones for a signed dry run (nothing
       # else signs yet). Built here because a matrix `exclude` can't drop
       # rows that come from `include`.
       - name: Build matrix
         id: matrix
         env:
           SIGNED: ${{ inputs.signed == true }}
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
         run: |
-          matrix=$(jq -nc --argjson signed "$SIGNED" '[
+          matrix=$(jq -nc --argjson signed "$SIGNED" --arg p "$PLATFORMS" '[
             {os: "macos-latest", target: "aarch64-apple-darwin", stage: "darwin-arm64", bundles: "app,dmg"},
             {os: "windows-latest", target: "x86_64-pc-windows-msvc", stage: "win32-x64", bundles: "nsis,msi"},
-            # The oldest supported runner: the glibc floor of the app binary
+            # The oldest supported runners: the glibc floor of the app binary
             # is that of the build machine (2.35 on 22.04), above what Node
-            # itself needs (2.28). It moves up when this image changes.
-            {os: "ubuntu-22.04", target: "x86_64-unknown-linux-gnu", stage: "linux-x64", bundles: "deb,appimage"}
-          ] | map(select(($signed | not) or (.os | startswith("macos")))) | {include: .}')
+            # and uv themselves need (2.28). It moves up when this image changes.
+            {os: "ubuntu-22.04", target: "x86_64-unknown-linux-gnu", stage: "linux-x64", bundles: "deb,appimage"},
+            {os: "ubuntu-22.04-arm", target: "aarch64-unknown-linux-gnu", stage: "linux-arm64", bundles: "deb,appimage"}
+          ] | map(select(($signed | not) or (.os | startswith("macos"))))
+            | map(select($p == "all" or .stage == $p or (.stage | startswith($p + "-"))))
+            | {include: .}')
+          if [ "$(jq '.include | length' <<<"$matrix")" -eq 0 ]; then
+            echo "::error::nothing to build for platforms=$PLATFORMS, signed=$SIGNED (a signed dry run is macOS only; Windows arm64 has no build row yet)"; exit 1
+          fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
       - name: Draft release
@@ -250,24 +266,23 @@ jobs:
 
       # Windows signing is not configured yet. When it is: a code-signing
       # certificate (or Azure Trusted Signing) through `bundle.windows`
-      # (`certificateThumbprint`/`signCommand`) in tauri.windows.conf.json,
+      # (`certificateThumbprint`/`signCommand`) in a tauri.windows.conf.json,
       # with its secrets in the `release` environment, exported here the
       # same way as the Apple ones.
       # - name: Signing secrets (Windows)
       #   if: runner.os == 'Windows' && github.event_name == 'push'
       #   run: ...
 
-      # Tag runs upload into the draft `prepare` made; unsigned manual runs
-      # keep the installers as workflow artifacts. A signed dry run has no
-      # release id either, so this only builds; its DMG is kept further down,
-      # once notarized (the one this would keep is not).
+      # Tag runs upload into the draft `prepare` made. Manual runs have no
+      # release id, so this only builds: unsigned ones keep the installers
+      # once the checks below pass, a signed dry run keeps its DMG once
+      # notarized.
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           releaseId: ${{ needs.prepare.outputs.release_id }}
           uploadUpdaterJson: false
-          uploadWorkflowArtifacts: ${{ github.event_name == 'workflow_dispatch' && !inputs.signed }}
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       # Tauri notarizes and staples the .app, not the DMG around it. Notarize
@@ -324,9 +339,12 @@ jobs:
 
       # Resources keep their mode in both formats (the bundler copies with
       # fs::copy and writes the deb's tar with the user exec bit kept); this
-      # checks it on the real artifacts.
+      # checks it on the real artifacts. The app treats a stage for another
+      # target as missing, so the manifest's triple must be this row's.
       - name: Exec bits survive in the deb and the AppImage (Linux)
         if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           bundle=target/${{ matrix.target }}/release/bundle
           bins="runtimes/node/bin/node runtimes/node/bin/npm runtimes/node/bin/npx runtimes/uv/uv runtimes/uv/uvx"
@@ -347,7 +365,28 @@ jobs:
             ls -l "$f"
           done
           "$dir/squashfs-root/usr/lib/mcpwarp/runtimes/node/bin/node" --version
+          manifest="$dir/squashfs-root/usr/lib/mcpwarp/runtimes/runtimes.json"
+          jq -e --arg t "$TARGET" '.triple == $t' "$manifest" >/dev/null \
+            || { echo "::error::bundled runtimes.json doesn't record $TARGET (triple: $(jq -r .triple "$manifest" 2>/dev/null))"; exit 1; }
           rm -rf "$dir"
+
+      # After every check, so a failed build keeps nothing. One artifact per
+      # row; each row's bundles match only its own patterns. Installers are
+      # compressed already.
+      - name: Keep the installers (unsigned manual run)
+        if: github.event_name == 'workflow_dispatch' && !inputs.signed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundles-${{ matrix.stage }}
+          path: |
+            target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            target/${{ matrix.target }}/release/bundle/nsis/*-setup.exe
+            target/${{ matrix.target }}/release/bundle/msi/*.msi
+            target/${{ matrix.target }}/release/bundle/deb/*.deb
+            target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
 
       - name: Remove the signing keychain (macOS)
         if: always() && runner.os == 'macOS' && env.SIGNING_KEYCHAIN != ''

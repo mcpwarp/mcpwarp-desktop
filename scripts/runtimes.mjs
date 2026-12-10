@@ -6,9 +6,10 @@
 //   node scripts/runtimes.mjs update --node <v> --uv <v> [--no-gpg]
 //                                                     rewrite the lock from upstream
 //
-// <t> is a stage name (darwin-arm64, win32-x64, linux-x64) or a Rust target
-// triple; default TAURI_ENV_TARGET_TRIPLE (set by the Tauri CLI for
-// beforeBuildCommand), else the host.
+// <t> is a stage name (darwin-arm64, win32-arm64, win32-x64, linux-arm64,
+// linux-x64) or a Rust target triple; default TAURI_ENV_TARGET_TRIPLE (set by
+// the Tauri CLI for beforeBuildCommand), else the host. Whichever it is, it
+// is staged into src-tauri/runtimes/current/, which `bundle.resources` maps.
 //
 // Archives are untrusted: each is extracted into its own new directory under
 // src-tauri/runtimes/cache/, only the files we need are copied out, and
@@ -27,10 +28,12 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const LOCK = path.join(ROOT, "scripts", "runtimes.lock.json");
 const RUNTIMES = path.join(ROOT, "src-tauri", "runtimes");
 const CACHE = path.join(RUNTIMES, "cache");
+/** The one stage; its runtimes.json names the target it holds. */
+const CURRENT = path.join(RUNTIMES, "current");
 /** Per request, including the body: a stalled download fails instead of hanging the build. */
 const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 
-/** Phase 3 ships these three (PHASE3.md §9, decision 4). */
+/** Every target a runtimes stage exists for (PHASE3.md §9, decision 4, plus Windows and Linux arm64). */
 const TARGETS = {
   "darwin-arm64": {
     triple: "aarch64-apple-darwin",
@@ -46,6 +49,16 @@ const TARGETS = {
     triple: "x86_64-unknown-linux-gnu",
     node: (v) => `node-v${v}-linux-x64.tar.gz`,
     uv: "uv-x86_64-unknown-linux-gnu.tar.gz",
+  },
+  "linux-arm64": {
+    triple: "aarch64-unknown-linux-gnu",
+    node: (v) => `node-v${v}-linux-arm64.tar.gz`,
+    uv: "uv-aarch64-unknown-linux-gnu.tar.gz",
+  },
+  "win32-arm64": {
+    triple: "aarch64-pc-windows-msvc",
+    node: (v) => `node-v${v}-win-arm64.zip`,
+    uv: "uv-aarch64-pc-windows-msvc.zip",
   },
 };
 
@@ -270,6 +283,8 @@ function manifest(target, lock) {
   return {
     v: 1,
     target,
+    // The app loads a stage only when this is the triple it was built for.
+    triple: TARGETS[target].triple,
     node: { version: lock.node.version, sha256: lock.node.artifacts[target].sha256, ...l.node },
     uv: { version: lock.uv.version, sha256: lock.uv.artifacts[target].sha256, ...l.uv },
   };
@@ -326,10 +341,10 @@ async function cmdFetch(opts) {
   }
   const t = TARGETS[target];
   const want = manifest(target, lock);
-  const out = path.join(RUNTIMES, target);
-  if (await staged(out, want)) {
+  // The manifest names the target, so another platform's stage is replaced.
+  if (await staged(CURRENT, want)) {
     console.log(`runtimes: ${target} already staged (node ${want.node.version}, uv ${want.uv.version})`);
-    sign(out, target);
+    sign(CURRENT, target);
     return;
   }
   const nodeFile = t.node(lock.node.version);
@@ -354,39 +369,34 @@ async function cmdFetch(opts) {
     await fs.writeFile(path.join(tmp, "runtimes.json"), `${JSON.stringify(want, null, 2)}\n`);
     // Keeps the resource path valid on a fresh clone (committed).
     await fs.writeFile(path.join(tmp, ".keep"), "");
-    await fs.rm(out, { recursive: true, force: true });
-    await fs.rename(tmp, out);
+    await fs.rm(CURRENT, { recursive: true, force: true });
+    await fs.rename(tmp, CURRENT);
   } finally {
     for (const d of [tmp, ...extracted]) await fs.rm(d, { recursive: true, force: true });
   }
-  console.log(`runtimes: staged ${target} in ${path.relative(ROOT, out)}`);
-  await report(target, out);
-  sign(out, target);
+  console.log(`runtimes: staged ${target} in ${path.relative(ROOT, CURRENT)}`);
+  await report(CURRENT);
+  sign(CURRENT, target);
 }
 
-async function report(target, dir) {
+async function report(dir) {
   const m = await readManifest(dir);
   if (!m) {
-    console.log(`${target}: not staged`);
+    console.log(`${path.relative(ROOT, dir)}: nothing staged`);
     return false;
   }
   const node = await sizeOf(path.join(dir, "node"));
   const uv = await sizeOf(path.join(dir, "uv"));
-  console.log(`${target}: node ${m.node.version} (${mb(node)}), uv ${m.uv.version} (${mb(uv)}), total ${mb(node + uv)}`);
+  console.log(`${m.target}: node ${m.node.version} (${mb(node)}), uv ${m.uv.version} (${mb(uv)}), total ${mb(node + uv)}`);
   return true;
 }
 
 async function cmdCheck(opts) {
   const target = resolveTarget(opts.target);
   const lock = await readLock();
-  const others = Object.keys(TARGETS).filter((t) => t !== target);
-  const dir = path.join(RUNTIMES, target);
-  await report(target, dir);
-  const ok = lock.node.artifacts[target] && lock.uv.artifacts[target] && (await staged(dir, manifest(target, lock)));
+  await report(CURRENT);
+  const ok = lock.node.artifacts[target] && lock.uv.artifacts[target] && (await staged(CURRENT, manifest(target, lock)));
   console.log(ok ? `${target}: matches the lock` : `${target}: missing or out of date; run \`pnpm runtimes --target ${target}\``);
-  for (const t of others) {
-    if (await readManifest(path.join(RUNTIMES, t))) await report(t, path.join(RUNTIMES, t));
-  }
   if (!ok) process.exitCode = 1;
 }
 

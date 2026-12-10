@@ -536,23 +536,27 @@ scripts (two dialects for Windows).
 
 | pnpm script | Does |
 |---|---|
-| `pnpm runtimes` = `node scripts/runtimes.mjs fetch [--target <t>]` | `<t>` is a stage name (`darwin-arm64`, `win32-x64`, `linux-x64`) or a Rust triple; else `TAURI_ENV_TARGET_TRIPLE` (the Tauri CLI sets it for `beforeBuildCommand`, confirmed in the config reference), else the host. Downloads into `src-tauri/runtimes/cache/`, checks sha256 against `scripts/runtimes.lock.json` (a mismatch deletes the download and exits 1, which fails `tauri build`), extracts each archive into its own new folder, copies only what's needed (below), refuses symlinks in the result, signs (macOS, `scripts/sign-runtimes.sh`, a no-op without `APPLE_SIGNING_IDENTITY`), writes `src-tauri/runtimes/<os>-<arch>/`. Idempotent: does nothing if the stage's `runtimes.json` matches the lock. |
-| `node scripts/runtimes.mjs check [--target <t>]` (or `--check`) | Reports what is staged, with sizes; exits 1 if `<t>` is missing or doesn't match the lock. |
+| `pnpm runtimes` = `node scripts/runtimes.mjs fetch [--target <t>]` | `<t>` is a stage name (`darwin-arm64`, `win32-arm64`, `win32-x64`, `linux-arm64`, `linux-x64`) or a Rust triple; else `TAURI_ENV_TARGET_TRIPLE` (the Tauri CLI sets it for `beforeBuildCommand`, confirmed in the config reference), else the host. Downloads into `src-tauri/runtimes/cache/`, checks sha256 against `scripts/runtimes.lock.json` (a mismatch deletes the download and exits 1, which fails `tauri build`), extracts each archive into its own new folder, copies only what's needed (below), refuses symlinks in the result, signs (macOS, `scripts/sign-runtimes.sh`, a no-op without `APPLE_SIGNING_IDENTITY`), writes `src-tauri/runtimes/current/`. Idempotent: does nothing if the stage's `runtimes.json` matches the lock for `<t>` (it names the target, its Rust triple, versions and checksums, so a stage for another target or version is replaced). |
+| `node scripts/runtimes.mjs check [--target <t>]` (or `--check`) | Reports what is staged, with sizes; exits 1 if `current` doesn't hold `<t>` as the lock has it. |
 | `pnpm runtimes:update --node <v> --uv <v>` | Rewrites the lock from upstream: Node `SHASUMS256.txt`, verified with `gpgv` against the keyring Node publishes for it (`nodejs/release-keys`, `gpg-only-active-keys/pubring.kbx`, pinned in the script to commit `481637f8…` and its sha256, so a keyring change is a reviewed diff too; the user's own keyring is never touched; `--no-gpg` skips it), checksums checked against `^[0-9a-f]{64}$`, uv `.sha256` files. Version bumps are a reviewed lock-file diff. |
 
-One stage per target, `src-tauri/runtimes/<os>-<arch>/` (Node's platform
-names). `tauri.conf.json` has `"beforeBuildCommand": "pnpm runtimes && pnpm build"`;
-the resource mapping is per OS, in the platform config files Tauri merges
-into it (one arch per OS in phase 3, §9 decision 4):
+One stage, `src-tauri/runtimes/current/`, whatever the target (stage names
+are Node's platform names; `runtimes.json` says which one `current`
+holds). A build is for one target, so one folder is enough, and one
+resource mapping in `tauri.conf.json` covers every OS and arch, next to
+`"beforeBuildCommand": "pnpm runtimes && pnpm build"`:
 
 ```json
-// tauri.macos.conf.json (windows: runtimes/win32-x64/, linux: runtimes/linux-x64/)
-"bundle": { "resources": { "runtimes/darwin-arm64/": "runtimes/" } }
+"bundle": { "resources": { "runtimes/current/": "runtimes/" } }
 ```
 
-`.gitignore`: `/src-tauri/runtimes/cache/`, `/src-tauri/runtimes/*/*`,
-`!/src-tauri/runtimes/*/.keep`. The committed `.keep` in each of the three
-stage folders keeps the resource path valid on a fresh clone (tauri-build
+(Phase 3 first had one folder per stage, mapped per OS in
+`tauri.<os>.conf.json`; that stopped working with two arches on one OS.)
+
+`.gitignore`: `/src-tauri/runtimes/*`, `!/src-tauri/runtimes/current/`,
+`/src-tauri/runtimes/current/*`, `!/src-tauri/runtimes/current/.keep`
+(the cache and any old per-stage folders stay ignored). The committed
+`.keep` in `current` keeps the resource path valid on a fresh clone (tauri-build
 fails on a missing one), so `cargo test --workspace` and `pnpm tauri dev`
 work without downloads (the app then reports the runtimes missing, §3
 Resolution). tauri-build copies resources into `target/<profile>/` on every
@@ -566,7 +570,7 @@ ship one DMG per arch (the Tauri CI matrix already does this).
 ### Stage layout (bundle `Resources/runtimes/`)
 
 ```
-runtimes.json      {"v":1,"target":"darwin-arm64",
+runtimes.json      {"v":1,"target":"darwin-arm64","triple":"aarch64-apple-darwin",
                     "node":{"version":"24.21.0","sha256":"…","exe":"node/bin/node",
                             "npm_cli":"node/lib/node_modules/npm/bin/npm-cli.js",
                             "npx_cli":"node/lib/node_modules/npm/bin/npx-cli.js",
@@ -607,14 +611,20 @@ Rust has no per-OS layout logic.
 
 The Tauri layer (`src-tauri/src/runtimes.rs`) picks the first folder with a
 `runtimes.json`, in debug builds only: `MCPWARP_RUNTIMES_DIR` (tests, dev),
-then `src-tauri/runtimes/<os>-<arch>` (so a fresh `pnpm runtimes` wins over
+then `src-tauri/runtimes/current` (so a fresh `pnpm runtimes` wins over
 a stale copy tauri-build left in `target/debug/runtimes`); then
 `app.path().resolve("runtimes", BaseDirectory::Resource)`. A debug app
 built on another machine has no such source folder and uses its
 resources. `mcpwarp_core::processes::Runtimes::load` reads the
 manifest into `Runtimes { node: Option<Node{version, exe, npm_cli, npx_cli}>, uv: Option<Uv{version, uv, uvx}> }`
 with absolute paths, checking each file exists (and, on Unix, is
-executable) and that no manifest path leaves the folder. Resolved once at
+executable) and that no manifest path leaves the folder. A manifest whose
+`triple` isn't the one `mcpwarp-core` was compiled for (its `build.rs`
+passes Cargo's `TARGET` in) loads as neither runtime, with a warning:
+after `pnpm runtimes --target linux-arm64` on a Mac, `tauri dev` and the
+runtime tests report them missing instead of failing every spawn with an
+exec-format error, and a release bundled with the wrong stage reports them
+missing too. Resolved once at
 startup, logged (`bundled runtimes dir=… node=… uv=…`) and handed to the
 `ProcessManager` (`with_runtimes`). A runtime that's missing is `None`;
 custom commands then fall back to the system's tools (3a behaviour, below);
@@ -769,7 +779,7 @@ Dropped from upstream: `get-task-allow` (notarization),
 (add back only if a JIT crash shows up in 3b testing).
 
 **Deploy-time re-signing.** `pnpm runtimes` (the `beforeBuildCommand`)
-runs `scripts/sign-runtimes.sh src-tauri/runtimes/darwin-arm64` on macOS
+runs `scripts/sign-runtimes.sh src-tauri/runtimes/current` on macOS
 after staging, and again on an already-staged tree, so setting the identity
 later still signs. Without `APPLE_SIGNING_IDENTITY` it prints a line and
 exits 0. With it:
@@ -847,7 +857,9 @@ on `ubuntu-22.04`, the oldest GitHub runner, so the floor moves up with that
 image (a newer release runner, or GitHub retiring 22.04); that is higher than what the
 bundled tools need (Node 24's official linux-x64 build: glibc ≥ 2.28,
 kernel ≥ 4.18, built on RHEL 8; uv's `x86_64-unknown-linux-gnu`:
-manylinux_2_17, glibc ≥ 2.17). No musl/Alpine.
+manylinux_2_17, glibc ≥ 2.17; uv's `aarch64-unknown-linux-gnu`:
+manylinux_2_28, glibc ≥ 2.28). The arm64 build runs on `ubuntu-22.04-arm`
+(glibc 2.35 too), so the floor is the same on both arches. No musl/Alpine.
 
 **Exec bits survive, no `chmod` at startup.** From the tauri-bundler source:
 resources are copied with `std::fs::copy` (keeps the mode on Unix); the
@@ -1551,7 +1563,7 @@ Answered 2026-10-11 by the product owner; the questions are kept for context.
 | 1 | No. "Stop all traffic" closes the tunnel only; child processes keep running. |
 | 2 | No bundled CPython. uv downloads it on the first PyPI install. A later version picker per package is wanted (a dropdown to change the pinned version), so keep the version pin a first-class field. |
 | 3 | Updates are explicit only: an "Update available" action the user clicks. Never automatic. |
-| 4 | Separate installers. Phase 3 ships macOS arm64, Windows x64, Linux x64 (deb + AppImage). No macOS x86_64 until users ask; no universal build. |
+| 4 | Separate installers. Phase 3 ships macOS arm64, Windows x64, Linux x64 (deb + AppImage). No macOS x86_64 until users ask; no universal build. Later: Linux arm64 (deb + AppImage) ships too; Windows arm64 runtimes are in the lock, with no build row yet. |
 | 5 | Custom command stays developer-only. Regular users only: no support for private registries or the user's `~/.npmrc` / `uv.toml`. |
 
 1. **Should "Stop all traffic" also stop package servers?** This doc says
