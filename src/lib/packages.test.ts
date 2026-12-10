@@ -1,21 +1,30 @@
 import { describe, expect, it } from "vitest";
-import type { PackageTestResult } from "./api";
+import type { PackageLookup, PackageTestResult } from "./api";
 import {
   canAddAnyway,
   envChanges,
   exactVersion,
   isSnippet,
   listKey,
+  lookupLine,
+  mergeRows,
+  nextVersion,
   normalizePypi,
   offersWebServer,
   packageLabel,
   parseInput,
+  refill,
+  snippetFill,
   stepOf,
   stepState,
   suggestPackageName,
   suggestText,
+  textForRegistry,
   validPackageName,
   verdict,
+  versionFromLookup,
+  type VersionSource,
+  type VersionState,
 } from "./packages";
 // Shared with mcpwarp-core's processes::packages::input, so both sides agree.
 import cases from "../../tests/fixtures/package-input.json";
@@ -67,6 +76,269 @@ describe("parseInput", () => {
     expect(isSnippet("@scope/x@1.0.0")).toBe(false);
     expect(isSnippet("uvx mcp-server-fetch")).toBe(true);
     expect(isSnippet('{"command":"npx"}')).toBe(true);
+  });
+});
+
+describe("pasting into the Package field", () => {
+  const pick = (input: string, to: "npm" | "pypi") => textForRegistry(input, parseInput(input), to);
+
+  it("reads a command without changing the text", () => {
+    const input = "uvx mcp-for-blender";
+    expect(parseInput(input)).toMatchObject({
+      ok: true,
+      value: { registry: "pypi", package: "mcp-for-blender", version: null },
+    });
+    expect(snippetFill(input)).toEqual({
+      registry: "pypi",
+      package: "mcp-for-blender",
+      args: "",
+      rows: [],
+      command: "",
+      name: null,
+    });
+    // The toggle agreeing with the text leaves the text alone.
+    expect(pick(input, "pypi")).toBe(input);
+  });
+
+  it("fills options from a command", () => {
+    expect(snippetFill("npx -y @scope/pkg@1.2.3 --flag x")).toEqual({
+      registry: "npm",
+      package: "@scope/pkg",
+      args: "--flag\nx",
+      rows: [],
+      command: "",
+      name: null,
+    });
+  });
+
+  it("fills name and settings from a JSON snippet, dropping placeholder values", () => {
+    const json = JSON.stringify({
+      mcpServers: {
+        blender: { command: "uvx", args: ["mcp-for-blender"], env: { TOKEN: "<YOUR_TOKEN>", PORT: "9876" } },
+      },
+    });
+    expect(snippetFill(json)).toEqual({
+      registry: "pypi",
+      package: "mcp-for-blender",
+      args: "",
+      rows: [
+        { name: "TOKEN", value: "" },
+        { name: "PORT", value: "9876" },
+      ],
+      command: "",
+      name: "blender",
+    });
+    expect(pick(json, "npm")).toBe("mcp-for-blender");
+  });
+
+  it("fills nothing from a plain name or text it can't read", () => {
+    expect(snippetFill("mcp-for-blender")).toBeNull();
+    expect(snippetFill("@scope/x@1.0.0")).toBeNull();
+    expect(snippetFill("docker run mcp/fetch")).toBeNull();
+  });
+
+  describe("filling again", () => {
+    const github = "npx -y @modelcontextprotocol/server-github";
+    const first = snippetFill(github);
+    const token = [{ name: "GITHUB_TOKEN", value: "ghp_typed" }];
+
+    it("fills everything the first time, and for another package", () => {
+      expect(refill(null, first, [])).toEqual({ args: "", rows: [], command: "", name: null });
+      expect(refill(first, snippetFill("npx -y @modelcontextprotocol/server-everything stdio"), token)).toEqual({
+        args: "stdio",
+        rows: [],
+        command: "",
+        name: null,
+      });
+      expect(refill(first, snippetFill("uvx server-github"), token)).toMatchObject({ rows: [] });
+    });
+
+    it("fills nothing for an edit or a paste that reads the same", () => {
+      expect(refill(first, snippetFill(`${github} `), token)).toEqual({});
+      expect(refill(first, snippetFill("npx --yes  @modelcontextprotocol/server-github"), token)).toEqual({});
+      expect(refill(first, snippetFill(github), token)).toEqual({});
+      // Only the version: that's the Version field's.
+      expect(refill(first, snippetFill(`${github}@2025.4.8`), token)).toEqual({});
+      expect(refill(first, null, token)).toEqual({});
+    });
+
+    it("fills only the options when only the options changed, keeping a token typed below", () => {
+      expect(refill(first, snippetFill(`${github} --toolsets repos`), token)).toEqual({ args: "--toolsets\nrepos" });
+      expect(refill(first, snippetFill(`${github} ~/Documents`), token)).toEqual({ args: "~/Documents" });
+    });
+
+    describe("a JSON snippet's settings", () => {
+      const json = (args: string[], env: Record<string, string>) =>
+        snippetFill(
+          JSON.stringify({ mcpServers: { github: { command: "npx", args: ["-y", "server-github", ...args], env } } }),
+        );
+      const pasted = json([], { GITHUB_TOKEN: "<YOUR_TOKEN>", HOST: "github.com" });
+      const typed = [
+        { name: "GITHUB_TOKEN", value: "ghp_typed" },
+        { name: "HOST", value: "github.com" },
+        { name: "MINE", value: "kept" },
+      ];
+
+      it("stay as typed when only the args changed", () => {
+        const next = json(["--read-only"], { GITHUB_TOKEN: "<YOUR_TOKEN>", HOST: "github.com" });
+        expect(refill(pasted, next, typed)).toEqual({ args: "--read-only" });
+      });
+
+      it("keep typed values when a setting is added, and take a changed value from the text", () => {
+        const next = json([], { GITHUB_TOKEN: "<TOKEN>", HOST: "ghe.example.com", ORG: "acme" });
+        expect(refill(pasted, next, typed)).toEqual({
+          rows: [
+            { name: "GITHUB_TOKEN", value: "ghp_typed" },
+            { name: "HOST", value: "ghe.example.com" },
+            { name: "MINE", value: "kept" },
+            { name: "ORG", value: "acme" },
+          ],
+        });
+      });
+
+      it("drop a setting the text took out, unless a value was typed there", () => {
+        expect(mergeRows(typed, pasted!.rows, [])).toEqual([
+          { name: "GITHUB_TOKEN", value: "ghp_typed" },
+          { name: "MINE", value: "kept" },
+        ]);
+      });
+    });
+  });
+
+  it("picking the other registry by hand leaves just the package name", () => {
+    expect(pick("uvx mcp-for-blender", "npm")).toBe("mcp-for-blender");
+    expect(pick("uvx mcp-server-fetch@2025.4.7 --ignore-robots-txt", "npm")).toBe("mcp-server-fetch");
+    expect(pick("npx -y server-x --flag", "pypi")).toBe("server-x");
+    // A name that doesn't say, or text that doesn't parse: the toggle decides.
+    expect(pick("mcp-for-blender", "npm")).toBe("mcp-for-blender");
+    expect(pick("uvx", "npm")).toBe("uvx");
+    expect(textForRegistry("", null, "npm")).toBe("");
+    // The name itself is one registry's: the other can't be picked.
+    expect(pick("@scope/x", "pypi")).toBeNull();
+    expect(pick("npx -y @scope/x", "pypi")).toBeNull();
+    expect(pick("mcp-server-fetch==2025.4.7", "npm")).toBeNull();
+  });
+});
+
+describe("the Version field follows the Package field", () => {
+  const playwright = "npm @playwright/mcp";
+  const pinned = (pin: string | null) => ({ key: playwright, pin });
+  const state = (version: string, from: VersionSource | null, more: Partial<VersionState> = {}): VersionState => ({
+    version,
+    touched: false,
+    from,
+    latestFor: null,
+    ...more,
+  });
+
+  it("takes the version a paste names", () => {
+    expect(nextVersion(state("", { key: "npm ", pin: null }), pinned("0.0.41"))).toEqual(
+      state("0.0.41", pinned("0.0.41")),
+    );
+  });
+
+  it("follows the version as the text changes", () => {
+    expect(nextVersion(state("0.0.41", pinned("0.0.41")), pinned("0.0.42"))).toEqual(state("0.0.42", pinned("0.0.42")));
+  });
+
+  it("empties for the lookup's latest once the text names none, unless another was typed", () => {
+    const emptied = nextVersion(state("0.0.41", pinned("0.0.41")), pinned(null));
+    expect(emptied).toEqual(state("", pinned(null)));
+    expect(versionFromLookup(emptied, "0.0.45")).toEqual(state("0.0.45", pinned(null), { latestFor: playwright }));
+    const typed = state("0.0.40", pinned("0.0.41"), { touched: true });
+    expect(nextVersion(typed, pinned(null))).toEqual({ ...typed, from: pinned(null) });
+  });
+
+  it("doesn't carry one package's version to another", () => {
+    const typed = state("1.0.0", { key: "npm a", pin: null }, { touched: true, latestFor: "npm a" });
+    expect(nextVersion(typed, { key: "npm b", pin: null })).toEqual(state("", { key: "npm b", pin: null }));
+    expect(nextVersion(typed, { key: "pypi a", pin: null })).toEqual(state("", { key: "pypi a", pin: null }));
+    expect(nextVersion(typed, { key: "npm b", pin: "2.0.0" })).toEqual(state("2.0.0", { key: "npm b", pin: "2.0.0" }));
+  });
+
+  it("keeps a typed or cleared version while the text's version stays", () => {
+    const typed = state("0.0.40", pinned("0.0.41"), { touched: true });
+    expect(nextVersion(typed, pinned("0.0.41"))).toBe(typed);
+    const cleared = state("", pinned("0.0.41"));
+    expect(nextVersion(cleared, pinned("0.0.41"))).toBe(cleared);
+  });
+
+  it("keeps everything while the text doesn't parse for a moment", () => {
+    const typed = state("1.0.0", pinned(null), { touched: true });
+    const broken = nextVersion(typed, null);
+    expect(broken).toBe(typed);
+    // Parsing again to the same package resets nothing.
+    expect(nextVersion(broken, pinned(null))).toBe(typed);
+  });
+
+  it("puts the lookup's latest in once per package, so a cleared field stays cleared", () => {
+    const fresh = state("", pinned(null));
+    const filled = versionFromLookup(fresh, "0.0.45");
+    expect(filled).toEqual(state("0.0.45", pinned(null), { latestFor: playwright }));
+    const cleared = { ...filled, version: "" };
+    expect(versionFromLookup(cleared, "0.0.45")).toBe(cleared);
+    // Another package gets its own latest.
+    expect(versionFromLookup(nextVersion(cleared, { key: "npm b", pin: null }), "3.0.0").version).toBe("3.0.0");
+  });
+
+  it("never puts the latest over a typed version or the text's own, and empties on a miss", () => {
+    const typed = state("1.0.0", pinned(null), { touched: true });
+    expect(versionFromLookup(typed, "0.0.45")).toBe(typed);
+    const named = state("9.9.9", pinned("9.9.9"));
+    expect(versionFromLookup(named, null)).toBe(named);
+    expect(versionFromLookup(state("0.0.1", pinned(null)), null)).toEqual(state("", pinned(null)));
+  });
+});
+
+describe("the line under the Package field", () => {
+  const found: PackageLookup = {
+    found: true,
+    registry: "pypi",
+    package: "mcp-for-blender",
+    version: "2.5.2",
+    latest: "2.5.2",
+    versions: ["2.5.2", "2.5.1"],
+    description: "Open source Blender integration.",
+    homepage: null,
+    bins: null,
+    parsed: null,
+  };
+
+  it("says what it found, with the version a test would install and the registry", () => {
+    expect(lookupLine(found, "2.5.2", null)).toEqual({
+      ok: true,
+      text: "Found: mcp-for-blender 2.5.2 on PyPI. Open source Blender integration.",
+    });
+    expect(lookupLine(found, "", null)?.text).toBe(
+      "Found: mcp-for-blender 2.5.2 on PyPI. Open source Blender integration.",
+    );
+    expect(lookupLine({ ...found, registry: "npm", description: null }, "latest", null)?.text).toBe(
+      "Found: mcp-for-blender 2.5.2 on npm.",
+    );
+  });
+
+  it("leaves the version out when the Version field asks for one it doesn't know", () => {
+    expect(lookupLine(found, "2.0.0", null)?.text).toBe(
+      "Found: mcp-for-blender on PyPI. Open source Blender integration.",
+    );
+    // The text named 1.2.3; the field cleared or set to the latest: a test installs the latest.
+    const pinned = { ...found, version: "1.2.3" };
+    expect(lookupLine(pinned, "", "1.2.3")?.text).toContain("mcp-for-blender 2.5.2 on PyPI.");
+    expect(lookupLine(pinned, "2.5.2", "1.2.3")?.text).toContain("mcp-for-blender 2.5.2 on PyPI.");
+    expect(lookupLine(pinned, "1.2.3", "1.2.3")?.text).toContain("mcp-for-blender 1.2.3 on PyPI.");
+  });
+
+  it("says a version is missing only while the Version field asks for it", () => {
+    const miss: PackageLookup = {
+      found: false,
+      reason: "no_version",
+      detail: "PyPI has no version 9.9.9 of “foo”.",
+      parsed: null,
+    };
+    expect(lookupLine(miss, "9.9.9", "9.9.9")).toEqual({ ok: false, text: "PyPI has no version 9.9.9 of “foo”." });
+    expect(lookupLine(miss, "1.0.0", "9.9.9")).toBeNull();
+    const gone: PackageLookup = { found: false, reason: "not_found", detail: "No PyPI package called “foo”.", parsed: null };
+    expect(lookupLine(gone, "1.0.0", null)).toEqual({ ok: false, text: "No PyPI package called “foo”." });
   });
 });
 

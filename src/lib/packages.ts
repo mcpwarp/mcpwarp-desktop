@@ -3,7 +3,7 @@
 // parser mirrors mcpwarp-core's `processes::packages::input`; both run
 // tests/fixtures/package-input.json.
 
-import type { PackageTestResult, ProgressPhase, Registry, Target } from "./api";
+import type { PackageLookup, PackageTestResult, ProgressPhase, Registry, Target } from "./api";
 import { splitArgs, type EnvRow } from "./command";
 import { slugify } from "./normalize";
 
@@ -369,6 +369,159 @@ export function isSnippet(input: string): boolean {
 }
 
 /**
+ * What a command or snippet fills in below the Package field, which keeps
+ * the text. Not the version: [`nextVersion`] follows the text for that.
+ */
+export interface SnippetFill {
+  registry: Registry | null;
+  /** The package these are for: another one fills them again. */
+  package: string;
+  /** The Options field: one per line. */
+  args: string;
+  /** The Settings rows it names, placeholders emptied. */
+  rows: EnvRow[];
+  command: string;
+  /** The server's name in a JSON snippet. */
+  name: string | null;
+}
+
+/** `null` for a plain name, or text that doesn't parse. */
+export function snippetFill(input: string): SnippetFill | null {
+  if (!isSnippet(input)) return null;
+  const r = parseInput(input);
+  if (!r.ok) return null;
+  const p = r.value;
+  return {
+    registry: p.registry,
+    package: p.package,
+    args: p.args.join("\n"),
+    rows: Object.entries(p.env).map(([name, value]) => ({
+      name,
+      // Placeholders like <YOUR_TOKEN> aren't values: the form drops them,
+      // the parser keeps what was pasted.
+      value: /^<.*>$|^your[-_ ]/i.test(value) ? "" : value,
+    })),
+    command: p.command ?? "",
+    name: p.name,
+  };
+}
+
+/** What a fill changes below the Package field; a field left out stays as it is. */
+export interface Refill {
+  args?: string;
+  rows?: EnvRow[];
+  command?: string;
+  name?: string | null;
+}
+
+/**
+ * What the text, read as `next`, fills in below, given `last` filled them
+ * and `rows` are the Settings rows now. The first fill, or another
+ * package, fills everything; otherwise only what the text now says
+ * differently than at the last fill, so an edit or a paste elsewhere in
+ * the text keeps what was typed below since.
+ */
+export function refill(last: SnippetFill | null, next: SnippetFill | null, rows: EnvRow[]): Refill {
+  if (next === null) return {};
+  if (last === null || last.package !== next.package || last.registry !== next.registry) {
+    return { args: next.args, rows: next.rows, command: next.command, name: next.name };
+  }
+  const out: Refill = {};
+  if (next.args !== last.args) out.args = next.args;
+  if (JSON.stringify(next.rows) !== JSON.stringify(last.rows)) out.rows = mergeRows(rows, last.rows, next.rows);
+  if (next.command !== last.command) out.command = next.command;
+  if (next.name !== last.name) out.name = next.name;
+  return out;
+}
+
+/**
+ * The Settings rows once the snippet's settings went from `last` to
+ * `next`. Rows the snippet didn't fill stay. A setting it still names
+ * keeps the row's value, unless the snippet's own value changed to a real
+ * one. A setting it no longer names goes, unless a value of the user's own
+ * was typed there. A setting it names anew is added.
+ */
+export function mergeRows(rows: EnvRow[], last: EnvRow[], next: EnvRow[]): EnvRow[] {
+  const was = new Map(last.map((r) => [r.name, r.value]));
+  const now = new Map(next.map((r) => [r.name, r.value]));
+  const out: EnvRow[] = [];
+  for (const r of rows) {
+    const name = r.name.trim();
+    const before = was.get(name);
+    const after = now.get(name);
+    if (before === undefined) out.push({ name: r.name, value: r.value });
+    else if (after === undefined) {
+      if (r.value !== "" && r.value !== before) out.push({ name: r.name, value: r.value });
+    } else out.push({ name: r.name, value: after !== before && after !== "" ? after : r.value });
+  }
+  for (const r of next) {
+    if (!was.has(r.name) && !out.some((o) => o.name.trim() === r.name)) out.push({ name: r.name, value: r.value });
+  }
+  return out;
+}
+
+export interface VersionState {
+  version: string;
+  /** Typed by hand: a lookup or a test doesn't replace it. */
+  touched: boolean;
+  /** What the field last followed in the input. */
+  from: VersionSource | null;
+  /** The `registry package` the lookup put its latest in for: not again, so a cleared field stays cleared. */
+  latestFor: string | null;
+}
+
+/** What the Version field follows: the `registry package`, and the exact version the text names. */
+export interface VersionSource {
+  key: string;
+  pin: string | null;
+}
+
+/**
+ * The Version field once the input says `now` (`null`: text that doesn't
+ * parse, for now, which changes nothing). Another package (or registry)
+ * starts it over from the text's version or empty, so one package's
+ * version is never pinned on another; a version the text names anew
+ * replaces it, typed or not; one taken out of the text leaves it empty for
+ * the lookup to fill, unless another was typed there. An edit that changes
+ * neither keeps it as it is, typed or cleared.
+ */
+export function nextVersion(s: VersionState, now: VersionSource | null): VersionState {
+  const before = s.from;
+  if (now === null || (before?.key === now.key && before.pin === now.pin)) return s;
+  if (before === null || before.key !== now.key) {
+    return { version: now.pin ?? "", touched: false, from: now, latestFor: null };
+  }
+  if (now.pin !== null) return { ...s, version: now.pin, touched: false, from: now };
+  return s.version.trim() === before.pin
+    ? { version: "", touched: false, from: now, latestFor: null }
+    : { ...s, from: now };
+}
+
+/**
+ * The Version field once the lookup for the package it follows answered
+ * with `latest` (`null`: a miss). The latest goes in once per package,
+ * never over a typed version or one the text names; a miss empties it.
+ */
+export function versionFromLookup(s: VersionState, latest: string | null): VersionState {
+  if (s.from === null || s.touched || s.from.pin !== null || s.latestFor === s.from.key) return s;
+  return latest === null ? { ...s, version: "" } : { ...s, version: latest, latestFor: s.from.key };
+}
+
+/**
+ * The Package field's text once the toggle is set to `to` by hand (`r`:
+ * the text parsed): as it is when it agrees or doesn't say; just the
+ * package name when a command said the other registry, so the field and
+ * the toggle never disagree; `null` when the name itself is the other
+ * registry's (a scope, `==`), so `to` can't be picked.
+ */
+export function textForRegistry(input: string, r: ParseResult | null, to: Registry): string | null {
+  if (!r?.ok || r.value.registry === null || r.value.registry === to) return input;
+  if (!isSnippet(input)) return null;
+  const bare = parseInput(r.value.package);
+  return bare.ok && bare.value.registry === null ? r.value.package : null;
+}
+
+/**
  * A server name from a package: scope, `mcp-server-` / `server-` prefixes
  * and `-mcp` / `-mcp-server` suffixes dropped.
  */
@@ -380,6 +533,25 @@ export function suggestPackageName(pkg: string): string {
 
 export function registryLabel(r: Registry): string {
   return r === "npm" ? "npm" : "PyPI";
+}
+
+/**
+ * The lookup's line under the Package field: what the input was read as,
+ * never at odds with the Version field (`version`). It names a version
+ * only when that's the one a test would install (the latest for an empty
+ * field) and the lookup knows it (the one looked up, or the latest), and
+ * says "no version X" only while the field still asks for X, the version
+ * the text named (`pin`). `null`: nothing to say.
+ */
+export function lookupLine(l: PackageLookup, version: string, pin: string | null): { ok: boolean; text: string } | null {
+  const v = version.trim();
+  if (!l.found) return l.reason === "no_version" && v !== pin ? null : { ok: false, text: l.detail };
+  const wanted = v === "" || v === "latest" ? l.latest : v;
+  const what = wanted === l.version || wanted === l.latest ? `${l.package} ${wanted}` : l.package;
+  return {
+    ok: true,
+    text: `Found: ${what} on ${registryLabel(l.registry)}.${l.description ? ` ${l.description}` : ""}`,
+  };
 }
 
 /** The row's local label: `npm · server-github 2025.4.8`. */

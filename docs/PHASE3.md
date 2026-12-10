@@ -1205,12 +1205,25 @@ existing HTTP form is unchanged. Sheet title "From a package", width 560.
    separate paste box and package field). Placeholder
    `npx -y @modelcontextprotocol/server-filesystem ~/Documents`. Parsed in
    `src/lib/packages.ts` and in Rust (`processes::packages::input`), both
-   run `tests/fixtures/package-input.json`. A pasted (or, on leaving the
-   field, typed) snippet fills the fields below and leaves the package name
-   in the input ("Filled in from what you pasted."), replacing the env rows
-   (none in the snippet: none left). Placeholder env values like
-   `<YOUR_TOKEN>` are dropped by the form, not the parser (which returns
-   what was pasted). Several JSON servers: the first by name.
+   run `tests/fixtures/package-input.json`. The input keeps exactly what
+   was pasted or typed; the form never rewrites it while parsing. A pasted
+   (or, on leaving the field, typed) snippet fills Options, Settings,
+   Program and Name below (`refill`). The first fill, or one for another
+   package or registry, fills all of them, the snippet's env rows
+   replacing the rows (none in the snippet: none left). After that, a
+   paste or leaving the field changes only what the text now says
+   differently than at the last fill, field by field, so typed values
+   elsewhere stay: an edit that reads the same (a space, `-y` for `--yes`,
+   only the version, the same snippet pasted again) changes nothing, and
+   new options replace only Options. Settings merge (`mergeRows`): rows the
+   snippet didn't fill stay; a setting it still names keeps the row's
+   value unless the snippet's own value changed to a real one (not a
+   placeholder); one it no longer names goes unless a value of the user's
+   own was typed there; one it names anew is added. The version is the
+   Version field's own (4). The line under the input says what it was
+   read as (3). Placeholder env values like `<YOUR_TOKEN>` are dropped by
+   the form, not the parser (which returns what was pasted). Several JSON
+   servers: the first by name.
    - `npx [-y|--yes] <pkg>[@ver] [args…]`, `npm exec …`, `pnpm dlx …`, `yarn dlx …` → npm (a `--` right after the package is dropped)
    - `uvx [--from X] <pkg>[==ver|@ver] [args…]`, `uv tool run …`, `pipx run …` → PyPI
    - `npm i -g <pkg>`, `pip install <pkg>`, `uv tool install <pkg>`, `uv pip install <pkg>`, `pipx install <pkg>` → registry and name only (value flags like `-r file`, `--target dir` skipped)
@@ -1238,21 +1251,41 @@ existing HTTP form is unchanged. Sheet title "From a package", width 560.
      the field closes it. Picking fills the name and its version and the
      usual lookup runs. Nothing shows for PyPI (no search API).
 2. **Where it's from**: segmented control "npm (JavaScript)" | "PyPI (Python)",
-   disabled ("Set by what you typed.") while the input names the registry.
+   following the input while it names the registry. When a command (`uvx
+   …`, `npx …`, a JSON snippet) named it, picking the other one by hand
+   turns the input into just the package name, so the two never disagree;
+   when the name itself does (`@scope/x`, `pkg==1.0`), the other one is
+   disabled, with the hint "Set by what you typed."
 3. As you type (debounced 400 ms) → `package_lookup` with the raw input; a
    lookup answer counts only for the current input and registry, and Test
-   waits for one in flight. Below the package
-   input: "Found: server-github 2025.4.8. GitHub API tools." or "No npm
-   package called “x”." or "Can't check npm right now (offline?)." A miss
-   shows only once the lookup settled and the user paused typing for
+   waits for one in flight. Below the package input: "Found:
+   @modelcontextprotocol/server-github 2025.4.8 on npm. GitHub API tools."
+   or "No npm package called “x”." or "Can't check npm right now
+   (offline?)." The line never contradicts the Version field: the version
+   shows only when it's the one a test would install (the latest for an
+   empty field) and the lookup knows it (the one looked up, or the
+   latest), else "Found: @modelcontextprotocol/server-github on npm. …";
+   "npm has no version X of “y”." shows only while the Version field still
+   asks for X. A miss shows only once the lookup settled and the user paused typing for
    800 ms, left the field, or pressed Test only / Add server; until then the
    neutral hint stays, so it never flashes red mid-word.
-4. **Version**: a plain field (the dropdown comes later), prefilled from
-   the input (`pkg@1.2.3`) or else the latest from the lookup, never over a
-   typed one. It belongs to one package: another package name or registry
-   empties it (a typed one too), and so does a lookup miss (unless typed),
-   so Add can never pin one package's version on another. Add sends the
-   version the test resolved.
+4. **Version**: a plain field (the dropdown comes later). It follows the
+   version the input names (`pkg@1.2.3`, `uvx pkg==1.2.3`), live as the
+   text changes, a new one replacing even a typed one; taking it out of
+   the text empties the field (unless another was typed) for the lookup's
+   latest. The latest goes in once per package, never over a typed one or
+   the text's own version, so a field cleared by hand stays cleared until
+   the package changes. A miss empties it too, unless typed or named by
+   the text. An edit that changes neither package nor named version leaves
+   the field as it is, typed or cleared, and so does text that doesn't
+   parse for a moment (an unfinished JSON edit): only text that parses to
+   another package counts as one (the same goes for "Run as web server"
+   and a program picked from a test's list); an emptied input does. It
+   belongs to one package: another package name or registry starts it
+   over (a typed one too), so Add can never pin one package's version on
+   another. Add sends the version the test resolved;
+   "Add anyway" sends the field's version when exact, else none (Rust
+   resolves the latest), like the test did.
    Hint: "mcpwarp keeps this version until you change it. It never updates
    by itself."
 5. **Options for the server**: textarea, one per line. Hint: "Most servers

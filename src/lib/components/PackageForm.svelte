@@ -22,17 +22,25 @@
     STEPS,
     canAddAnyway,
     exactVersion,
-    isSnippet,
     listKey,
+    lookupLine,
+    nextVersion,
     offersWebServer,
     parseInput,
+    refill,
     registryLabel,
+    snippetFill,
     stepOf,
     stepState,
     suggestPackageName,
     suggestText,
+    textForRegistry,
     validPackageName,
     verdict,
+    versionFromLookup,
+    type SnippetFill,
+    type VersionSource,
+    type VersionState,
   } from "$lib/packages";
   import { app } from "$lib/state.svelte";
   import { fieldsProblem, toTransport, type TransportFields } from "$lib/transport";
@@ -89,9 +97,11 @@
   let nameTouched = $state(false);
   let suggestedFrom = $state<string | null>(null);
   let trusted = $state(false);
-  let filledNote = $state(false);
-  /** The `registry package` the version field belongs to; another package clears it. */
-  let versionFor: string | null = null;
+  /** What the fields below were last filled from: leaving the field again keeps edits made since. */
+  let filled: SnippetFill | null = null;
+  /** What the Version field last followed in the input (`VersionState`). */
+  let versionFrom: VersionSource | null = null;
+  let latestFor: string | null = null;
 
   // The Package field starts focused (autofocus).
   let focused = $state(true);
@@ -131,6 +141,8 @@
 
   const parsed = $derived(input.trim() ? parseInput(input) : null);
   const pkg = $derived(parsed?.ok ? parsed.value.package : "");
+  /** The exact version the input names. */
+  const pin = $derived(parsed?.ok ? parsed.value.version : null);
   const args = $derived(
     argsText
       .split("\n")
@@ -153,6 +165,12 @@
   const found = $derived(
     lookup?.found && lookupFor === lookupKey && lookup.registry === registry ? lookup : null,
   );
+  const line = $derived(lookup && lookupFor === lookupKey ? lookupLine(lookup, version, pin) : null);
+  // What the input becomes when each registry is picked by hand; `null`: it can't be.
+  const textFor = $derived({
+    npm: textForRegistry(input, parsed, "npm"),
+    pypi: textForRegistry(input, parsed, "pypi"),
+  });
   const cwdError = $derived(
     cwd.trim() && !/^(\/|[A-Za-z]:[\\/]|\\\\)/.test(cwd.trim())
       ? "Use a full path, like /Users/you/Documents."
@@ -200,29 +218,22 @@
     if (inputRegistry) registry = inputRegistry;
   });
 
-  // The version belongs to one package: another package (or registry)
-  // starts it empty, so Add can never pin one package's version on another.
+  // The version follows the input (`nextVersion`): it belongs to one
+  // package, so Add can never pin one package's version on another.
   $effect(() => {
-    const key = packageKey;
-    if (key === versionFor) return;
-    versionFor = key;
-    version = "";
-    versionTouched = false;
+    setVersion(nextVersion(versionState(), parsed && !parsed.ok ? null : { key: packageKey, pin }));
   });
 
   // "Run as web server" was about one package: another one runs directly
-  // again (a mode picked by hand under More options stays).
+  // again (a mode picked by hand under More options stays). Text that
+  // doesn't parse, for now, isn't another package.
   $effect(() => {
+    if (parsed && !parsed.ok) return;
     if (modeFor !== null && packageKey !== modeFor) {
       modeFor = null;
       portHint = null;
       mode = { mode: "stdio", port: "", path: "" };
     }
-  });
-
-  // A version in the input (`pkg@1.2.3`) fills the field, unless one was typed.
-  $effect(() => {
-    if (parsed?.ok && parsed.value.version && !versionTouched) version = parsed.value.version;
   });
 
   // npm suggestions for a partly typed name, debounced; only the newest
@@ -254,8 +265,10 @@
   $effect(() => () => clearTimeout(missTimer));
 
   // Another package: its programs are unknown again, and a program picked
-  // from the old list doesn't carry over.
+  // from the old list doesn't carry over. Text that doesn't parse, for
+  // now, isn't another package.
   $effect(() => {
+    if (parsed && !parsed.ok) return;
     if (picked && picked.for !== packageKey) {
       if (picked.options.includes(command.trim())) command = "";
       picked = null;
@@ -291,14 +304,12 @@
         if (seq !== lookupSeq) return;
         lookup = r;
         lookupFor = key;
-        // Latest fills the field only if nothing was typed there; a miss
-        // leaves nothing to pin.
-        if (!versionTouched) version = r.found ? r.version : "";
+        setVersion(versionFromLookup(versionState(), r.found ? r.version : null));
       } catch (e) {
         if (seq !== lookupSeq) return;
         lookup = { found: false, reason: "offline", detail: errorText(e), parsed: null };
         lookupFor = key;
-        if (!versionTouched) version = "";
+        setVersion(versionFromLookup(versionState(), null));
       } finally {
         // Only the newest lookup says when looking is over.
         if (seq === lookupSeq) {
@@ -345,40 +356,46 @@
     return base;
   }
 
-  /** A pasted command or snippet fills the fields; the input keeps the name. */
+  function versionState(): VersionState {
+    return { version, touched: versionTouched, from: versionFrom, latestFor };
+  }
+
+  function setVersion(s: VersionState) {
+    version = s.version;
+    versionTouched = s.touched;
+    versionFrom = s.from;
+    latestFor = s.latestFor;
+  }
+
+  /** A pasted command or snippet fills the fields below (`refill`); the input keeps the text. */
   function fill() {
-    if (!parsed?.ok || !isSnippet(input)) return;
-    const p = parsed.value;
-    if (p.registry) registry = p.registry;
-    if (p.version) {
-      version = p.version;
-      versionTouched = true;
-    }
-    argsText = p.args.join("\n");
-    // The snippet's settings replace the rows, none included.
-    rows = Object.entries(p.env).map(([name, value]) => ({
-      name,
-      // Placeholders like <YOUR_TOKEN> aren't values: the form drops them,
-      // the parser keeps what was pasted.
-      value: /^<.*>$|^your[-_ ]/i.test(value) ? "" : value,
-    }));
-    command = p.command ?? "";
-    if (p.command) moreOpen = true;
-    if (p.name && !nameTouched) suggestedFrom = p.name;
-    input = p.package;
-    // The version above is this package's.
-    versionFor = packageKey;
-    filledNote = true;
+    const f = snippetFill(input);
+    if (!f) return;
+    const r = refill(filled, f, rows);
+    filled = f;
+    if (f.registry) registry = f.registry;
+    if (r.args !== undefined) argsText = r.args;
+    if (r.rows) rows = r.rows;
+    if (r.command !== undefined) command = r.command;
+    if (r.command) moreOpen = true;
+    if (r.name !== undefined && !nameTouched) suggestedFrom = r.name;
   }
 
   function oninput(e: Event) {
-    filledNote = false;
     // Typing again: a miss waits for the next pause.
     revealMiss = false;
     clearTimeout(missTimer);
     missTimer = setTimeout(() => (revealMiss = true), MISS_PAUSE_MS);
     // A paste: `input` already holds the pasted text here.
     if ((e as InputEvent).inputType === "insertFromPaste") fill();
+  }
+
+  /** The toggle by hand: a command that said the other registry gives way to its package name. */
+  function pickRegistry(to: Registry) {
+    const text = textFor[to];
+    if (text === null) return;
+    input = text;
+    registry = to;
   }
 
   function onblur() {
@@ -412,10 +429,7 @@
   function pick(s: PackageSuggestion) {
     chosen = s.name;
     input = s.name;
-    version = s.version;
-    versionTouched = false;
-    versionFor = packageKey;
-    filledNote = false;
+    setVersion({ version: s.version, touched: false, from: { key: packageKey, pin }, latestFor: null });
     listOpen = false;
     suggestions = [];
     active = -1;
@@ -518,8 +532,8 @@
   export async function addAnyway() {
     if (!canAdd || !offerAnyway) return;
     const v = version.trim();
-    // The version it tested, or the latest the lookup saw; else Rust resolves it.
-    await save(exactVersion(registry, v) ? v : found?.version);
+    // The version it tested; for an empty field Rust resolves the latest.
+    await save(exactVersion(registry, v) ? v : undefined);
   }
 
   /** `how`: what the test found (a web server's path), else the form's choice. */
@@ -612,15 +626,8 @@
     </div>
     {#if parsed && !parsed.ok}
       <p class="error-text">{parsed.message}</p>
-    {:else if pkg && lookupFor === lookupKey && lookup && !lookingUp && (lookup.found || revealMiss)}
-      {#if lookup.found}
-        <p class="hint found">
-          Found: <span class="mono">{lookup.package}</span>
-          {lookup.latest}.{#if lookup.description}{" "}{lookup.description}{/if}
-        </p>
-      {:else}
-        <p class="error-text">{lookup.detail}</p>
-      {/if}
+    {:else if pkg && line && !lookingUp && (line.ok || revealMiss)}
+      <p class={line.ok ? "hint" : "error-text"}>{line.text}</p>
     {:else if pkg && lookingUp}
       <p class="hint">Looking it up on {registryLabel(registry)}…</p>
     {:else}
@@ -629,7 +636,6 @@
         block).
       </p>
     {/if}
-    {#if filledNote}<p class="hint">Filled in from what you pasted.</p>{/if}
   </div>
 
   <div class="field">
@@ -641,12 +647,12 @@
           role="radio"
           aria-checked={registry === value}
           class:on={registry === value}
-          disabled={busy || inputRegistry !== null}
-          onclick={() => (registry = value as Registry)}>{label}</button
+          disabled={busy || textFor[value as Registry] === null}
+          onclick={() => pickRegistry(value as Registry)}>{label}</button
         >
       {/each}
     </div>
-    {#if inputRegistry}<p class="hint">Set by what you typed.</p>{/if}
+    {#if textFor.npm === null || textFor.pypi === null}<p class="hint">Set by what you typed.</p>{/if}
   </div>
 
   <div class="field">
@@ -901,9 +907,6 @@
     margin-left: 4px;
     font-weight: 600;
     color: var(--ok);
-  }
-  .found .mono {
-    color: var(--ink);
   }
   .more {
     display: grid;
