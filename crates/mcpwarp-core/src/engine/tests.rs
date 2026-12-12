@@ -144,10 +144,20 @@ impl Harness {
         Self::spawn_with(servers, traffic_stopped, None)
     }
 
+    /// Not started; signed in.
     fn spawn_with(
         servers: Vec<ServerConfig>,
         traffic_stopped: bool,
         processes: Option<ProcessManager>,
+    ) -> Self {
+        Self::spawn_signed(servers, traffic_stopped, processes, true)
+    }
+
+    fn spawn_signed(
+        servers: Vec<ServerConfig>,
+        traffic_stopped: bool,
+        processes: Option<ProcessManager>,
+        signed_in: bool,
     ) -> Self {
         let (sent_tx, sent) = mpsc::unbounded_channel();
         let fake = Arc::new(Fake {
@@ -166,6 +176,7 @@ impl Harness {
             relay: RelayConfig::default(),
             logs: LogBook::default(),
             traffic_stopped,
+            signed_in,
             processes,
         });
         Self { h, fake, sent }
@@ -2157,6 +2168,232 @@ async fn pause_resume_remove_and_env_changes_start_and_stop_children() {
     t.h.remove("files").await.unwrap();
     assert!(until(Duration::from_secs(5), || l.live() == 0).await);
     assert!(pm.states().is_empty());
+    pm.shutdown().await;
+}
+
+fn said(t: &Harness, name: &str, line: &str) -> bool {
+    t.h.logs(name).iter().any(|l| l.line == line)
+}
+
+fn enabled(t: &Harness) -> Vec<(String, bool)> {
+    t.h.list()
+        .into_iter()
+        .map(|s| (s.name, s.enabled))
+        .collect()
+}
+
+/// Signing out stops every child, as a pause does, but pauses nothing;
+/// while signed out nothing starts; signing in starts the enabled ones.
+#[tokio::test]
+async fn signing_out_stops_children_and_signing_in_starts_the_enabled_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = manager(l.clone(), dir.path(), quick_policy());
+    let t = Harness::spawn_with(
+        vec![
+            stdio("files", true),
+            stdio("paused", false),
+            http("echo", 3000, true),
+        ],
+        false,
+        Some(pm.clone()),
+    );
+    t.h.start().await.unwrap();
+    t.wait(|s| running(s, "files").is_some()).await;
+    let before = enabled(&t);
+
+    t.h.sign_out().await.unwrap();
+    let snap = t.h.snapshot();
+    assert_eq!(process(&snap, "files"), Some(ProcessState::Stopped));
+    assert_eq!(process(&snap, "paused"), Some(ProcessState::Stopped));
+    assert_eq!(enabled(&t), before, "nothing is paused");
+    assert!(until(Duration::from_secs(5), || l.live() == 0).await);
+    assert!(pm.states().is_empty());
+    assert!(said(&t, "files", "Signed out"));
+    assert!(!said(&t, "paused", "Signed out"), "it had no child");
+    // Twice is once.
+    t.h.sign_out().await.unwrap();
+
+    // Signed out, nothing starts: a resume, an add, new settings. The
+    // manager is never asked, so it holds nothing for them once each
+    // call returns.
+    t.h.set_enabled("paused", true).await.unwrap();
+    t.h.add(stdio("added", true)).await.unwrap();
+    assert!(
+        t.h.set_env_keys("files", vec!["TOKEN".into()])
+            .await
+            .unwrap()
+    );
+    for name in ["files", "paused", "added"] {
+        assert_eq!(pm.reach(name), None, "{name}");
+    }
+    assert_eq!(l.launches(), 1);
+    assert_eq!(
+        process(&t.h.snapshot(), "added"),
+        Some(ProcessState::Stopped)
+    );
+    t.h.set_enabled("paused", false).await.unwrap();
+
+    t.h.sign_in().await.unwrap();
+    t.wait(|s| running(s, "files").is_some() && running(s, "added").is_some())
+        .await;
+    assert_eq!(
+        process(&t.h.snapshot(), "paused"),
+        Some(ProcessState::Stopped)
+    );
+    assert_eq!((l.launches(), l.live()), (3, 2));
+    pm.shutdown().await;
+}
+
+/// At launch nothing starts until the app knows it is signed in; then it
+/// starts even with all traffic stopped.
+#[tokio::test]
+async fn children_wait_for_the_sign_in_even_with_traffic_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = manager(l.clone(), dir.path(), quick_policy());
+    let t = Harness::spawn_signed(vec![stdio("files", true)], true, Some(pm.clone()), false);
+    // Answered after the engine's own start, which asked the manager nothing.
+    t.h.start().await.unwrap();
+    assert_eq!(pm.reach("files"), None);
+    assert_eq!(l.launches(), 0);
+    assert_eq!(
+        process(&t.h.snapshot(), "files"),
+        Some(ProcessState::Stopped)
+    );
+
+    t.h.sign_in().await.unwrap();
+    t.wait(|s| running(s, "files").is_some()).await;
+    assert_eq!(t.h.tunnel_state(), TunnelState::Stopped);
+    assert_eq!(t.connects(), 0);
+    pm.shutdown().await;
+}
+
+/// An endpoint change to an account that isn't signed in: the new engine,
+/// signed out, stops the children the old one started. The old one, shut
+/// down, no longer touches them.
+#[tokio::test]
+async fn a_new_engine_signed_out_stops_the_old_ones_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = manager(l.clone(), dir.path(), quick_policy());
+    let t = Harness::spawn_with(vec![stdio("files", true)], false, Some(pm.clone()));
+    t.wait(|s| running(s, "files").is_some()).await;
+    t.h.shutdown().await.unwrap();
+    // Ignored: a stop would have taken the child out of the manager before
+    // the call returned.
+    t.h.sign_out().await.unwrap();
+    assert!(pm.reach("files").is_some());
+    assert_eq!(l.live(), 1);
+
+    let servers = t.h.list().iter().map(|s| s.config()).collect();
+    let t2 = Harness::spawn_signed(servers, false, Some(pm.clone()), false);
+    assert!(until(Duration::from_secs(5), || l.live() == 0).await);
+    t2.wait(|s| process(s, "files") == Some(ProcessState::Stopped))
+        .await;
+    assert!(said(&t2, "files", "Signed out"));
+    assert_eq!(enabled(&t2), [("files".to_owned(), true)]);
+    // And the old one can't start them again.
+    t.h.sign_in().await.unwrap();
+    assert_eq!(pm.reach("files"), None);
+    assert_eq!(l.launches(), 1);
+    pm.shutdown().await;
+}
+
+fn refused_credentials() -> Event {
+    Event::Disconnected(
+        DisconnectReason::new_for_test()
+            .with_conn_id(None)
+            .with_phase(Phase::Dial)
+            .with_fatal(true)
+            .with_cause(Some(Arc::new(TokenError::fatal("signed out")))),
+    )
+}
+
+/// A transient disconnect leaves the children alone. The tunnel refusing
+/// the credentials signs the app out: they stop, staying enabled, until a
+/// sign-in, or until the tunnel welcomes the app again.
+#[tokio::test]
+async fn refused_credentials_stop_children_until_signed_in_or_welcomed() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = manager(l.clone(), dir.path(), quick_policy());
+    let mut t = Harness::spawn_with(vec![stdio("files", true)], false, Some(pm.clone()));
+    t.h.start().await.unwrap();
+    t.wait(|s| running(s, "files").is_some()).await;
+    t.connect(1, false);
+    t.next_sent().await;
+    t.disconnect(1);
+    // Published after the disconnect was handled: a stop would have taken
+    // the child out of the manager by then.
+    t.wait(|s| matches!(s.tunnel, TunnelState::Backoff { .. }))
+        .await;
+    assert!(pm.reach("files").is_some());
+    assert!(running(&t.h.snapshot(), "files").is_some());
+    assert_eq!(l.live(), 1);
+
+    t.ev(refused_credentials());
+    t.wait(|s| {
+        s.tunnel == TunnelState::SignedOut && process(s, "files") == Some(ProcessState::Stopped)
+    })
+    .await;
+    assert!(until(Duration::from_secs(5), || l.live() == 0).await);
+    assert_eq!(enabled(&t), [("files".to_owned(), true)]);
+    assert!(said(&t, "files", "Signed out"));
+
+    // A fresh sign-in, as the app does it: stop, signed out and in, start.
+    t.h.stop().await.unwrap();
+    t.h.sign_out().await.unwrap();
+    t.h.sign_in().await.unwrap();
+    t.wait(|s| running(s, "files").is_some()).await;
+    assert_eq!(l.launches(), 2);
+
+    // Refused again; a reconnect alone starts nothing until the welcome.
+    t.h.start().await.unwrap();
+    t.ev(refused_credentials());
+    t.wait(|s| process(s, "files") == Some(ProcessState::Stopped))
+        .await;
+    t.h.stop().await.unwrap();
+    t.h.start().await.unwrap();
+    assert_eq!(pm.reach("files"), None);
+    assert_eq!(l.launches(), 2);
+    t.connect(2, false);
+    t.wait(|s| running(s, "files").is_some()).await;
+    assert_eq!(l.launches(), 3);
+    pm.shutdown().await;
+}
+
+/// Launch with a token the service has revoked: signed in from the stored
+/// credentials, the tunnel refuses them and the children stop. A sign-in
+/// repeated late (the auth change seen after the refusal) must not bring
+/// them back while the app shows the sign-in screen; new credentials do.
+#[tokio::test]
+async fn a_repeated_sign_in_does_not_undo_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = manager(l.clone(), dir.path(), quick_policy());
+    let t = Harness::spawn_signed(vec![stdio("files", true)], false, Some(pm.clone()), false);
+    t.h.sign_in().await.unwrap();
+    t.h.start().await.unwrap();
+    t.wait(|s| running(s, "files").is_some()).await;
+    t.ev(refused_credentials());
+    t.wait(|s| {
+        s.tunnel == TunnelState::SignedOut && process(s, "files") == Some(ProcessState::Stopped)
+    })
+    .await;
+
+    t.h.sign_in().await.unwrap();
+    assert_eq!(pm.reach("files"), None);
+    assert_eq!(
+        process(&t.h.snapshot(), "files"),
+        Some(ProcessState::Stopped)
+    );
+    assert_eq!(l.launches(), 1);
+
+    t.h.sign_out().await.unwrap();
+    t.h.sign_in().await.unwrap();
+    t.wait(|s| running(s, "files").is_some()).await;
+    assert_eq!(l.launches(), 2);
     pm.shutdown().await;
 }
 

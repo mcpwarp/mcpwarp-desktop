@@ -3,12 +3,13 @@
 //! endpoint change) doesn't restart children: a new engine calls
 //! [`ProcessManager::ensure`] with the same spec and gets the same URL.
 //!
-//! A child runs if and only if its server is enabled locally. Each one sits
-//! behind a [`stdio_bridge::Endpoint`] bound before the child starts, so
-//! the relay's route stays valid across restarts (503 meanwhile). A child
-//! that serves HTTP itself (§10) has no bridge: it keeps its port across
-//! restarts, and when its address does change the new one goes out on
-//! [`ProcessManager::subscribe_targets`].
+//! A child runs if and only if its server is enabled locally and the app is
+//! signed in (the engine's call: [`crate::engine::EngineHandle::sign_in`]).
+//! Each one sits behind a [`stdio_bridge::Endpoint`] bound before the child
+//! starts, so the relay's route stays valid across restarts (503
+//! meanwhile). A child that serves HTTP itself (§10) has no bridge: it
+//! keeps its port across restarts, and when its address does change the
+//! new one goes out on [`ProcessManager::subscribe_targets`].
 
 mod package_test;
 pub mod packages;
@@ -34,7 +35,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 use url::Url;
 
-pub use package_test::{HELLO_TIMEOUT, PackageTestResult, TestSpec, TimeoutPhase};
+pub use package_test::{HELLO_TIMEOUT, PackageTestResult, StartPhase, TestSpec, TimeoutPhase};
 pub use packages::registry::{Lookup, Registries, Suggestion};
 pub use packages::{
     Cancel, InstallError, InstallRunner, Installs, PackageProgress, PackageRef, ProcessRunner,
@@ -920,7 +921,7 @@ impl ProcessManager {
         });
     }
 
-    /// Stops the child for `name` (pause, remove). It is gone from
+    /// Stops the child for `name` (pause, remove, sign-out). It is gone from
     /// [`states`](Self::states) at once; the returned future resolves when
     /// the process has exited.
     pub fn stop(&self, name: &str) -> impl Future<Output = ()> + Send + 'static {
@@ -1312,6 +1313,13 @@ impl Inner {
                     Err(InstallError::NoRuntime) => {
                         return Prep::Failed {
                             message: packages::NO_RUNTIME.into(),
+                            retry: Retry::Never,
+                        };
+                    }
+                    // This copy's own tools: trying again won't help.
+                    Err(InstallError::NotStarted(message)) => {
+                        return Prep::Failed {
+                            message,
                             retry: Retry::Never,
                         };
                     }

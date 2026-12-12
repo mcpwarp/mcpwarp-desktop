@@ -82,8 +82,12 @@ pub struct EngineOptions {
     pub logs: LogBook,
     /// Starts with all traffic stopped (see [`EngineHandle::set_traffic_stopped`]).
     pub traffic_stopped: bool,
+    /// Starts signed in (see [`EngineHandle::sign_in`]): the enabled
+    /// process-backed servers start at once. Otherwise none starts, and
+    /// children of these servers that are already running are stopped.
+    pub signed_in: bool,
     /// Runs process-backed servers. Outlives the engine: a new engine with
-    /// the same servers keeps the same children.
+    /// the same servers, signed in, keeps the same children.
     pub processes: Option<ProcessManager>,
 }
 
@@ -92,6 +96,8 @@ enum Cmd {
     Stop(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
     SetTrafficStopped(bool, oneshot::Sender<()>),
+    /// [`EngineHandle::sign_in`] (`true`) or [`EngineHandle::sign_out`].
+    SetSignedIn(bool, oneshot::Sender<()>),
     Add(ServerConfig, oneshot::Sender<Result<(), EngineError>>),
     Remove(String, oneshot::Sender<Result<(), EngineError>>),
     SetEnabled(String, bool, oneshot::Sender<Result<(), EngineError>>),
@@ -143,6 +149,8 @@ impl EngineHandle {
             current: None,
             tunnel,
             traffic_stopped: opts.traffic_stopped,
+            signed_in: opts.signed_in,
+            rejected: false,
             servers,
             closing: Vec::new(),
             timers: Vec::new(),
@@ -209,6 +217,27 @@ impl EngineHandle {
     /// which re-registers every enabled server like a fresh start.
     pub async fn set_traffic_stopped(&self, stopped: bool) -> Result<(), EngineError> {
         self.call(|tx| Cmd::SetTrafficStopped(stopped, tx)).await
+    }
+
+    /// Signs in, from signed out: process-backed servers run from here until
+    /// [`sign_out`](Self::sign_out), but only while the tunnel hasn't
+    /// refused the credentials ([`TunnelState::SignedOut`] stops them until
+    /// the tunnel welcomes the app again or the next sign-in from signed
+    /// out). Starts the enabled ones; the kill switch has no say. While
+    /// already signed in it is a repeat and does nothing, so a late or
+    /// repeated sign-in can't undo a refusal: new credentials after one
+    /// are a `sign_out` then a `sign_in`. Ignored after
+    /// [`shutdown`](Self::shutdown): the children belong to the next
+    /// engine then.
+    pub async fn sign_in(&self) -> Result<(), EngineError> {
+        self.call(|tx| Cmd::SetSignedIn(true, tx)).await
+    }
+
+    /// Stops every child, as a pause does, without pausing its server;
+    /// nothing starts until the next [`sign_in`](Self::sign_in). Ignored
+    /// after [`shutdown`](Self::shutdown).
+    pub async fn sign_out(&self) -> Result<(), EngineError> {
+        self.call(|tx| Cmd::SetSignedIn(false, tx)).await
     }
 
     pub async fn add(&self, cfg: ServerConfig) -> Result<(), EngineError> {
@@ -435,6 +464,10 @@ struct Engine {
     tunnel: TunnelState,
     /// The kill switch: while set, `Start` is ignored.
     traffic_stopped: bool,
+    /// Signed in (`SetSignedIn`).
+    signed_in: bool,
+    /// The tunnel refused the credentials and has not welcomed us since.
+    rejected: bool,
     servers: Vec<Entry>,
     /// Sessions of paused or removed servers, waiting for `unregistered`
     /// (or their budget) before they are dropped.
@@ -516,8 +549,10 @@ async fn wake_at(until: Option<Instant>) {
 
 impl Engine {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
-        for idx in 0..self.servers.len() {
-            self.ensure_process(idx).await;
+        if self.processes_on() {
+            self.ensure_processes().await;
+        } else {
+            self.stop_processes();
         }
         self.publish();
         loop {
@@ -572,6 +607,11 @@ impl Engine {
         self.current.is_some()
     }
 
+    /// Whether process-backed servers may run now.
+    fn processes_on(&self) -> bool {
+        self.signed_in && !self.rejected
+    }
+
     fn find(&self, name: &str) -> Option<usize> {
         self.servers.iter().position(|s| s.cfg.name == name)
     }
@@ -623,6 +663,23 @@ impl Engine {
                 }
                 if self.client.is_none() {
                     self.tunnel = self.resting();
+                }
+                self.publish();
+                let _ = reply.send(());
+            }
+            Cmd::SetSignedIn(signed_in, reply) => {
+                if self.shut_down {
+                    tracing::debug!("ignoring a sign-in change after shutdown");
+                } else if signed_in == self.signed_in {
+                    // A repeat: a refusal since stays.
+                    tracing::debug!(signed_in, "sign-in unchanged");
+                } else {
+                    let was = self.processes_on();
+                    self.signed_in = signed_in;
+                    if signed_in {
+                        self.rejected = false;
+                    }
+                    self.follow_processes(was).await;
                 }
                 self.publish();
                 let _ = reply.send(());
@@ -711,8 +768,11 @@ impl Engine {
     }
 
     /// Starts (or keeps) the child of an enabled process-backed server and
-    /// points its route at the bridge.
+    /// points its route at the bridge. Nothing starts while signed out.
     async fn ensure_process(&mut self, idx: usize) {
+        if !self.processes_on() {
+            return;
+        }
         let entry = &mut self.servers[idx];
         if !entry.cfg.enabled || matches!(entry.state, ServerState::Failed { .. }) {
             return;
@@ -755,6 +815,37 @@ impl Engine {
             && let Some(pm) = &self.processes
         {
             tokio::spawn(pm.stop(&entry.cfg.name));
+        }
+    }
+
+    async fn ensure_processes(&mut self) {
+        for idx in 0..self.servers.len() {
+            self.ensure_process(idx).await;
+        }
+    }
+
+    /// Stops every child, as a pause does, but leaves the servers enabled.
+    fn stop_processes(&mut self) {
+        for idx in 0..self.servers.len() {
+            let name = &self.servers[idx].cfg.name;
+            if self
+                .processes
+                .as_ref()
+                .is_some_and(|pm| pm.reach(name).is_some())
+            {
+                self.logs.push(name, "Signed out");
+            }
+            self.stop_process(idx);
+        }
+    }
+
+    /// Starts or stops the children once [`processes_on`](Self::processes_on)
+    /// may have changed from `was`.
+    async fn follow_processes(&mut self, was: bool) {
+        match (was, self.processes_on()) {
+            (false, true) => self.ensure_processes().await,
+            (true, false) => self.stop_processes(),
+            _ => {}
         }
     }
 
@@ -1417,6 +1508,12 @@ impl Engine {
         self.live.insert(c.conn_id);
         self.current = Some(c.conn_id);
         self.tunnel = TunnelState::Connected;
+        // Welcomed: the credentials are good again.
+        if self.rejected {
+            let was = self.processes_on();
+            self.rejected = false;
+            self.follow_processes(was).await;
+        }
         for idx in 0..self.servers.len() {
             if self.servers[idx].session.is_none() {
                 self.new_session(idx);
@@ -1515,6 +1612,16 @@ impl Engine {
             }
         }
         self.tunnel = classify_disconnect(r);
+        // Refused credentials sign the app out (the UI shows the sign-in
+        // screen): the children stop until a sign-in or a welcome. Not
+        // while shutting down: they are the next engine's then.
+        if self.tunnel == TunnelState::SignedOut && !self.rejected && !self.shut_down {
+            let was = self.processes_on();
+            self.rejected = true;
+            if was {
+                self.stop_processes();
+            }
+        }
     }
 
     async fn on_drain(&mut self, d: DrainNotice) {
@@ -1744,7 +1851,10 @@ impl Engine {
                             .as_ref()
                             .and_then(|p| p.get(&s.cfg.name).cloned())
                             .unwrap_or(
-                                if s.cfg.enabled && !matches!(s.state, ServerState::Failed { .. }) {
+                                if self.processes_on()
+                                    && s.cfg.enabled
+                                    && !matches!(s.state, ServerState::Failed { .. })
+                                {
                                     ProcessState::Starting
                                 } else {
                                     ProcessState::Stopped

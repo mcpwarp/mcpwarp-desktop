@@ -671,7 +671,10 @@
     {#if versionError}
       <p class="error-text">{versionError}</p>
     {:else}
-      <p class="hint">mcpwarp keeps this version until you change it. It never updates by itself.</p>
+      <p class="hint">
+        mcpwarp keeps this version and never updates it by itself. For another version, remove the server and add it
+        again.
+      </p>
     {/if}
   </div>
 

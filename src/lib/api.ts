@@ -189,6 +189,8 @@ export type PackageTestResult =
   | { result: "choose_command"; package: string; version: string; options: string[] }
   | { result: "not_found"; detail: string }
   | { result: "install_failed"; detail: string; log_tail: string[] }
+  /** The computer wouldn't start a program: the installer (`install`, mcpwarp's own tools) or the package's (`start`). */
+  | { result: "start_failed"; phase: "install" | "start"; detail: string }
   | { result: "exited"; exit: Exit; log_tail: string[] }
   | { result: "not_mcp"; detail: string; log_tail: string[] }
   | { result: "timeout"; phase: "install" | "hello" | "listing"; log_tail: string[] }

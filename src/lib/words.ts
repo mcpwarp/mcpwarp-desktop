@@ -33,7 +33,7 @@ export const LABELS = {
   settings: "Settings",
   signOut: "Sign out",
   signOutTitle: "Sign out of mcpwarp?",
-  signOutMessage: "Your servers stop being public until you sign in again.",
+  signOutMessage: "Your servers stop until you sign in again.",
   cancel: "Cancel",
   docs: "Docs",
   dashboard: "Dashboard",

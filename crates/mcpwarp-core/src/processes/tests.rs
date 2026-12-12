@@ -1711,6 +1711,143 @@ async fn the_test_step_reports_a_server_that_stops_right_away() {
     );
 }
 
+/// A program the computer won't start is its own outcome, not an install
+/// failure: the install went fine.
+#[tokio::test]
+async fn the_test_step_reports_a_program_that_cannot_start() {
+    for (kind, said) in [
+        (
+            io::ErrorKind::PermissionDenied,
+            "This computer doesn't allow running",
+        ),
+        (io::ErrorKind::NotFound, "Couldn't find the program"),
+        (io::ErrorKind::Other, "Couldn't start"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let l = FakeLauncher::new(Act::Fail(kind));
+        let runner = Arc::new(FakeRunner::new());
+        let pm = package_manager(
+            l.clone(),
+            dir.path(),
+            runner.clone(),
+            RestartPolicy::default(),
+        );
+        let mut progress = pm.subscribe_progress();
+        let r = pm
+            .test_package("t", test_spec(&npm("server-x", "1.0.0")), no_cancel())
+            .await;
+        let PackageTestResult::StartFailed {
+            phase: StartPhase::Start,
+            detail,
+        } = &r
+        else {
+            panic!("{kind:?}: {r:?}")
+        };
+        assert!(detail.starts_with(said), "{detail}");
+        assert_eq!((runner.runs(), l.launches(), l.live()), (1, 1, 0));
+        let mut last = None;
+        while let Ok(p) = progress.try_recv() {
+            last = Some(p.phase);
+        }
+        assert_eq!(last, Some(ProgressPhase::Starting), "it failed at starting");
+    }
+    assert_eq!(
+        serde_json::to_value(PackageTestResult::StartFailed {
+            phase: StartPhase::Start,
+            detail: "This computer doesn't allow running “node”.".into(),
+        })
+        .unwrap(),
+        json!({"result": "start_failed", "phase": "start",
+               "detail": "This computer doesn't allow running “node”."})
+    );
+}
+
+/// The installer itself not starting is this copy of mcpwarp's problem,
+/// not the package's or the network's: a missing tool says so, any other
+/// refusal gives the computer's reason.
+#[tokio::test]
+async fn the_test_step_reports_an_installer_that_cannot_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Mcp);
+    let pm = manager(l.clone(), dir.path(), RestartPolicy::default())
+        .with_runtimes(fake_runtimes(dir.path()))
+        .with_install_runner(Arc::new(ProcessRunner::default()));
+    let pkg = npm("server-x", "1.0.0");
+    // The bundled node isn't there.
+    let r = pm.test_package("t1", test_spec(&pkg), no_cancel()).await;
+    assert_eq!(
+        r,
+        PackageTestResult::StartFailed {
+            phase: StartPhase::Install,
+            detail: packages::NO_RUNTIME.into(),
+        }
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // There, but not runnable.
+        let node = &fake_runtimes(dir.path()).node.unwrap().exe;
+        std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+        std::fs::write(node, "").unwrap();
+        std::fs::set_permissions(node, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let r = pm.test_package("t2", test_spec(&pkg), no_cancel()).await;
+        assert_eq!(
+            r,
+            PackageTestResult::StartFailed {
+                phase: StartPhase::Install,
+                detail: "This computer doesn't allow running “node”.".into(),
+            }
+        );
+    }
+    assert_eq!(l.launches(), 0, "nothing else ran");
+    assert!(pm.installs().find(&pkg).is_none());
+}
+
+/// A server whose installer can't start gives up at once, like one with no
+/// runtimes: trying again won't help.
+#[tokio::test]
+async fn a_server_whose_installer_cannot_start_is_not_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = manager(l.clone(), dir.path(), RestartPolicy::default())
+        .with_runtimes(fake_runtimes(dir.path()))
+        .with_install_runner(Arc::new(ProcessRunner::default()));
+    pm.ensure("x", package_spec(&npm("server-x", "1.0.0"), &[]))
+        .await
+        .unwrap();
+    assert!(
+        until(Duration::from_secs(5), || matches!(
+            state(&pm, "x"),
+            Some(ProcessState::Crashed { .. })
+        ))
+        .await
+    );
+    assert_eq!(
+        state(&pm, "x"),
+        Some(ProcessState::Crashed {
+            last_exit: None,
+            message: packages::NO_RUNTIME.into(),
+            gave_up: true,
+            retry_in_ms: None,
+        })
+    );
+    let lines: Vec<String> = pm
+        .inner
+        .logs
+        .lines("x")
+        .into_iter()
+        .map(|l| l.line)
+        .collect();
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("Trying the install again")),
+        "{lines:?}"
+    );
+    assert_eq!(l.launches(), 0);
+    pm.shutdown().await;
+}
+
 #[tokio::test]
 async fn the_test_step_asks_which_program_when_unclear() {
     let dir = tempfile::tempdir().unwrap();

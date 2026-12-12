@@ -444,6 +444,24 @@ describe("test panel", () => {
     );
   });
 
+  it("says a program that couldn't start as it is, not as an install failure", () => {
+    const refused = "This computer doesn't allow running “server-x”.";
+    expect(verdict({ result: "start_failed", phase: "start", detail: refused }, "npm")).toEqual({
+      ok: false,
+      line: "Couldn't start it",
+      detail: refused,
+    });
+    // The installer itself: still the install step, but no advice about the package or the network.
+    const missing = "This copy of mcpwarp is missing its Node.js/Python tools. Reinstall mcpwarp.";
+    expect(verdict({ result: "start_failed", phase: "install", detail: missing }, "pypi")).toEqual({
+      ok: false,
+      line: "Couldn't install",
+      detail: missing,
+    });
+    expect(canAddAnyway({ result: "start_failed", phase: "start", detail: refused })).toBe(false);
+    expect(canAddAnyway({ result: "start_failed", phase: "install", detail: missing })).toBe(false);
+  });
+
   it("words a web server, with or without its port, and offers to run it as one", () => {
     const found: PackageTestResult = { result: "looks_like_http", port: 3000, log_tail: [] };
     const web = verdict(found, "npm");

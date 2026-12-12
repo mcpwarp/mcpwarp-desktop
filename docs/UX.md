@@ -28,8 +28,10 @@ before. Sign out is an account action, not a setting, so it lives in the
 bar, and the Settings sheet has no Account section (Dashboard is in the
 bar too). Sign out asks first in a small dialog centred in the window (a
 `centered` Sheet: scrim, page behind inert): "Sign out of mcpwarp?" /
-"Your servers stop being public until you sign in again." with **Cancel**
-and **Sign out** (filled danger). Focus starts on Cancel; Esc, the scrim or Cancel close it
+"Your servers stop until you sign in again." with **Cancel** and **Sign
+out** (filled danger). Signing out closes the tunnel and stops every
+server mcpwarp runs (package and custom-command servers), without pausing
+any: signing in starts the ones that aren't paused again. Focus starts on Cancel; Esc, the scrim or Cancel close it
 and focus goes back to the Sign out button. The app has no native dialog
 plugin, so this is in-app rather than a system alert.
 

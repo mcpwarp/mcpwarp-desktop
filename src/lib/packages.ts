@@ -645,6 +645,8 @@ export function verdict(r: PackageTestResult, registry: Registry): Verdict {
         line: "Couldn't install",
         detail: `Check the package name and your internet connection. ${r.detail.split("\n")[0]}`,
       };
+    case "start_failed":
+      return { ok: false, line: r.phase === "install" ? "Couldn't install" : "Couldn't start it", detail: r.detail };
     case "exited":
       return {
         ok: false,
@@ -704,7 +706,8 @@ export function offersWebServer(r: PackageTestResult | null): r is Extract<Packa
 
 /**
  * Whether "Add server" may offer "Add anyway" after this test: it installed
- * but didn't work, so mcpwarp can keep trying to start it once added.
+ * but didn't work, so mcpwarp can keep trying to start it once added. Not
+ * for a program this computer won't start: once added it wouldn't either.
  */
 export function canAddAnyway(r: PackageTestResult): boolean {
   switch (r.result) {

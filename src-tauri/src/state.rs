@@ -18,9 +18,18 @@
 //! Update check: on unless `skip_update_check`; see [`UpdateCheck`].
 //!
 //! Child processes: one [`ProcessManager`] for the app's lifetime, shared
-//! by every runtime, so an endpoint restart keeps children running. Stop
-//! all traffic leaves them alone; Quit stops them alongside the tunnel.
-//! It gets the bundled [`Runtimes`] resolved at startup.
+//! by every runtime, so an endpoint restart keeps children running. They
+//! run only while signed in: none starts at launch until stored
+//! credentials are loaded, and signing out (or the tunnel refusing the
+//! credentials) stops them until the next sign-in, without pausing their
+//! servers. Only a fresh sign-in ([`AppState::follow_sign_in`]: `boot`,
+//! `start_after_sign_in`) or the tunnel welcoming the app again after a
+//! refusal starts them; an endpoint restart hands its new engine the
+//! sign-in state it loaded, so signed in the children keep running and
+//! signed out they stop. Auth changes only ever stop them
+//! ([`AppState::follow_sign_out`]). Stop all
+//! traffic leaves them alone; Quit stops them alongside the tunnel. It gets
+//! the bundled [`Runtimes`] resolved at startup.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -81,6 +90,8 @@ pub struct AppState {
     config: tokio::sync::Mutex<AppConfig>,
     /// Serialises `set_presence`; see there.
     presence_lock: tokio::sync::Mutex<()>,
+    /// Serialises `follow_sign_in`; see there.
+    sign_in_lock: tokio::sync::Mutex<()>,
     /// The config existed but couldn't be read, so saving would overwrite
     /// it with an empty one. Saves are refused until a restart.
     config_read_failed: bool,
@@ -222,8 +233,12 @@ impl AppState {
             app,
             endpoints,
             auth,
-            config.servers.clone(),
-            config.traffic_stopped,
+            EngineStart {
+                servers: config.servers.clone(),
+                traffic_stopped: config.traffic_stopped,
+                // Until `boot` has loaded the credentials.
+                signed_in: false,
+            },
             logs.clone(),
             processes.clone(),
         );
@@ -236,6 +251,7 @@ impl AppState {
             config_path,
             config: tokio::sync::Mutex::new(config),
             presence_lock: tokio::sync::Mutex::new(()),
+            sign_in_lock: tokio::sync::Mutex::new(()),
             config_read_failed,
             device_flow: std::sync::Mutex::new(None),
             restart: tokio::sync::RwLock::new(()),
@@ -407,13 +423,15 @@ impl AppState {
         });
     }
 
-    /// Loads stored credentials and starts the tunnel if there are any
-    /// (unless traffic is stopped: the engine ignores the start then).
+    /// Loads stored credentials and, if there are any, starts the servers'
+    /// processes, then the tunnel (unless traffic is stopped: the engine
+    /// ignores that start, the processes still start).
     pub async fn boot(&self, app: &AppHandle) {
         let rt = self.rt();
         match rt.auth.init().await {
             Ok(AuthStatus::SignedIn { .. }) => {
-                tracing::info!("credentials found; starting the tunnel");
+                tracing::info!("credentials found; starting the servers and the tunnel");
+                self.follow_sign_in(&rt.auth, &rt.engine).await;
                 let _ = rt.engine.start().await;
             }
             Ok(AuthStatus::SignedOut) => tracing::info!("not signed in"),
@@ -609,17 +627,54 @@ impl AppState {
         }
     }
 
-    /// Starts the tunnel after a fresh sign-in, replacing a client that a
-    /// rejected token left stopped.
+    /// Starts the servers' processes and the tunnel after a fresh sign-in,
+    /// replacing a client that a rejected token left stopped.
     pub async fn start_after_sign_in(&self) {
-        let engine = self.rt().engine.clone();
+        let rt = self.rt();
+        let engine = &rt.engine;
         if matches!(
             engine.tunnel_state(),
             TunnelState::SignedOut | TunnelState::Closed { .. }
         ) {
             let _ = engine.stop().await;
         }
+        self.follow_sign_in(&rt.auth, engine).await;
         let _ = engine.start().await;
+    }
+
+    /// For a fresh sign-in only (credentials just loaded at launch, or just
+    /// given): process-backed servers start if `auth` is still signed in,
+    /// and stop if it isn't any more. New credentials lift a refusal of the
+    /// tunnel's, so the engine is signed out and in again
+    /// ([`EngineHandle::sign_in`] alone is a repeat while signed in; a
+    /// sign-in comes from the sign-in screen, which shows only while the
+    /// servers are stopped or about to be). Never call it just because the
+    /// status reads signed in: a late or repeated signed-in status would
+    /// restart servers the tunnel's refusal stopped. Serialised with
+    /// [`follow_sign_out`](Self::follow_sign_out), so the engine follows
+    /// the last status read.
+    pub async fn follow_sign_in(&self, auth: &AuthManager, engine: &EngineHandle) {
+        let _serial = self.sign_in_lock.lock().await;
+        let signed_in = matches!(auth.status(), AuthStatus::SignedIn { .. });
+        let mut r = engine.sign_out().await;
+        if signed_in && r.is_ok() {
+            r = engine.sign_in().await;
+        }
+        if let Err(e) = r {
+            tracing::debug!(error = %e, signed_in, "servers could not follow the sign-in");
+        }
+    }
+
+    /// Stops process-backed servers if `auth` is signed out now (sign-out,
+    /// or a refresh token the service rejected); does nothing otherwise, so
+    /// a late call can't undo a sign-in that came after it.
+    pub async fn follow_sign_out(&self, auth: &AuthManager, engine: &EngineHandle) {
+        let _serial = self.sign_in_lock.lock().await;
+        if matches!(auth.status(), AuthStatus::SignedOut)
+            && let Err(e) = engine.sign_out().await
+        {
+            tracing::debug!(error = %e, "servers could not follow the sign-out");
+        }
     }
 
     pub fn set_device_flow(&self, task: JoinHandle<()>) {
@@ -765,12 +820,16 @@ impl AppState {
         };
         let servers = old.engine.list().iter().map(|s| s.config()).collect();
         let traffic_stopped = self.config.lock().await.traffic_stopped;
+        // Signed in, it keeps the children; signed out, it stops them.
         let rt = Arc::new(spawn_runtime(
             app,
             endpoints,
             auth,
-            servers,
-            traffic_stopped,
+            EngineStart {
+                servers,
+                traffic_stopped,
+                signed_in,
+            },
             self.logs.clone(),
             self.processes.clone(),
         ));
@@ -977,12 +1036,18 @@ fn load_config(path: &Path) -> (AppConfig, Option<String>, bool) {
     }
 }
 
+/// What a new runtime's engine starts with.
+struct EngineStart {
+    servers: Vec<mcpwarp_core::config::ServerConfig>,
+    traffic_stopped: bool,
+    signed_in: bool,
+}
+
 fn spawn_runtime(
     app: &AppHandle,
     endpoints: Endpoints,
     auth: AuthManager,
-    servers: Vec<mcpwarp_core::config::ServerConfig>,
-    traffic_stopped: bool,
+    start: EngineStart,
     logs: LogBook,
     processes: ProcessManager,
 ) -> Runtime {
@@ -993,10 +1058,11 @@ fn spawn_runtime(
     };
     let engine = EngineHandle::spawn(EngineOptions {
         connector: Arc::new(connector),
-        servers,
+        servers: start.servers,
         relay: RelayConfig::default(),
         logs,
-        traffic_stopped,
+        traffic_stopped: start.traffic_stopped,
+        signed_in: start.signed_in,
         processes: Some(processes),
     });
     let forwarder = tauri::async_runtime::spawn(forward(app.clone(), auth.clone(), engine.clone()));
@@ -1009,8 +1075,9 @@ fn spawn_runtime(
 }
 
 /// The one forwarder: engine snapshots → `tunnel:state` / `servers:changed`,
-/// auth changes → `auth:changed` (and stop/start of the tunnel, and the
-/// keep-awake check), log lines → `server:log`, and the tray icon.
+/// auth changes → `auth:changed` (and stopping the tunnel and the servers'
+/// processes on sign-out, and the keep-awake check),
+/// log lines → `server:log`, and the tray icon.
 async fn forward(app: AppHandle, auth: AuthManager, engine: EngineHandle) {
     let mut snaps = engine.subscribe();
     let mut auth_rx = auth.subscribe();
@@ -1057,8 +1124,13 @@ async fn forward(app: AppHandle, auth: AuthManager, engine: EngineHandle) {
                 if matches!(status, AuthStatus::SignedOut) {
                     let _ = engine.stop().await;
                 }
+                let state = app.try_state::<AppState>();
+                // Only the stop side: sign-ins start servers themselves.
+                if let Some(state) = &state {
+                    state.follow_sign_out(&auth, &engine).await;
+                }
                 let _ = app.emit(events::AUTH_CHANGED, AuthChanged { status, flow: None });
-                if let Some(state) = app.try_state::<AppState>() {
+                if let Some(state) = state {
                     state.reconcile_keep_awake(&app).await;
                 }
             }

@@ -418,9 +418,26 @@ the install logic that belong to core).
 
 ### When a child runs
 
-**A child runs if and only if its server is enabled locally**, whatever the
-sign-in, tunnel or kill-switch state. Started at app start (from config), on
-add, on Resume. Stopped on Pause, Remove, Pause all and Quit.
+**A child runs if and only if its server is enabled locally and the app is
+signed in**, whatever the tunnel or kill-switch state. Signed in means the
+app's own auth state is signed in and the tunnel hasn't refused the
+credentials (the states where the app shows the sign-in screen are the
+signed-out ones). Started once stored credentials are loaded at app start,
+on sign-in, on add and on Resume (the last two only while signed in).
+Stopped on Pause, Remove, Pause all, sign-out and Quit.
+
+- **Signing out stops children, without pausing their servers.** Sign out,
+  a refresh token the service no longer accepts, and the tunnel refusing
+  the credentials (`SignedOut`) all stop every child the way Pause does
+  (graceful stop, pidfile removed, a "Signed out" log line); `enabled` and
+  `config.json` stay as they are, and so do the servers' settings in the
+  keychain. Signing in again (or the tunnel welcoming the app again)
+  starts the enabled ones. Transient disconnects, backoff, "Not connected",
+  the device limit and a too-old app are not sign-outs: children keep
+  running.
+- **An endpoint change** builds a new engine signed in or not, after
+  loading that account's credentials: signed in, it keeps the same
+  children; signed out, it stops them.
 
 - **Stop all traffic does not stop children.** It closes the tunnel, which
   already cuts the only public path in; relay tasks in flight are aborted as
@@ -1019,6 +1036,11 @@ Like the HTTP probe, but it installs and runs:
 Results: `ok{package, version, server_info, tool_count, tool_names[..20]}`,
 `choose_command{package, version, options}`, `not_found{detail}` (no such
 package or version), `install_failed{detail, log_tail}`,
+`start_failed{phase: install|start, detail}` (this computer wouldn't start
+a program: the installer, i.e. this copy's npm or uv, or the package's
+program, or there was no local port for it; `detail` is the reason, from
+the same words as a server row's "Couldn't start", or the missing-tools
+line when the bundled tool isn't there),
 `exited{exit, log_tail}` (the most common: a missing API key makes the
 server exit at once), `not_mcp{detail, log_tail}`,
 `timeout{phase: install|hello|listing, log_tail}`,
@@ -1303,8 +1325,9 @@ existing HTTP form is unchanged. Sheet title "From a package", width 560.
    another. Add sends the version the test resolved;
    "Add anyway" sends the field's version when exact, else none (Rust
    resolves the latest), like the test did.
-   Hint: "mcpwarp keeps this version until you change it. It never updates
-   by itself."
+   Hint: "mcpwarp keeps this version and never updates it by itself. For
+   another version, remove the server and add it again." (A server's
+   Settings sheet has no Version field.)
 5. **Options for the server**: textarea, one per line. Hint: "Most servers
    need none. Don't put keys here; use Settings below."
 6. **Settings** (env vars): rows `NAME` = `value` (masked, eye toggle), "+
@@ -1332,7 +1355,9 @@ install worked (`exited`, `not_mcp`, `looks_like_http`, a hello or listing
 `timeout`), the panel shows the failure and the footer becomes the note
 "mcpwarp will keep trying to start it after you add it." · Cancel · "Add
 anyway" (secondary), until the form changes. Install failures offer no
-"Add anyway".
+"Add anyway", and neither does `start_failed`: a program this computer
+won't start wouldn't start once added either (the row would sit at
+"Couldn't start").
 
 **Test panel** (replaces the HTTP form's probe line):
 
@@ -1355,6 +1380,7 @@ active throughout. Outcomes:
 | ok | ● **Works: 12 tools** | `read_file, write_file, list_directory…` (first 8) · server name and version |
 | choose_command | This package has more than one program. | select → "Test again" |
 | install_failed | ● **Couldn't install** | "Check the package name and your internet connection." + Copy details |
+| start_failed | ● **Couldn't start it** (at "Starting it"), or **Couldn't install** for the installer (at the install step) | the reason only, e.g. "This computer doesn't allow running “node”." |
 | exited | ● **It stopped right away** | "Its last words:" + last stderr lines. "If its instructions mention a key or token, add it under Settings and test again." |
 | not_mcp | ● **It started, but didn't answer like an MCP server** | Check the package name; some packages need an option to start in server mode. |
 | timeout | ● **It took too long to answer** | phase-specific line ("It didn't say hello within 25 seconds.", plus for PyPI "A first Python run can be slow; try again.") + Copy details |

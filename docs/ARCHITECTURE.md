@@ -111,7 +111,9 @@ fine) so other environments can be tested.
   the connection's end drops it. PHASE4-TRANSPORT.md §1.1 has the rules.
   `send_app` is never queued across reconnects.
 - First token rejection is handled silently by the crate; a `Disconnected`
-  with `fatal` and auth codes (401/403/4011) means "signed out, show login".
+  with `fatal` and auth codes (401/403/4011) means "signed out, show login",
+  and stops the servers mcpwarp runs until a sign-in (PHASE3.md "When a
+  child runs").
 - 4014 with `close_reason` starting `CONNECTION_LIMIT:` = too many agents on
   the account; not fatal, reconnect with jitter and show a hint.
 - A `drain` with reason `replaced` is a take-over of the whole connection:
@@ -268,7 +270,9 @@ token, account or server information is sent.
 
 Commands (UI → Rust): `auth_status`, `auth_begin_device_flow` (returns
 `{verification_url, user_code, expires_in}` and starts polling),
-`auth_cancel`, `auth_use_pat(token)`, `auth_logout`, `servers_list`,
+`auth_cancel`, `auth_use_pat(token)`, `auth_logout` (closes the tunnel,
+forgets the credentials, then stops the servers' processes until the next
+sign-in; nothing is paused), `servers_list`,
 `server_add(name, target)`, `server_remove(name)`, `server_set_enabled(name, bool)`,
 `server_retry(name)` (register a rejected server again),
 `server_restart(name)` (restart a server's process, clear "Keeps stopping"),
@@ -353,7 +357,9 @@ process exposed as Streamable HTTP on loopback, so the relay is unchanged),
 the `ProcessManager` supervisor in `mcpwarp-core`, bundled Node/uv
 runtimes, the package install and test flow, config v2 and the contract
 additions. It supersedes the `Target::Stdio` line under "Local model"
-(env values move to the keychain; a `Package` target is added).
+(env values move to the keychain; a `Package` target is added). Their
+processes run only while the app is signed in (PHASE3.md "When a child
+runs").
 PHASE3.md §10 adds packages that serve HTTP themselves: no bridge, the
 child gets `PORT`, mcpwarp waits for it to listen, finds the MCP path and
 points the relay route at `http://127.0.0.1:<port><path>`; the route

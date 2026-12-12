@@ -364,6 +364,10 @@ fn uv_tool_vars(dir: &Path) -> Vec<(String, String)> {
 pub enum InstallError {
     #[error("{NO_RUNTIME}")]
     NoRuntime,
+    /// The installer itself (this copy's npm or uv) couldn't be started:
+    /// mcpwarp's own tools, not the package.
+    #[error("{0}")]
+    NotStarted(String),
     /// `detail` is the installer's own last words.
     #[error("{detail}")]
     Failed { detail: String, tail: Vec<String> },
@@ -539,6 +543,15 @@ fn last_words(tail: &[String]) -> String {
     }
 }
 
+/// Why the installer `exe` didn't start. Not found: the bundled tool is
+/// gone from this copy of mcpwarp.
+fn installer_not_started(exe: &str, e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => NO_RUNTIME.to_owned(),
+        _ => super::spawn_error(exe, e),
+    }
+}
+
 impl InstallRunner for ProcessRunner {
     fn run<'a>(
         &'a self,
@@ -565,11 +578,12 @@ impl InstallRunner for ProcessRunner {
                     .cloned()
                     .collect()
             };
-            let (mut child, pipes) =
-                ChildProcess::spawn(&job.spec).map_err(|e| InstallError::Failed {
-                    detail: format!("Couldn't start the installer: {e}."),
-                    tail: vec![],
-                })?;
+            let exe = Path::new(&job.spec.program)
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_else(|| job.spec.program.clone());
+            let (mut child, pipes) = ChildProcess::spawn(&job.spec)
+                .map_err(|e| InstallError::NotStarted(installer_not_started(&exe, &e)))?;
             drop(pipes.stdin);
             let _pidfile = self.run_dir.as_ref().map(|dir| {
                 static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -577,10 +591,6 @@ impl InstallRunner for ProcessRunner {
                     ".install.{}",
                     N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 );
-                let exe = Path::new(&job.spec.program)
-                    .file_name()
-                    .map(|f| f.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| job.spec.program.clone());
                 super::pidfile::write(dir, &key, child.pid(), &exe);
                 InstallPidfile {
                     dir: dir.clone(),

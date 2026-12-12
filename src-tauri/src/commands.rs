@@ -390,6 +390,9 @@ pub async fn auth_use_pat(state: State<'_, AppState>, token: String) -> Res<Auth
     Ok(status)
 }
 
+/// Closes the tunnel, forgets the credentials, then stops the servers'
+/// processes (their servers stay enabled). If forgetting fails while still
+/// signed in, the tunnel comes back and the processes are left as they were.
 #[tauri::command]
 pub async fn auth_logout(state: State<'_, AppState>) -> Res<()> {
     let _guard = state.guard().await;
@@ -403,6 +406,7 @@ pub async fn auth_logout(state: State<'_, AppState>) -> Res<()> {
         }
         return Err(errors::auth(&e));
     }
+    state.follow_sign_out(&rt.auth, &rt.engine).await;
     Ok(())
 }
 

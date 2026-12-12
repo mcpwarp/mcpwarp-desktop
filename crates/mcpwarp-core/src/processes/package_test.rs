@@ -48,6 +48,16 @@ pub enum TimeoutPhase {
     Listing,
 }
 
+/// Which program this computer wouldn't start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartPhase {
+    /// The installer: this copy of mcpwarp's own tools, not the package.
+    Install,
+    /// The package's program.
+    Start,
+}
+
 /// `log_tail` is the last [`packages::TAIL`](super::packages::TAIL) lines
 /// of the installer's or the server's own output.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -78,6 +88,15 @@ pub enum PackageTestResult {
     InstallFailed {
         detail: String,
         log_tail: Vec<String>,
+    },
+    /// A program couldn't be started at all (not found, not allowed, no
+    /// local port for it); `detail` says why. Nothing ran, so there is no
+    /// output. Testing again helps only when the cause was passing (no
+    /// free port); a program the computer won't run stays that way until
+    /// the user fixes it.
+    StartFailed {
+        phase: StartPhase,
+        detail: String,
     },
     /// The server stopped before it answered (often a missing key).
     Exited {
@@ -275,6 +294,12 @@ impl ProcessManager {
                     log_tail: tail,
                 };
             }
+            Err(InstallError::NotStarted(detail)) => {
+                return PackageTestResult::StartFailed {
+                    phase: StartPhase::Install,
+                    detail,
+                };
+            }
             Err(e) => {
                 let mut log_tail = e.tail();
                 if log_tail.is_empty() {
@@ -318,9 +343,12 @@ impl ProcessManager {
         };
 
         emit(ProgressPhase::Starting, None);
-        let no_port = |e: std::io::Error| PackageTestResult::InstallFailed {
-            detail: format!("Couldn't open a local port for the test: {e}."),
-            log_tail: vec![],
+        let not_started = |detail: String| PackageTestResult::StartFailed {
+            phase: StartPhase::Start,
+            detail,
+        };
+        let no_port = |e: std::io::Error| {
+            not_started(format!("Couldn't open a local port for the test: {e}."))
         };
         // A bridge for a stdio server; a port for a web server.
         let (endpoint, web) = match &spec.transport {
@@ -397,12 +425,7 @@ impl ProcessManager {
         };
         let mut child = match launched {
             Ok(c) => c,
-            Err(e) => {
-                return PackageTestResult::InstallFailed {
-                    detail: spawn_error(&program, &e),
-                    log_tail: vec![],
-                };
-            }
+            Err(e) => return not_started(spawn_error(&program, &e)),
         };
         // Like a server's: a crash of mcpwarp leaves a pidfile the next
         // start (or a Quit that runs out of time) sweeps.
