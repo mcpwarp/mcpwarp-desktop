@@ -1,0 +1,5 @@
+# Checked out with LF everywhere, also on Windows (core.autocrlf): Git Bash
+# runs the shell scripts in the release workflow, and scripts/notices/ holds
+# the section list check-notices.sh reads and licence texts kept byte-exact.
+*.sh text eol=lf
+scripts/notices/** text eol=lf

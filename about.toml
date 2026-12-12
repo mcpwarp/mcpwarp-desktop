@@ -1,0 +1,26 @@
+# cargo-about 0.9.3 config for THIRD-PARTY-NOTICES.txt (scripts/notices.mjs).
+# A licence missing here fails the build (`--fail`); add only permissive ones.
+accepted = [
+  "MIT",
+  "Apache-2.0",
+  "ISC",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "Zlib",
+  "Unicode-3.0",
+  "BSL-1.0",
+  "MPL-2.0",
+  # dunce ships only its CC0 text (CC0-1.0 OR MIT-0 OR Apache-2.0).
+  "CC0-1.0",
+]
+# The release matrix (.github/workflows/release.yml).
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+workarounds = ["ring"]

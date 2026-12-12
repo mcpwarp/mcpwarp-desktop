@@ -1,0 +1,313 @@
+/* mcpwarp — tokens and base. System faces only: the app should feel like
+   it belongs on the machine. ui-rounded is the one display voice. */
+
+:root {
+  --paper: #f3f4f2;
+  --surface: #ffffff;
+  --sunken: #ebecea;
+  --ink: #1b1e21;
+  --ink-2: #4a5056;
+  --muted: #61676d;
+  --line: #dfe1de;
+  --line-strong: #cfd2ce;
+  --warp: #3a47d9;
+  --warp-ink: #ffffff;
+  --warp-soft: #e6e8fb;
+  --ok: #1e7f4c;
+  --busy: #c98a12;
+  --bad: #cc4136;
+  --bad-soft: #fbe9e7;
+  --idle: #9aa0a6;
+  --shadow: 0 1px 2px rgb(20 24 28 / 0.06), 0 8px 28px rgb(20 24 28 / 0.08);
+  --shadow-pop: 0 2px 6px rgb(20 24 28 / 0.08), 0 18px 48px rgb(20 24 28 / 0.16);
+  --scrim: rgb(28 31 34 / 0.28);
+
+  --font-display: ui-rounded, "SF Pro Rounded", system-ui, sans-serif;
+  --font-body: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  /* Fallbacks; AppBar and TrafficFooter write their measured heights here. */
+  --appbar-h: 53px;
+  --footer-h: 0px;
+
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #161719;
+    --surface: #1f2023;
+    --sunken: #121315;
+    --ink: #ecedee;
+    --ink-2: #c3c7cb;
+    --muted: #8f959b;
+    --line: #2c2e32;
+    --line-strong: #3a3d42;
+    --warp: #8b94ff;
+    --warp-ink: #12142e;
+    --warp-soft: #262a52;
+    --ok: #4cc283;
+    --busy: #e3a83a;
+    --bad: #ef6c60;
+    --bad-soft: #3a2220;
+    --idle: #6e747a;
+    --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 28px rgb(0 0 0 / 0.3);
+    --shadow-pop: 0 2px 6px rgb(0 0 0 / 0.4), 0 18px 48px rgb(0 0 0 / 0.5);
+    --scrim: rgb(0 0 0 / 0.45);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+  overflow: hidden;
+}
+
+input,
+textarea,
+.selectable {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  margin: 0;
+}
+
+p {
+  margin: 0;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 2px solid var(--warp);
+  outline-offset: 2px;
+  border-radius: var(--r-sm);
+}
+
+/* Buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 14px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 120ms, border-color 120ms, opacity 120ms;
+}
+.btn:hover:not(:disabled) {
+  background: var(--sunken);
+}
+.btn:disabled {
+  opacity: 0.45;
+}
+.btn.primary {
+  background: var(--warp);
+  border-color: var(--warp);
+  color: var(--warp-ink);
+}
+.btn.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warp) 88%, var(--ink));
+}
+.btn.danger {
+  background: var(--bad);
+  border-color: var(--bad);
+  color: #fff;
+}
+.btn.quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-2);
+}
+.btn.quiet:hover:not(:disabled) {
+  background: var(--sunken);
+}
+.btn.big {
+  height: 40px;
+  padding: 0 22px;
+  font-size: 15px;
+  border-radius: var(--r-md);
+}
+.btn.small {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+/* Square, for a lone icon; pair with a tooltip. */
+.btn.icon {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+.btn.icon svg {
+  flex: none;
+}
+.link {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--warp);
+  text-decoration: none;
+}
+.link:hover {
+  text-decoration: underline;
+}
+
+/* Fields */
+.field {
+  display: grid;
+  gap: 6px;
+}
+.field > label,
+.label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.input {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  outline: none;
+  transition: border-color 120ms, box-shadow 120ms;
+}
+.input:focus {
+  border-color: var(--warp);
+  box-shadow: 0 0 0 3px var(--warp-soft);
+}
+.input.mono {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+.input[aria-invalid="true"] {
+  border-color: var(--bad);
+}
+.hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+.error-text {
+  font-size: 12px;
+  color: var(--bad);
+}
+
+/* Segmented control (a radiogroup of buttons) */
+.segmented {
+  display: inline-flex;
+  width: fit-content;
+  padding: 2px;
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+  gap: 2px;
+}
+.segmented button {
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 12px;
+  border-radius: calc(var(--r-sm) - 2px);
+}
+.segmented button.on {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.12);
+}
+
+/* Status dot */
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--idle);
+}
+.dot.ok {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 18%, transparent);
+}
+.dot.busy {
+  background: var(--busy);
+  animation: breathe 1.6s ease-in-out infinite;
+}
+.dot.bad {
+  background: var(--bad);
+}
+.dot.stopped {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--bad);
+}
+
+@keyframes breathe {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+/* Read by screen readers, not shown. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

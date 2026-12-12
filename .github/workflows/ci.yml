@@ -1,0 +1,185 @@
+# Lint and test on the three shipped platforms (docs/PHASE3.md §8, 3d), then
+# stage the bundled Node.js/uv and run them for real. The npm/PyPI package
+# test and the real-SDK end-to-end test hit the registries, so they run
+# nightly or on a manual run only.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      packages_test:
+        description: "Also run the npm/PyPI package test (MCPWARP_PACKAGES_TEST=1, needs the network)"
+        type: boolean
+        default: false
+      sdk_e2e:
+        description: "Also run the real-SDK end-to-end test (MCPWARP_SDK_E2E=1, needs the network)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: test (${{ matrix.stage }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            stage: darwin-arm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            stage: win32-x64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            stage: linux-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tauri system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential file libssl-dev libxdo-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, 2026-10
+        id: toolchain
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: pnpm store path
+        id: pnpm-store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: pnpm-${{ runner.os }}-${{ runner.arch }}-
+
+      # `cachekey` is a hash of `rustc -V`: a new toolchain starts a new target cache.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: src-tauri/runtimes/cache/
+          key: runtimes-${{ matrix.stage }}-${{ hashFiles('scripts/runtimes.lock.json') }}
+
+      - run: pnpm install --frozen-lockfile
+      # tauri::generate_context! reads `frontendDist` at compile time.
+      - run: pnpm build
+
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: No aws-lc-rs in the graph
+        run: |
+          out=$(cargo tree --workspace -i aws-lc-rs --target all 2>&1 || true)
+          echo "$out"
+          echo "$out" | grep -q "did not match any packages"
+      - run: pnpm check
+      - run: pnpm test
+
+      - name: Stage the bundled runtimes
+        id: stage
+        run: pnpm runtimes --target ${{ matrix.target }}
+
+      # Windows: a user profile with a space in it, as on many real machines.
+      # The staged runtimes are copied under it too, so node.exe, npm-cli.js,
+      # npx.cmd, npm's cache and the working folder all sit on spaced paths.
+      - name: Profile path with a space (Windows)
+        id: spaced
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $profileDir = Join-Path $env:RUNNER_TEMP "mcpwarp user"
+          $tmp = Join-Path $profileDir "AppData\Local\Temp"
+          $stage = Join-Path $profileDir "AppData\Local\mcpwarp\runtimes"
+          New-Item -ItemType Directory -Force -Path $tmp, $stage | Out-Null
+          Copy-Item -Recurse -Force "src-tauri\runtimes\current\*" $stage
+          # Cargo and rustup find their homes through USERPROFILE unless told.
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+          "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
+          "RUSTUP_HOME=$rustupHome" >> $env:GITHUB_ENV
+          "SPACED_PROFILE=$profileDir" >> $env:GITHUB_ENV
+          "SPACED_TMP=$tmp" >> $env:GITHUB_ENV
+          "SPACED_STAGE=$stage" >> $env:GITHUB_ENV
+
+      # All three gated tests run in bash; on Windows they take the spaced profile.
+      - name: Runtimes test
+        env:
+          MCPWARP_RUNTIMES_TEST: "1"
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            export USERPROFILE="$SPACED_PROFILE" HOME="$SPACED_PROFILE"
+            export TMP="$SPACED_TMP" TEMP="$SPACED_TMP" MCPWARP_RUNTIMES_DIR="$SPACED_STAGE"
+          fi
+          cargo test -p mcpwarp --lib runtimes::tests::staged_runtimes_run -- --nocapture
+
+      - name: Packages test (npm + PyPI, network)
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.packages_test)
+        env:
+          MCPWARP_PACKAGES_TEST: "1"
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            export USERPROFILE="$SPACED_PROFILE" HOME="$SPACED_PROFILE"
+            export TMP="$SPACED_TMP" TEMP="$SPACED_TMP" MCPWARP_RUNTIMES_DIR="$SPACED_STAGE"
+          fi
+          cargo test -p mcpwarp-core --test packages -- --nocapture
+
+      - name: Real-SDK end-to-end test (TypeScript + Python SDKs, network)
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' && (runner.os != 'Windows' || steps.spaced.outcome == 'success') && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.sdk_e2e)) }}
+        timeout-minutes: 15
+        env:
+          MCPWARP_SDK_E2E: "1"
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            export USERPROFILE="$SPACED_PROFILE" HOME="$SPACED_PROFILE"
+            export TMP="$SPACED_TMP" TEMP="$SPACED_TMP" MCPWARP_RUNTIMES_DIR="$SPACED_STAGE"
+          fi
+          cargo test -p mcpwarp-core --test sdk_e2e -- --nocapture

@@ -1,0 +1,7 @@
+mcpwarp
+Bundled runtimes
+Rust standard library
+Windows builds: WebView2 loader
+Rust crates
+JavaScript packages
+Linux AppImage: bundled system libraries

@@ -1,0 +1,55 @@
+[workspace]
+members = ["src-tauri", "crates/mcpwarp-core", "crates/stdio-bridge"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+
+[workspace.dependencies]
+mcpwarp-core = { path = "crates/mcpwarp-core" }
+stdio-bridge = { path = "crates/stdio-bridge" }
+ws-mixer = "0.2.1"
+ws-mixer-mcpwarp = "0.1.1"
+
+base64 = "0.22"
+getrandom = "0.3"
+libc = "0.2"
+process-wrap = { version = "10", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop", "creation-flags"] }
+sysinfo = { version = "0.38", default-features = false, features = ["system"] }
+ring = "0.17"
+bytes = "1"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+keyring = "4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-platform-verifier = "0.7"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs"] }
+tower-service = "0.3"
+tracing = "0.1"
+url = { version = "2", features = ["serde"] }
+
+tempfile = "3"
+wiremock = "0.6"
+
+# macOS keeps unpacked debug .o files per build hash and cargo never GCs them; dependency debug info is most of it.
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+# unwind: a panic in one relay/token task must not kill the app (ws-mixer catches provider panics).
+panic = "unwind"
+strip = true

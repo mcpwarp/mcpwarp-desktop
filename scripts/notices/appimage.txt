@@ -1,0 +1,64 @@
+This section applies only to the Linux AppImage (mcpwarp_<version>_amd64.AppImage
+and mcpwarp_<version>_aarch64.AppImage), not to the .deb packages or to the
+other platforms.
+
+Ubuntu packages
+---------------
+
+The AppImage contains shared libraries, helper programs and data files
+copied from Ubuntu 22.04 packages, so that it runs on systems that lack
+them. They are covered by their own licences, which include the GNU
+General Public License and the GNU Lesser General Public License.
+
+The tools that build the AppImage (Tauri's bundler with linuxdeploy and its
+GTK plugin) change those files as follows, and in no other way:
+- they set the library search path (RUNPATH) of the copied programs and
+  libraries to $ORIGIN, and may run `strip` on them (which removes symbol
+  tables, not code);
+- in every library whose name starts with libwebkit
+  (libwebkit2gtk-4.1.so.0 and libwebkit2gtkinjectedbundle.so), they
+  replace each occurrence of the bytes "/usr" with "././", so that WebKit
+  looks for its files inside the AppImage;
+- they generate loaders.cache, immodules.cache, giomodule.cache and
+  gschemas.compiled for the copied modules and schemas.
+
+- Licences: the Debian copyright files of most of these packages are inside
+  the AppImage, under usr/share/doc/<package>/copyright. Every package's
+  copyright file is also part of its source (below), as debian/copyright.
+
+- Package list: every release publishes, next to each AppImage, the file
+  mcpwarp_<version>_<arch>.AppImage.sources.txt. It lists each Ubuntu
+  binary package the AppImage takes files from, with its exact version, its
+  source package and source version, and a Launchpad link for exactly that
+  source version.
+
+- Corresponding source: the source of every one of those packages, at
+  exactly the listed version, is available from Ubuntu's archive on
+  Launchpad, at https://launchpad.net/ubuntu/+source/<source>/<version>
+  (the link in the list), which offers the .dsc and the source archives for
+  download, also for versions Ubuntu has since replaced with newer ones.
+  `pull-lp-source <source> <version>` from the ubuntu-dev-tools package
+  fetches the same files. `apt-get source <source>=<version>` works only
+  while that version is still the current one in Ubuntu 22.04.
+
+AppImage runtime and launcher
+-----------------------------
+
+The start of the AppImage file is the AppImage type 2 runtime
+(https://github.com/AppImage/type2-runtime; the sources list names the
+exact runtime build, commit fedfad5). It is licensed under the MIT
+license below and contains statically linked code from libfuse 3.15.0
+(whose library is licensed under the GNU Lesser General Public License,
+version 2.1, below, and which the runtime project patches), squashfuse
+0.5.2, mimalloc 2.1.7, musl libc 1.2.5 and zstd 1.5.6 (licences below),
+and zlib 1.3.2 (https://zlib.net/zlib_license.html). The source of the
+runtime, its patches and the script that fetches and builds libfuse and
+squashfuse are in that repository at that commit; mimalloc, musl, zstd
+and zlib are the static libraries of Alpine Linux 3.21's packages, which
+its build uses. `<AppImage> --appimage-help` lists the runtime's own
+credits.
+
+The AppImage's AppRun.wrapped is the AppRun launcher of AppImageKit
+(https://github.com/AppImage/AppImageKit), licensed under the MIT license
+below; Tauri downloads it from
+https://github.com/tauri-apps/binary-releases/releases/tag/apprun-old.
