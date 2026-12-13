@@ -81,7 +81,7 @@
         <span class="msg">{l.line}</span>
       </div>
     {:else}
-      <p class="none">Nothing yet. Requests to this server show up here as they happen.</p>
+      <p class="none">Nothing yet. This server's activity shows up here as it happens.</p>
     {/each}
   </div>
 </div>

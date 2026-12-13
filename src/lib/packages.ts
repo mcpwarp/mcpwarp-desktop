@@ -668,7 +668,7 @@ export function verdict(r: PackageTestResult, registry: Registry): Verdict {
             ? `The install didn't finish in 10 minutes. Check your internet connection.`
             : r.phase === "hello"
               ? `It didn't say hello within 25 seconds.${registry === "pypi" ? " A first Python run can be slow; try again." : ""}`
-              : "It didn't list its tools within 30 seconds.",
+              : "It didn't list its tools in time.",
       };
     case "looks_like_http":
       return {

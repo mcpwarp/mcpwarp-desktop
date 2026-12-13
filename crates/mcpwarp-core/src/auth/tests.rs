@@ -88,16 +88,22 @@ fn saved(store: &dyn CredentialStore, mgr: &AuthManager) -> Option<serde_json::V
         .map(|s| serde_json::from_str(&s).unwrap())
 }
 
-/// A store whose writes can be made to fail.
+/// A store whose writes, or reads, can be made to fail.
 #[derive(Default)]
 struct FlakyStore {
     inner: MemoryStore,
     fail: std::sync::atomic::AtomicBool,
+    fail_loads: std::sync::atomic::AtomicBool,
 }
 
 impl FlakyStore {
     fn set_failing(&self, fail: bool) {
         self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn set_failing_loads(&self, fail: bool) {
+        self.fail_loads
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn check(&self) -> Result<(), StoreError> {
@@ -110,6 +116,9 @@ impl FlakyStore {
 
 impl CredentialStore for FlakyStore {
     fn load(&self, account: &str) -> Result<Option<String>, StoreError> {
+        if self.fail_loads.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StoreError("keychain locked".into()));
+        }
         self.inner.load(account)
     }
 
@@ -592,6 +601,92 @@ async fn pat_sign_in_and_logout() {
     mgr.logout().await.unwrap();
     assert!(store.is_empty());
     assert_eq!(mgr.status(), AuthStatus::SignedOut);
+}
+
+fn stored_pat(mgr: &AuthManager) -> StoredCredentials {
+    StoredCredentials::Pat {
+        token: format!("mcpwarp_pat_abc123def456_{}", "s".repeat(43)),
+        issuer: mgr.config().issuer.clone(),
+    }
+}
+
+#[tokio::test]
+async fn load_reports_only_the_read_that_succeeds() {
+    let (_server, mgr, store) = setup_flaky().await;
+    seed(&*store, &mgr, &stored_pat(&mgr));
+    store.set_failing_loads(true);
+    assert!(matches!(mgr.load().await, Err(AuthError::Store(_))));
+    assert_eq!(mgr.status(), AuthStatus::SignedOut);
+    store.set_failing_loads(false);
+    assert!(matches!(
+        mgr.load().await.unwrap(),
+        Some(AuthStatus::SignedIn { .. })
+    ));
+    assert_eq!(mgr.load().await.unwrap(), None);
+    assert!(matches!(
+        mgr.init().await.unwrap(),
+        AuthStatus::SignedIn { .. }
+    ));
+    assert_eq!(mgr.load().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn load_after_init_or_given_credentials_reports_nothing() {
+    let (_server, mgr, store) = setup_flaky().await;
+    seed(&*store, &mgr, &stored_pat(&mgr));
+    assert!(matches!(
+        mgr.init().await.unwrap(),
+        AuthStatus::SignedIn { .. }
+    ));
+    assert_eq!(mgr.load().await.unwrap(), None);
+
+    // Credentials given after a failed read are never read over.
+    let (_server, mgr, store) = setup_flaky().await;
+    store.set_failing_loads(true);
+    assert!(mgr.load().await.is_err());
+    let StoredCredentials::Pat { token, .. } = stored_pat(&mgr) else {
+        panic!()
+    };
+    mgr.use_pat(&token).await.unwrap();
+    assert_eq!(mgr.load().await.unwrap(), None);
+
+    // So is a sign-out.
+    let (_server, mgr, store) = setup_flaky().await;
+    seed(&*store, &mgr, &stored_pat(&mgr));
+    mgr.logout().await.unwrap();
+    assert_eq!(mgr.load().await.unwrap(), None);
+    assert_eq!(mgr.status(), AuthStatus::SignedOut);
+}
+
+#[tokio::test]
+async fn load_of_an_empty_store_reports_signed_out() {
+    let (_server, mgr, _) = setup().await;
+    assert_eq!(mgr.load().await.unwrap(), Some(AuthStatus::SignedOut));
+    assert_eq!(mgr.load().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn concurrent_loads_report_once() {
+    let (_server, mgr, store) = setup().await;
+    seed(&*store, &mgr, &stored_pat(&mgr));
+    let (a, b) = tokio::join!(mgr.load(), mgr.load());
+    let reported = [a.unwrap(), b.unwrap()];
+    assert_eq!(reported.iter().filter(|s| s.is_some()).count(), 1);
+    assert!(
+        reported
+            .iter()
+            .flatten()
+            .all(|s| matches!(s, AuthStatus::SignedIn { .. }))
+    );
+}
+
+#[tokio::test]
+async fn load_after_a_provider_read_reports_nothing() {
+    let (_server, mgr, store) = setup().await;
+    seed(&*store, &mgr, &stored_pat(&mgr));
+    provider(&mgr).token().await.unwrap();
+    assert_eq!(mgr.load().await.unwrap(), None);
+    assert!(matches!(mgr.status(), AuthStatus::SignedIn { .. }));
 }
 
 #[tokio::test]

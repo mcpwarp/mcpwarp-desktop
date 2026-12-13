@@ -136,7 +136,6 @@
       class="input mono"
       spellcheck="false"
       autocomplete="off"
-      maxlength="40"
       disabled={saving}
       bind:value={name}
       oninput={() => (nameTouched = true)}

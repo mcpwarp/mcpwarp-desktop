@@ -273,6 +273,14 @@ impl AuthManager {
         Ok(self.status())
     }
 
+    /// Like [`init`](Self::init), but the status comes back only from the
+    /// call that read the store: the first that succeeds, once per manager.
+    /// `None` after that, and once credentials were given or forgotten.
+    pub async fn load(&self) -> Result<Option<AuthStatus>, AuthError> {
+        let mut creds = self.inner.creds.lock().await;
+        Ok(self.ensure_loaded(&mut creds).await?.then(|| self.status()))
+    }
+
     pub fn status(&self) -> AuthStatus {
         self.inner.status.borrow().clone()
     }
@@ -558,9 +566,10 @@ impl AuthManager {
         Token::Provider(Arc::new(AuthTokenProvider(self.clone())))
     }
 
-    async fn ensure_loaded(&self, creds: &mut Creds) -> Result<(), AuthError> {
+    /// Whether this call read the store.
+    async fn ensure_loaded(&self, creds: &mut Creds) -> Result<bool, AuthError> {
         if let Cache::Loaded(_) = creds.cache {
-            return Ok(());
+            return Ok(false);
         }
         let store = self.inner.store.clone();
         let account = self.inner.account.clone();
@@ -577,7 +586,7 @@ impl AuthManager {
         };
         self.publish(loaded.as_ref());
         creds.cache = Cache::Loaded(loaded);
-        Ok(())
+        Ok(true)
     }
 
     /// New credentials take effect in memory at once and are saved

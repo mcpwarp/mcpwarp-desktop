@@ -34,9 +34,10 @@ The app talks to the mcpwarp service at `auth.mcpwarp.io`,
 `MCPWARP_AUTH_REALM`, `MCPWARP_AUTH_CLIENT_ID`, `MCPWARP_CONNECT_URL` and
 `MCPWARP_WEB_URL` override those endpoints.
 
-The app asks GitHub once a day whether a newer release is published
-(unauthenticated, no token; GitHub sees the IP and the `mcpwarp-desktop/<version>`
-user agent). Settings → "Check for updates" turns it off; see
+The app asks GitHub whether a newer release is published: shortly after
+launch, then once a day, or hourly while a check fails. The request is
+unauthenticated (no token); GitHub sees the IP and the
+`mcpwarp-desktop/<version>` user agent. Settings → "Check for updates" turns it off; see
 `docs/ARCHITECTURE.md`, "Update check". `MCPWARP_RELEASES_URL` points it at
 another `releases/latest` endpoint, e.g. a public repo with `v<semver>` tags
 (`https://api.github.com/repos/cli/cli/releases/latest`), to see the notice.

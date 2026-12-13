@@ -388,7 +388,8 @@ describe("app bar", () => {
     expect(w.short).toBe("Update");
     expect(w.title).toBe("mcpwarp 0.2.0 is out. Opens its release page; nothing is installed.");
     expect(LABELS.checkUpdates).toBe("Check for updates");
-    expect(LABELS.checkUpdatesHint).toMatch(/GitHub once a day/);
+    expect(LABELS.checkUpdatesHint).toMatch(/shortly after launch, then daily/);
+    expect(LABELS.checkUpdatesHint).toMatch(/hourly while it gets no answer/);
     expect(LABELS.checkUpdatesHint).toMatch(/Nothing is downloaded or installed/);
   });
 });

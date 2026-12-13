@@ -322,10 +322,9 @@ impl TargetInput {
 }
 
 #[tauri::command]
-pub async fn auth_status(state: State<'_, AppState>) -> Res<AuthStatus> {
+pub async fn auth_status(app: AppHandle, state: State<'_, AppState>) -> Res<AuthStatus> {
     let _guard = state.guard().await;
-    // Idempotent: waits for the first credential load if it is still running.
-    state.rt().auth.init().await.map_err(|e| {
+    state.load_auth(&app).await.map_err(|e| {
         tracing::warn!(error = %e, "auth status");
         errors::auth(&e)
     })
@@ -418,8 +417,8 @@ pub fn servers_list(state: State<'_, AppState>) -> Vec<ServerView> {
 /// Auth, tunnel and servers in one consistent read, plus startup notices.
 /// The UI rebuilds from this.
 #[tauri::command]
-pub async fn snapshot(state: State<'_, AppState>) -> Res<AppSnapshot> {
-    Ok(state.snapshot().await)
+pub async fn snapshot(app: AppHandle, state: State<'_, AppState>) -> Res<AppSnapshot> {
+    Ok(state.snapshot(&app).await)
 }
 
 /// If saving fails after the engine changed, the change is undone so the

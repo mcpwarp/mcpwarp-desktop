@@ -44,7 +44,7 @@ export const LABELS = {
   reconnect: "Reconnect",
   stayingAwake: "Staying awake",
   checkUpdates: "Check for updates",
-  checkUpdatesHint: "Asks GitHub once a day whether a newer mcpwarp is out. Nothing is downloaded or installed.",
+  checkUpdatesHint: "Asks GitHub for a newer mcpwarp shortly after launch, then daily (hourly while it gets no answer). Nothing is downloaded or installed.",
   quit: "Quit mcpwarp",
   quitHint: "With the tray icon hidden, quit from here. Your servers go offline.",
   quitHintLinux: "Closing only minimizes mcpwarp. Quit from here; your servers go offline.",

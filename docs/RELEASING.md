@@ -57,6 +57,15 @@ floor goes up with whatever replaces it. The bundled tools need less (Node
    what announces it: running apps (with "Check for updates" on) show
    "Update available" within a day.
 
+When you edit the draft through the API (`PATCH /repos/…/releases/<id>`,
+e.g. to set the notes), always send `tag_name` in the same call. A PATCH
+without it makes GitHub replace the draft's tag with `untagged-…`, and the
+release is no longer for `v<version>` (this happened on v0.1.1 with a
+body-only PATCH). To recover, PATCH again with `tag_name=v<version>`.
+Check the `tag_name` field of the response, not the URL: a draft's
+`html_url` always shows `untagged-…`. `prepare` finds its draft by tag
+name, so a re-run while the draft has lost its tag creates a second draft.
+
 A manual run (**Actions → release → Run workflow**) builds from any branch,
 unsigned, and keeps each build's installers as the workflow artifact
 `bundles-<stage>` (e.g. `bundles-linux-arm64`) for 3 days; it never
@@ -439,15 +448,13 @@ step of `release.yml`. The bundled `node.exe`/`uv.exe` need no re-signing
 
 ## CI
 
-`.github/workflows/ci.yml` is set to run on pushes to `main`, on pull
-requests, nightly and on demand: lints and tests on all three platforms,
-then stages the runtimes and runs them (`MCPWARP_RUNTIMES_TEST=1`; Windows
-under a profile path with a space). The npm/PyPI package test
-(`MCPWARP_PACKAGES_TEST=1`) and the real-SDK end-to-end test
-(`MCPWARP_SDK_E2E=1`) run nightly, or from **Run workflow** with the
-`packages_test` or `sdk_e2e` input ticked. The workflow is currently
-disabled in the repository's Actions settings, so none of these triggers
-fire until it is enabled again.
+`.github/workflows/ci.yml` runs on pushes to `main`, on every pull
+request, nightly and on demand: lints and tests on all three platforms
+(Linux, macOS, Windows), then stages the runtimes and runs them
+(`MCPWARP_RUNTIMES_TEST=1`; Windows under a profile path with a space).
+The npm/PyPI package test (`MCPWARP_PACKAGES_TEST=1`) and the real-SDK
+end-to-end test (`MCPWARP_SDK_E2E=1`) run nightly, or from **Run
+workflow** with the `packages_test` or `sdk_e2e` input ticked.
 
 Action versions are pinned by commit SHA (with the tag in a comment);
 Dependabot (`.github/dependabot.yml`) proposes bumps weekly.

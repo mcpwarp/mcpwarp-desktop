@@ -22,14 +22,16 @@
 //! run only while signed in: none starts at launch until stored
 //! credentials are loaded, and signing out (or the tunnel refusing the
 //! credentials) stops them until the next sign-in, without pausing their
-//! servers. Only a fresh sign-in ([`AppState::follow_sign_in`]: `boot`,
-//! `start_after_sign_in`) or the tunnel welcoming the app again after a
-//! refusal starts them; an endpoint restart hands its new engine the
-//! sign-in state it loaded, so signed in the children keep running and
-//! signed out they stop. Auth changes only ever stop them
-//! ([`AppState::follow_sign_out`]). Stop all
-//! traffic leaves them alone; Quit stops them alongside the tunnel. It gets
-//! the bundled [`Runtimes`] resolved at startup.
+//! servers. Only the one read of the stored credentials, at launch or
+//! later if that failed ([`AppState::finish_boot`], once), a fresh sign-in
+//! ([`AppState::follow_sign_in`]: `start_after_sign_in`) or the tunnel
+//! welcoming the app again after a refusal starts them; an endpoint
+//! restart hands its new engine the sign-in state it loaded, so signed in
+//! the children keep running and signed out they stop (if it couldn't
+//! read them, the later read starts them, as at launch). Auth changes only
+//! ever stop them ([`AppState::follow_sign_out`]). Stop all traffic leaves
+//! them alone; Quit stops them alongside the tunnel. It gets the bundled
+//! [`Runtimes`] resolved at startup.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,7 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use mcpwarp_core::auth::{AuthConfig, AuthManager, AuthStatus, KeyringStore};
+use mcpwarp_core::auth::{AuthConfig, AuthError, AuthManager, AuthStatus, KeyringStore};
 use mcpwarp_core::config::{AppConfig, ConfigError, Target};
 use mcpwarp_core::engine::{
     EngineHandle, EngineOptions, ServerState, ServerView, TAKEN_OVER, TunnelState, WsMixerConnector,
@@ -90,8 +92,10 @@ pub struct AppState {
     config: tokio::sync::Mutex<AppConfig>,
     /// Serialises `set_presence`; see there.
     presence_lock: tokio::sync::Mutex<()>,
-    /// Serialises `follow_sign_in`; see there.
-    sign_in_lock: tokio::sync::Mutex<()>,
+    /// Holds the boot state and serialises `follow_sign_in`,
+    /// `follow_sign_out`, `finish_boot` and a restart's runtime swap; see
+    /// there.
+    sign_in_lock: tokio::sync::Mutex<Boot>,
     /// The config existed but couldn't be read, so saving would overwrite
     /// it with an empty one. Saves are refused until a restart.
     config_read_failed: bool,
@@ -236,7 +240,7 @@ impl AppState {
             EngineStart {
                 servers: config.servers.clone(),
                 traffic_stopped: config.traffic_stopped,
-                // Until `boot` has loaded the credentials.
+                // Until `finish_boot` or a sign-in signs the engine in.
                 signed_in: false,
             },
             logs.clone(),
@@ -251,7 +255,7 @@ impl AppState {
             config_path,
             config: tokio::sync::Mutex::new(config),
             presence_lock: tokio::sync::Mutex::new(()),
-            sign_in_lock: tokio::sync::Mutex::new(()),
+            sign_in_lock: tokio::sync::Mutex::new(Boot::Owed),
             config_read_failed,
             device_flow: std::sync::Mutex::new(None),
             restart: tokio::sync::RwLock::new(()),
@@ -365,13 +369,12 @@ impl AppState {
     }
 
     /// Auth, tunnel and servers read together, with no restart in between.
-    pub async fn snapshot(&self) -> AppSnapshot {
+    pub async fn snapshot(&self, app: &AppHandle) -> AppSnapshot {
         let _guard = self.guard().await;
-        let rt = self.rt();
-        // Idempotent: waits for the first credential load if it is running.
-        if let Err(e) = rt.auth.init().await {
+        if let Err(e) = self.load_auth(app).await {
             tracing::warn!(error = %e, "auth status");
         }
+        let rt = self.rt();
         let engine = rt.engine.snapshot();
         let keep_awake = self.keep_awake().await;
         let presence = self.presence().await;
@@ -424,20 +427,50 @@ impl AppState {
     }
 
     /// Loads stored credentials and, if there are any, starts the servers'
-    /// processes, then the tunnel (unless traffic is stopped: the engine
-    /// ignores that start, the processes still start).
+    /// processes, then the tunnel ([`Self::finish_boot`]). If they can't be
+    /// read now, the next [`Self::load_auth`] that reads them does it.
     pub async fn boot(&self, app: &AppHandle) {
-        let rt = self.rt();
-        match rt.auth.init().await {
-            Ok(AuthStatus::SignedIn { .. }) => {
-                tracing::info!("credentials found; starting the servers and the tunnel");
-                self.follow_sign_in(&rt.auth, &rt.engine).await;
-                let _ = rt.engine.start().await;
-            }
+        match self.load_auth(app).await {
+            Ok(AuthStatus::SignedIn { .. }) => {}
             Ok(AuthStatus::SignedOut) => tracing::info!("not signed in"),
             Err(e) => tracing::warn!(error = %e, "could not load stored credentials"),
         }
         self.reconcile_keep_awake(app).await;
+    }
+
+    /// Loads stored credentials unless something already has, and returns
+    /// the status. Idempotent: waits for a load that is running. The one
+    /// call that reads them signed in finishes the boot, in the background.
+    pub async fn load_auth(&self, app: &AppHandle) -> Result<AuthStatus, AuthError> {
+        let rt = self.rt();
+        if let Some(AuthStatus::SignedIn { .. }) = rt.auth.load().await? {
+            let app = app.clone();
+            let rt = rt.clone();
+            tauri::async_runtime::spawn(async move {
+                app.state::<AppState>().finish_boot(&rt).await;
+            });
+        }
+        Ok(rt.auth.status())
+    }
+
+    /// Signs the engine in and starts the servers' processes, then the
+    /// tunnel (the engine ignores that start while traffic is stopped), for
+    /// credentials [`Self::load_auth`] just read. Does nothing unless `rt`
+    /// is still the current runtime and the start is still owed ([`Boot`]):
+    /// once per launch, or per restart that couldn't read the credentials,
+    /// and never after a sign-in or sign-out.
+    async fn finish_boot(&self, rt: &Arc<Runtime>) {
+        let signed_in = {
+            let mut boot = self.sign_in_lock.lock().await;
+            if !Arc::ptr_eq(&self.rt(), rt) || !boot.claim() {
+                return;
+            }
+            sign_engine_in(&rt.auth, &rt.engine).await
+        };
+        if signed_in {
+            tracing::info!("credentials found; starting the servers and the tunnel");
+            let _ = rt.engine.start().await;
+        }
     }
 
     /// The kill switch. On: closes the tunnel at once and keeps it closed,
@@ -642,38 +675,33 @@ impl AppState {
         let _ = engine.start().await;
     }
 
-    /// For a fresh sign-in only (credentials just loaded at launch, or just
-    /// given): process-backed servers start if `auth` is still signed in,
-    /// and stop if it isn't any more. New credentials lift a refusal of the
-    /// tunnel's, so the engine is signed out and in again
-    /// ([`EngineHandle::sign_in`] alone is a repeat while signed in; a
-    /// sign-in comes from the sign-in screen, which shows only while the
-    /// servers are stopped or about to be). Never call it just because the
-    /// status reads signed in: a late or repeated signed-in status would
-    /// restart servers the tunnel's refusal stopped. Serialised with
-    /// [`follow_sign_out`](Self::follow_sign_out), so the engine follows
-    /// the last status read.
+    /// For a fresh sign-in only (credentials just given): process-backed
+    /// servers start if `auth` is still signed in, and stop if it isn't any
+    /// more. New credentials lift a refusal of the tunnel's, so the engine
+    /// is signed out and in again ([`EngineHandle::sign_in`] alone is a
+    /// repeat while signed in; a sign-in comes from the sign-in screen,
+    /// which shows only while the servers are stopped or about to be).
+    /// Never call it just because the status reads signed in: a late or
+    /// repeated signed-in status would restart servers the tunnel's refusal
+    /// stopped. Serialised with [`follow_sign_out`](Self::follow_sign_out)
+    /// and [`finish_boot`](Self::finish_boot), so the engine follows the
+    /// last status read; no [`Boot`] start is owed after it.
     pub async fn follow_sign_in(&self, auth: &AuthManager, engine: &EngineHandle) {
-        let _serial = self.sign_in_lock.lock().await;
-        let signed_in = matches!(auth.status(), AuthStatus::SignedIn { .. });
-        let mut r = engine.sign_out().await;
-        if signed_in && r.is_ok() {
-            r = engine.sign_in().await;
-        }
-        if let Err(e) = r {
-            tracing::debug!(error = %e, signed_in, "servers could not follow the sign-in");
-        }
+        let mut boot = self.sign_in_lock.lock().await;
+        *boot = Boot::Settled;
+        sign_engine_in(auth, engine).await;
     }
 
     /// Stops process-backed servers if `auth` is signed out now (sign-out,
     /// or a refresh token the service rejected); does nothing otherwise, so
     /// a late call can't undo a sign-in that came after it.
     pub async fn follow_sign_out(&self, auth: &AuthManager, engine: &EngineHandle) {
-        let _serial = self.sign_in_lock.lock().await;
-        if matches!(auth.status(), AuthStatus::SignedOut)
-            && let Err(e) = engine.sign_out().await
-        {
-            tracing::debug!(error = %e, "servers could not follow the sign-out");
+        let mut boot = self.sign_in_lock.lock().await;
+        if matches!(auth.status(), AuthStatus::SignedOut) {
+            *boot = Boot::Settled;
+            if let Err(e) = engine.sign_out().await {
+                tracing::debug!(error = %e, "servers could not follow the sign-out");
+            }
         }
     }
 
@@ -810,12 +838,13 @@ impl AppState {
             tracing::warn!("old tunnel did not close in time");
         }
         // Loaded before the forwarder starts, so it never announces a
-        // sign-out that is only "not loaded yet".
-        let signed_in = match auth.init().await {
-            Ok(status) => matches!(status, AuthStatus::SignedIn { .. }),
+        // sign-out that is only "not loaded yet". If they can't be read, the
+        // read that gets them later starts the servers (`finish_boot`).
+        let (signed_in, after) = match auth.init().await {
+            Ok(status) => (matches!(status, AuthStatus::SignedIn { .. }), Boot::Settled),
             Err(e) => {
                 tracing::warn!(error = %e, "could not load stored credentials");
-                false
+                (false, Boot::Owed)
             }
         };
         let servers = old.engine.list().iter().map(|s| s.config()).collect();
@@ -833,7 +862,12 @@ impl AppState {
             self.logs.clone(),
             self.processes.clone(),
         ));
-        *self.rt.write().unwrap_or_else(|e| e.into_inner()) = rt.clone();
+        {
+            // Together, so a boot task from the old runtime can't claim it.
+            let mut boot = self.sign_in_lock.lock().await;
+            *self.rt.write().unwrap_or_else(|e| e.into_inner()) = rt.clone();
+            *boot = after;
+        }
         tracing::info!("runtime restarted with new endpoints");
         if flow_cancelled {
             emit_flow(app, rt.auth.status(), FlowOutcome::Cancelled);
@@ -899,6 +933,38 @@ impl AppState {
     pub fn is_shut_down(&self) -> bool {
         self.shut_down.load(Ordering::SeqCst)
     }
+}
+
+/// Whether the servers still wait for the start that reading the stored
+/// credentials owes them at launch, or after an endpoint restart that
+/// couldn't read them ([`AppState::finish_boot`]). A sign-in or a sign-out
+/// decides for them instead.
+#[derive(PartialEq)]
+enum Boot {
+    Owed,
+    Settled,
+}
+
+impl Boot {
+    /// Whether the start was still owed. It isn't any more either way.
+    fn claim(&mut self) -> bool {
+        std::mem::replace(self, Self::Settled) == Self::Owed
+    }
+}
+
+/// Signs the engine out, then in again if `auth` is still signed in (see
+/// [`AppState::follow_sign_in`]). Returns whether it was. Call it under
+/// `AppState::sign_in_lock`.
+async fn sign_engine_in(auth: &AuthManager, engine: &EngineHandle) -> bool {
+    let signed_in = matches!(auth.status(), AuthStatus::SignedIn { .. });
+    let mut r = engine.sign_out().await;
+    if signed_in && r.is_ok() {
+        r = engine.sign_in().await;
+    }
+    if let Err(e) = r {
+        tracing::debug!(error = %e, signed_in, "servers could not follow the sign-in");
+    }
+    signed_in
 }
 
 fn new_auth(endpoints: &Endpoints) -> Result<AuthManager, String> {
@@ -1347,6 +1413,15 @@ mod tests {
             .unwrap(),
             serde_json::json!({"dev_custom_command": true, "runtimes": false})
         );
+    }
+
+    #[test]
+    fn the_launch_start_happens_once() {
+        let mut boot = Boot::Owed;
+        assert!(boot.claim());
+        // A repeated read, or one after a refusal, starts nothing.
+        assert!(!boot.claim());
+        assert!(!boot.claim());
     }
 
     #[test]
