@@ -190,7 +190,7 @@ jobs:
       # The beforeBuildCommand's `pnpm notices` (scripts/notices.mjs) needs
       # exactly this cargo-about. The action has a prebuilt binary and its
       # sha256 for every row's runner; `fallback: none` never builds one.
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-about@0.9.3
           fallback: none
