@@ -2555,7 +2555,7 @@ dependencies = [
 
 [[package]]
 name = "mcpwarp"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "dunce",
  "keepawake",
@@ -2580,7 +2580,7 @@ dependencies = [
 
 [[package]]
 name = "mcpwarp-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4321,7 +4321,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stdio-bridge"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
