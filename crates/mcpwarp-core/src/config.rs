@@ -133,7 +133,7 @@ impl Transport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum McpVersionSetting {
-    /// The server's answer when it starts.
+    /// MCP v1 if the server supports it, else v2.
     #[default]
     Auto,
     V1,

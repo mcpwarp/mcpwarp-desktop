@@ -78,7 +78,7 @@ export type Registry = "npm" | "pypi";
  */
 export type Transport = { mode: "stdio" } | { mode: "http"; port?: number; path?: string };
 
-/** Who decides the MCP version a direct (stdio) server is served as: its answer when it starts, or the setting. */
+/** Who decides the MCP version a direct (stdio) server is served as: mcpwarp (v1 if the server supports it), or the setting. */
 export type McpVersionSetting = "auto" | "v1" | "v2";
 
 /** Empty `args` / `env_keys`, a missing `command` / `cwd`, a stdio `transport` and an `auto` `mcp_version` are left out. */

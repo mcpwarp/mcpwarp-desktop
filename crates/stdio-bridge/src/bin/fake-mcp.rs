@@ -4,7 +4,7 @@
 //! Flags: `--exit-on-start CODE`, `--stdout-noise`, `--stderr-flood`,
 //! `--ignore-eof`, `--ignore-sigterm`, `--grandchild`,
 //! `--close-stdout` (closes stdout at once and keeps running),
-//! `--era modern` (see `FakeEra`; default `Legacy`).
+//! `--era modern|dual|dual-studio` (see `FakeEra`; default `Legacy`).
 //! `--http` serves Streamable HTTP instead of stdio, like a package that
 //! is a web server: on `$PORT` (else any free port), at `/mcp`. It prints
 //! `fake-mcp listening on http://127.0.0.1:<port>/mcp` to stderr once it
@@ -82,6 +82,8 @@ fn main() {
             "--era" => {
                 cfg.era = match args.next().as_deref() {
                     Some("modern") => FakeEra::Modern,
+                    Some("dual") => FakeEra::Dual,
+                    Some("dual-studio") => FakeEra::DualStudio,
                     other => {
                         eprintln!("fake-mcp: unknown --era {}", other.unwrap_or("(missing)"));
                         std::process::exit(2);

@@ -13,7 +13,8 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use stdio_bridge::{
-    BridgeConfig, BridgeEvent, Endpoint, EventSink, LaunchSpec, StdioServer, StopTimings,
+    BridgeConfig, BridgeEvent, Endpoint, EventSink, LaunchSpec, McpVersion, StdioServer,
+    StopTimings,
 };
 
 const FAKE: &str = env!("CARGO_BIN_EXE_fake-mcp");
@@ -279,45 +280,62 @@ async fn child_death_answers_in_flight_requests_with_an_error() {
 }
 
 /// The bridge's era verdict belongs to one child process: a respawn is
-/// probed again.
+/// undecided again, and the same rule gives the same verdict, whichever
+/// client comes first.
 #[tokio::test]
-async fn a_respawned_child_is_probed_again() {
+async fn a_respawned_child_is_undecided_again_and_gets_the_same_verdict() {
     let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
-    let (sink, _) = recorder();
-    let mut server =
-        StdioServer::start(&spec(&["--era", "modern"]), &ep, quick(), sink.clone()).unwrap();
     let c = Client::new(&ep);
-    let modern = |id: u64, name: &str| {
-        let mut call = tool(id, name, json!({}));
-        call["params"]["_meta"] = json!({
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {},
-        });
-        call
+    let versions = |events: &Mutex<Vec<BridgeEvent>>| -> Vec<McpVersion> {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                BridgeEvent::McpVersion(v) => Some(*v),
+                _ => None,
+            })
+            .collect()
     };
-    let stats = |m: Vec<Value>| m.last().unwrap()["result"]["structuredContent"].clone();
-    let m = messages(c.post_modern(&modern(1, "stats")).await).await;
-    assert_eq!(stats(m)["discover"], 1);
-
-    messages(c.post_modern(&modern(2, "exit")).await).await;
-    tokio::time::timeout(LIMIT, server.wait()).await.unwrap();
-
-    let server =
-        StdioServer::start(&spec(&["--era", "modern"]), &ep, quick(), sink.clone()).unwrap();
-    let m = messages(c.post_modern(&modern(3, "stats")).await).await;
-    assert_eq!(stats(m)["discover"], 1, "the new child was probed too");
-    tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
+    let mut discover = json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}});
+    discover["params"]["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    for modern_first in [false, true] {
+        let (sink, events) = recorder();
+        let mut server = StdioServer::start(&spec(&["--era", "dual"]), &ep, quick(), sink).unwrap();
+        if modern_first {
+            let r = c.post_modern(&discover).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        } else {
+            assert_eq!(versions(&events), []);
+        }
+        let sid = handshake(&c).await;
+        assert_eq!(versions(&events), [McpVersion::V1]);
+        messages(c.post(&tool(2, "exit", json!({})), Some(&sid)).await).await;
+        tokio::time::timeout(LIMIT, server.wait()).await.unwrap();
+    }
 }
 
-/// A child that answers the bridge's own probe as MCP v2 (`--era modern`). A
-/// 2025 `initialize` is refused by the bridge itself with its own -32022, and
-/// a 2026 request is served.
+/// A child that speaks MCP v2 only (`--era modern`). Its own rejection of a
+/// 2025 `initialize` goes to that client, the next one is refused by the
+/// bridge itself, and a 2026 request is served.
 #[tokio::test]
 async fn a_modern_child_refuses_a_2025_initialize_and_serves_a_2026_request() {
     let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
     let (sink, _) = recorder();
     let server = StdioServer::start(&spec(&["--era", "modern"]), &ep, quick(), sink).unwrap();
     let c = Client::new(&ep);
+    let r = c
+        .post(
+            &json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+                "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"it","version":"1"}}}),
+            None,
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(!r.headers().contains_key("mcp-session-id"));
     let r = c
         .post(
             &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
@@ -349,9 +367,8 @@ async fn a_modern_child_refuses_a_2025_initialize_and_serves_a_2026_request() {
     });
     let m = messages(c.post_modern(&call).await).await;
     let stats = &m.last().unwrap()["result"]["structuredContent"];
-    // The child never saw the `initialize`.
-    assert_eq!(stats["initialize"], 0);
-    assert_eq!(stats["order"][0], "server/discover as mcpwarp-stdio-bridge");
+    // The child saw the first `initialize` only.
+    assert_eq!(stats["order"], json!(["initialize", "tools/call"]));
     tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
 }
 

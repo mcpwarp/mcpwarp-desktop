@@ -196,7 +196,7 @@ export const MCP_VERSION_SETTING: {
     {
       value: "auto",
       label: "Automatic",
-      hint: "mcpwarp asks the server when it starts. Most servers need nothing else.",
+      hint: "mcpwarp uses v1 when the server supports it, so most apps can connect.",
     },
     {
       value: "v1",

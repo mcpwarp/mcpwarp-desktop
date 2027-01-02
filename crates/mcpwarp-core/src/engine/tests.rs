@@ -2011,9 +2011,7 @@ async fn a_process_server_is_served_through_its_bridge_and_survives_an_engine_re
         "HTTP servers have no process"
     );
     let pid = running(&snap, "files").unwrap();
-    let snap = t
-        .wait(|s| s.servers[0].mcp_version == Some(McpVersion::V1))
-        .await;
+    assert_eq!(snap.servers[0].mcp_version, None, "no client has come");
     assert_eq!(snap.servers[1].mcp_version, None, "nor an MCP version");
     // A version change alone publishes a snapshot that differs only there.
     let bridge = l.sinks.lock().unwrap()[0].clone();
@@ -2022,11 +2020,8 @@ async fn a_process_server_is_served_through_its_bridge_and_survives_an_engine_re
         .wait(|s| s.servers[0].mcp_version == Some(McpVersion::V2))
         .await;
     let mut unflipped = flipped.clone();
-    unflipped.servers[0].mcp_version = Some(McpVersion::V1);
+    unflipped.servers[0].mcp_version = None;
     assert_eq!(unflipped, snap);
-    bridge(stdio_bridge::BridgeEvent::McpVersion(McpVersion::V1));
-    t.wait(|s| s.servers[0].mcp_version == Some(McpVersion::V1))
-        .await;
 
     t.connect(1, false);
     let reg = t.next_sent().await;
@@ -2069,6 +2064,8 @@ async fn a_process_server_is_served_through_its_bridge_and_survives_an_engine_re
     assert!(lower.contains("mcp-session-id: "), "{text}");
     assert!(lower.contains("content-type: text/event-stream"), "{text}");
     assert!(text.contains("fake-mcp"), "{text}");
+    t.wait(|s| s.servers[0].mcp_version == Some(McpVersion::V1))
+        .await;
 
     // An endpoint change in Settings: a new engine, same servers, same child.
     t.shutdown_confirming(1, 2).await;

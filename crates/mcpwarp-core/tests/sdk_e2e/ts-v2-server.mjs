@@ -35,6 +35,13 @@ const factory = ({ era }) => {
         server.registerTool(`poked${pokes}`, { inputSchema: z.object({}) }, async () => ({ content: [] }));
         return { content: [{ type: 'text', text: `poked ${pokes}` }] };
     });
+    server.registerTool('ask', { inputSchema: z.object({}) }, async (_, ctx) => {
+        const answer = await ctx.mcpReq.requestSampling({
+            messages: [{ role: 'user', content: { type: 'text', text: 'who?' } }],
+            maxTokens: 10
+        });
+        return { content: [answer.content] };
+    });
     return server;
 };
 serveStdio(factory, { legacy, onerror: e => console.error(`e2e-ts-v2 onerror: ${e.message}`) });

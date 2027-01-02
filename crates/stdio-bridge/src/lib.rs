@@ -27,9 +27,9 @@ pub use process::{ChildPipes, ChildProcess, Exit, FORK_LOCK, LaunchSpec, StopTim
 pub use server::StdioServer;
 pub use stderr::strip_ansi;
 
-/// How long the bridge's own `server/discover` waits for an answer by
-/// default. Long, because a cold-starting modern child that has not answered
-/// by then is served as MCP v1 until it answers.
+/// How long a 2026 message waits for the child's answer by default. Long,
+/// because a cold-starting modern child that has not answered by then is
+/// served as MCP v1 until it answers.
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Limits and timings of one bridge. The defaults are the documented ones.
@@ -54,8 +54,10 @@ pub struct BridgeConfig {
     pub ping_interval: Duration,
     /// Lines queued for the child's stdin; POST handlers wait beyond.
     pub stdin_queue: usize,
-    /// The bridge's own `server/discover`: longest wait for an answer (on
-    /// [`VersionChoice::Automatic`] only).
+    /// On [`VersionChoice::Automatic`]: longest wait for the child to show its
+    /// version, from the first 2026 message that waits, however many
+    /// questions the bridge asks. With `head_hold` it must stay below the
+    /// relay's 30 s for a response head.
     pub probe_timeout: Duration,
     /// SSE answer to a stateless request: longest wait for the first message
     /// before committing 200.
@@ -92,12 +94,14 @@ impl Default for BridgeConfig {
 /// Who decides which MCP version a child process is served as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VersionChoice {
-    /// The child's answer to the bridge's own `server/discover`.
+    /// The child's answer to the first `initialize`: MCP v1 if it accepts one
+    /// of a 2025 version, also when it speaks both. The bridge sends one
+    /// itself if a 2026 client comes first.
     Automatic,
-    /// MCP v1 from the start: no `server/discover` is sent.
+    /// MCP v1 from the start: the bridge asks the child nothing.
     V1,
-    /// MCP v2 (protocol 2026-07-28) from the start: no `server/discover` is
-    /// sent and no deadline runs.
+    /// MCP v2 (protocol 2026-07-28) from the start: the bridge asks the child
+    /// nothing.
     V2,
 }
 
@@ -116,13 +120,14 @@ pub enum BridgeEvent {
     ServerLog(String),
     /// Something the bridge itself wants in the log.
     Note(String),
-    /// The MCP version the child is served as now: once the probe answers
-    /// or its deadline passes, and again only if that changes; at the start
-    /// when [`BridgeConfig::mcp_version`] decides it.
+    /// The MCP version the child is served as now: once a client has connected
+    /// and the child's answer, or its deadline, decided it, and again only if
+    /// that changes; at the start when [`BridgeConfig::mcp_version`] decides
+    /// it.
     McpVersion(McpVersion),
 }
 
-/// The MCP version one child process speaks.
+/// The MCP version one child process is served as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpVersion {
     /// 2025-11-25 and earlier.

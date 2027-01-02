@@ -437,16 +437,28 @@ fn version(pm: &ProcessManager, name: &str) -> Option<McpVersion> {
     pm.subscribe_versions().borrow().get(name).copied()
 }
 
+/// A 2025 client's `initialize`, sent again until the child behind `url` is
+/// there to take it.
+async fn connect(url: &Url) {
+    for _ in 0..500 {
+        if post(url, &init(), None).await.0 == 200 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{url} never took an initialize");
+}
+
 #[tokio::test]
-async fn a_bridged_childs_mcp_version_is_known_once_its_bridge_says_until_it_stops() {
+async fn a_bridged_childs_mcp_version_is_known_once_a_client_connects_until_it_stops() {
     let dir = tempfile::tempdir().unwrap();
-    let pm = manager(
-        FakeLauncher::new(Act::Mcp),
-        dir.path(),
-        RestartPolicy::default(),
-    );
-    pm.ensure("echo", spec("srv")).await.unwrap();
-    // The fake child answers the bridge's probe as MCP v1 does.
+    let l = FakeLauncher::new(Act::Mcp);
+    let pm = manager(l.clone(), dir.path(), RestartPolicy::default());
+    let url = pm.ensure("echo", spec("srv")).await.unwrap();
+    assert!(until(Duration::from_secs(5), || l.launches() == 1).await);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(version(&pm, "echo"), None, "no client has come");
+    connect(&url).await;
     assert!(
         until(Duration::from_secs(5), || version(&pm, "echo")
             == Some(McpVersion::V1))
@@ -475,9 +487,11 @@ async fn the_mcp_version_setting_reaches_the_bridge_and_a_change_replaces_the_ch
     );
     pm.ensure("echo", set_to(VersionChoice::V2)).await.unwrap();
     assert_eq!(l.launches(), 1, "the same setting keeps the child");
-    pm.ensure("echo", set_to(VersionChoice::Automatic))
+    let url = pm
+        .ensure("echo", set_to(VersionChoice::Automatic))
         .await
         .unwrap();
+    connect(&url).await;
     assert!(
         until(Duration::from_secs(5), || l.launches() == 2
             && l.live() == 1
@@ -537,11 +551,12 @@ async fn a_config_edit_forgets_the_old_childs_mcp_version() {
         dir.path(),
         RestartPolicy::default(),
     );
-    pm.ensure("echo", spec("srv")).await.unwrap();
+    connect(&pm.ensure("echo", spec("srv")).await.unwrap()).await;
     assert!(until(Duration::from_secs(5), || version(&pm, "echo").is_some()).await);
-    pm.ensure("echo", spec("srv2")).await.unwrap();
+    let url = pm.ensure("echo", spec("srv2")).await.unwrap();
     assert_eq!(version(&pm, "echo"), None);
     // The new child's bridge says it again.
+    connect(&url).await;
     assert!(
         until(Duration::from_secs(5), || version(&pm, "echo")
             == Some(McpVersion::V1))
@@ -558,8 +573,9 @@ async fn shutdown_forgets_every_mcp_version() {
         dir.path(),
         RestartPolicy::default(),
     );
-    pm.ensure("a", spec("srv")).await.unwrap();
-    pm.ensure("b", spec("srv")).await.unwrap();
+    for name in ["a", "b"] {
+        connect(&pm.ensure(name, spec("srv")).await.unwrap()).await;
+    }
     let versions = pm.subscribe_versions();
     assert!(until(Duration::from_secs(5), || versions.borrow().len() == 2).await);
     pm.shutdown().await;
@@ -3150,8 +3166,8 @@ async fn probe_era_logged(
     (r, log)
 }
 
-/// The bridge's own discover is the first line the child gets and its answer
-/// makes the child modern, so the probe goes straight to `server/discover`.
+/// The child turns down the bridge's own `initialize` as 2026 only, so the
+/// probe's `server/discover` reaches it.
 #[tokio::test]
 async fn a_modern_child_is_listed_through_discover() {
     let (t, log) = probe_era_logged(
@@ -3193,12 +3209,43 @@ async fn a_legacy_child_that_errors_before_initialize_is_listed_after_fallback()
     );
 }
 
-/// A modern child that has not started answering when the bridge's own
-/// probe runs out is taken for a legacy one for now. The bridge's discover and
-/// the probe's `initialize` queue up behind the boot and the child handles
-/// them in order: `initialize` is turned down with -32022, the late answer to
-/// the discover makes the child modern, and the probe retries
-/// `server/discover`.
+#[tokio::test]
+async fn a_child_that_speaks_both_versions_is_listed_over_v1() {
+    for era in [
+        stdio_bridge::testing::FakeEra::Dual,
+        stdio_bridge::testing::FakeEra::DualStudio,
+    ] {
+        let (t, log) = probe_era_logged(
+            era,
+            None,
+            stdio_bridge::BridgeConfig::default(),
+            Duration::from_secs(2),
+        )
+        .await;
+        let t = t.unwrap();
+        assert_eq!(
+            t.info.protocol_version.as_deref(),
+            Some("2025-11-25"),
+            "{era:?}"
+        );
+        assert!(t.tools.iter().any(|n| n == "echo"), "{:?}", t.tools);
+        assert_eq!(
+            log,
+            [
+                "server/discover",
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "DELETE"
+            ]
+        );
+    }
+}
+
+/// A modern child that has not answered the bridge's own `initialize` in time
+/// is taken for a legacy one for now, and the probe's `initialize` waits for
+/// the same answer. Once booted the child turns it down with -32022, which
+/// makes the child modern, and the probe retries `server/discover`.
 #[tokio::test]
 async fn a_modern_child_that_boots_slowly_is_found() {
     let (t, log) = probe_era_logged(
@@ -3226,15 +3273,11 @@ async fn a_modern_child_that_boots_slowly_is_found() {
 }
 
 #[tokio::test]
-async fn a_legacy_child_that_ignores_discover_is_listed_after_it_times_out() {
-    // The `initialize` waits for the bridge's own discover to time out.
+async fn a_legacy_child_that_ignores_discover_is_listed() {
     let (t, _) = probe_era_logged(
         stdio_bridge::testing::FakeEra::LegacySilent,
         None,
-        stdio_bridge::BridgeConfig {
-            probe_timeout: Duration::from_millis(500),
-            ..stdio_bridge::BridgeConfig::default()
-        },
+        stdio_bridge::BridgeConfig::default(),
         Duration::from_secs(2),
     )
     .await;

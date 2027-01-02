@@ -12,8 +12,8 @@
 //! to the open listens subscribed to `uri`) and `unlisten {mode}` (ends every
 //! open listen: `"cancel"` sends `notifications/cancelled` for it, anything
 //! else the graceful result); the last three are callable but not listed, and
-//! `touch`, `unlisten` and the `listens` count in `stats` exist only in the
-//! `Modern` era, the one that serves listens.
+//! `touch`, `unlisten` and the `listens` count in `stats` exist only when it
+//! speaks 2026-07-28, which has listens.
 //! `notify` from a 2026 request goes only to open listens that asked for tool
 //! changes, tagged with their ids.
 //!
@@ -51,7 +51,8 @@ pub struct FakeConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FakeEra {
     /// 2025-style: nothing but `initialize` and `ping` before `initialize`,
-    /// no `server/discover`, no `resultType`.
+    /// no `server/discover`, no `resultType`. An `initialize` whose params
+    /// don't fit the schema gets -32602.
     #[default]
     Legacy,
     /// Like `Legacy`, but never answers a request made before `initialize`.
@@ -66,6 +67,16 @@ pub enum FakeEra {
     /// The `sample` and `ping_client` tools still behave as in 2025, which a
     /// 2026 server must not do.
     Modern,
+    /// Both, decided by the first request, as Python `mcp` 2.x does it: after
+    /// an `initialize` like `Legacy`, after anything else like `Modern`, whose
+    /// `server/discover` names only 2026-07-28. An invalid `initialize`
+    /// decides nothing.
+    Dual,
+    /// Both, decided by the first request, as Roblox's StudioMCP does it: its
+    /// `server/discover` names the 2025 versions too, and after one it accepts
+    /// an `initialize`, as 2026-07-28, and answers requests without `_meta`
+    /// with -32602.
+    DualStudio,
 }
 
 const MODERN: &str = "2026-07-28";
@@ -87,7 +98,7 @@ pub enum FakeEnd {
 struct Seen {
     /// Methods of requests and notifications in arrival order; one carrying
     /// a 2026 `clientInfo` is suffixed with ` as <name>`, which tells the
-    /// bridge's own probe from a client's.
+    /// bridge's own `server/discover` from a client's.
     order: Vec<String>,
     initialize: u64,
     initialized: u64,
@@ -95,7 +106,10 @@ struct Seen {
     requests: usize,
     discover: u64,
     client_info: Value,
+    capabilities: Value,
     legacy_ready: bool,
+    /// What a dual era locked to: 2026 or not.
+    locked_modern: Option<bool>,
 }
 
 /// One open `subscriptions/listen`.
@@ -285,10 +299,14 @@ where
     }
 }
 
-/// The era that speaks 2026-07-28 ([`FakeEra::Modern`]): `resultType`,
-/// `subscriptions/listen` and the tools that go with it.
+/// Whether it speaks 2026-07-28 ([`FakeEra::Modern`], or a dual era locked to
+/// it): `resultType`, `subscriptions/listen` and the tools that go with it.
 fn is_modern(ctx: &Ctx) -> bool {
-    ctx.cfg.era == FakeEra::Modern
+    match ctx.cfg.era {
+        FakeEra::Legacy | FakeEra::LegacySilent => false,
+        FakeEra::Modern => true,
+        FakeEra::Dual | FakeEra::DualStudio => ctx.seen.lock().unwrap().locked_modern == Some(true),
+    }
 }
 
 /// Python `mcp` 2.x's answer to an `initialize`, which it has no handshake
@@ -359,7 +377,11 @@ fn refused_by_era(ctx: &Ctx, id: &Value, method: &str, msg: &Value) -> bool {
                 || (method == "server/discover" && answers_unknown);
             !exempt && not_initialized(ctx)
         }
-        FakeEra::Modern => {
+        FakeEra::Dual | FakeEra::DualStudio if !is_modern(ctx) => {
+            method != "initialize" && not_initialized(ctx)
+        }
+        FakeEra::DualStudio if method == "initialize" => false,
+        FakeEra::Modern | FakeEra::Dual | FakeEra::DualStudio => {
             if method == "initialize" {
                 reject_initialize(ctx, id, msg);
                 return true;
@@ -367,6 +389,19 @@ fn refused_by_era(ctx: &Ctx, id: &Value, method: &str, msg: &Value) -> bool {
             !check_meta(ctx, id, msg)
         }
     }
+}
+
+/// Whether an `initialize` has the members the 2025 schema requires, with the
+/// types it gives them.
+fn valid_initialize(params: &Value) -> bool {
+    let info = &params["clientInfo"];
+    let caps = params["capabilities"].as_object();
+    let list_changed = &params["capabilities"]["roots"]["listChanged"];
+    params["protocolVersion"].is_string()
+        && info["name"].is_string()
+        && info["version"].is_string()
+        && caps.is_some_and(|c| c.values().all(Value::is_object))
+        && (list_changed.is_null() || list_changed.is_boolean())
 }
 
 fn text(t: impl Into<String>) -> Value {
@@ -401,6 +436,7 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
         return;
     }
     record(ctx, &method, &msg);
+    let invalid_initialize = method == "initialize" && !valid_initialize(&msg["params"]);
     let Some(id) = id else {
         match method.as_str() {
             "notifications/initialized" => ctx.seen.lock().unwrap().initialized += 1,
@@ -422,20 +458,30 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
         if method == "server/discover" {
             seen.discover += 1;
         }
+        if !invalid_initialize {
+            seen.locked_modern.get_or_insert(method != "initialize");
+        }
     }
     if refused_by_era(ctx, &id, &method, &msg) {
         return;
     }
     match method.as_str() {
+        "initialize" if invalid_initialize && !is_modern(ctx) => {
+            fail(ctx, &id, -32602, "Invalid request parameters", None);
+        }
         "initialize" => {
+            let version = if is_modern(ctx) {
+                MODERN
+            } else {
+                msg["params"]["protocolVersion"]
+                    .as_str()
+                    .unwrap_or("2025-06-18")
+            };
             let mut seen = ctx.seen.lock().unwrap();
             seen.initialize += 1;
             seen.legacy_ready = true;
             seen.client_info = msg["params"]["clientInfo"].clone();
-            let version = msg["params"]["protocolVersion"]
-                .as_str()
-                .unwrap_or("2025-06-18")
-                .to_owned();
+            seen.capabilities = msg["params"]["capabilities"].clone();
             drop(seen);
             reply(
                 ctx,
@@ -447,10 +493,21 @@ fn handle(ctx: &Arc<Ctx>, msg: Value) {
         }
         "ping" => reply(ctx, &id, json!({})),
         "server/discover" if is_modern(ctx) => {
+            let versions = if ctx.cfg.era == FakeEra::DualStudio {
+                json!([
+                    "2024-11-05",
+                    "2025-03-26",
+                    "2025-06-18",
+                    "2025-11-25",
+                    MODERN
+                ])
+            } else {
+                json!([MODERN])
+            };
             reply(
                 ctx,
                 &id,
-                json!({"supportedVersions":[MODERN],
+                json!({"supportedVersions":versions,
                        "capabilities":{"tools":{"listChanged":true},"logging":{}},
                        "ttlMs":0,"cacheScope":"public","resultType":"complete",
                        "_meta":{"io.modelcontextprotocol/serverInfo":
@@ -644,7 +701,7 @@ async fn call(ctx: &Ctx, id: &Value, msg: &Value) {
             let s = ctx.seen.lock().unwrap();
             let mut v = json!({"initialize":s.initialize,"initialized":s.initialized,
                 "cancelled":s.cancelled,"requests":s.requests,"discover":s.discover,
-                "client_info":s.client_info,"order":s.order});
+                "client_info":s.client_info,"capabilities":s.capabilities,"order":s.order});
             drop(s);
             if is_modern(ctx) {
                 v["listens"] = json!(listens);

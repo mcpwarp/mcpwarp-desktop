@@ -1,10 +1,12 @@
-// usage: node ts-client.mjs v1|v2 INSTALL_DIR URL [legacy|auto|2026-07-28] [--listen]
+// usage: node ts-client.mjs v1|v2 INSTALL_DIR URL [legacy|auto|2026-07-28] [--listen] [--ask]
+// --ask (v1 only): offers sampling and calls the tool that asks for it.
 // Prints one JSON line per HTTP exchange and per step; exit code 1 on error.
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const [gen, pkg, url, mode = 'legacy', ...rest] = process.argv.slice(2);
 const listen = rest.includes('--listen');
+const ask = rest.includes('--ask');
 const t0 = Date.now();
 const log = o => console.log(JSON.stringify({ t: Date.now() - t0, ...o }));
 const load = p => import(pathToFileURL(join(pkg, 'node_modules', p)).href);
@@ -44,7 +46,16 @@ if (gen === 'v1') {
 }
 const opts =
     gen === 'v2' && mode !== 'legacy' ? { versionNegotiation: { mode: mode === 'auto' ? 'auto' : { pin: mode } } } : {};
+if (ask) opts.capabilities = { sampling: {} };
 const client = new Client({ name: `e2e-client-${gen}`, version: '1.0.0' }, opts);
+if (ask) {
+    const { CreateMessageRequestSchema } = await load('@modelcontextprotocol/sdk/dist/esm/types.js');
+    client.setRequestHandler(CreateMessageRequestSchema, async () => ({
+        model: 'e2e',
+        role: 'assistant',
+        content: { type: 'text', text: 'e2e-client-v1' }
+    }));
+}
 const transport = new Transport(new URL(url), { fetch: loggingFetch });
 const timeout = setTimeout(() => {
     log({ kind: 'fatal', error: 'overall timeout' });
@@ -71,6 +82,10 @@ try {
             ? await client.callTool(params, undefined, { onprogress })
             : await client.callTool(params, { onprogress });
     log({ kind: 'call', text: r.content?.[0]?.text, progressCount: progress.length });
+    if (ask) {
+        const answer = await client.callTool({ name: 'ask', arguments: {} });
+        log({ kind: 'asked', text: answer.content?.[0]?.text });
+    }
     if (listen) {
         client.setNotificationHandler('notifications/tools/list_changed', n => log({ kind: 'listChanged', n }));
         const sub = await client.listen({ toolsListChanged: true });

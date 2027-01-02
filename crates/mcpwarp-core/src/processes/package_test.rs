@@ -139,9 +139,7 @@ pub enum PackageTestResult {
 
 /// Tool names returned at most.
 pub const TOOL_NAMES: usize = 20;
-/// Start to first answer (`server/discover` or `initialize`). The stdio
-/// bridge forwards an `initialize` to a server silent on its probe only at
-/// the 15 s probe deadline, which leaves the server about 10 s. The probe's
+/// Start to first answer (`server/discover` or `initialize`). The probe's
 /// own timer bounds each request; the HTTP client's timeout sits 5 s behind
 /// it as a backstop (`probe::exchange`). A web server package gets as long
 /// to start listening. Tuned with the bridge's `BridgeConfig::init_hold`:

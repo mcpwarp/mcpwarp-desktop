@@ -649,8 +649,8 @@ struct Scripted {
 }
 
 impl Scripted {
-    /// A child that has not read its first line, the bridge's probe: the test
-    /// reads and answers it itself.
+    /// A child no client has reached yet: the test reads and answers
+    /// everything itself.
     fn raw(cfg: BridgeConfig) -> Self {
         Self::raw_with_pipe(cfg, 1 << 20)
     }
@@ -671,9 +671,11 @@ impl Scripted {
         }
     }
 
-    /// A child that answered the probe with -32601: MCP v1.
+    /// A child that answered the probe with -32601: MCP v1, with no
+    /// `initialize` accepted yet.
     async fn v1(cfg: BridgeConfig) -> Self {
         let mut t = Self::raw(cfg);
+        t.ask();
         t.refuse_probe().await;
         t.settled().await;
         t
@@ -682,15 +684,23 @@ impl Scripted {
     /// A child that answered the probe as one supporting `versions`.
     async fn v2(cfg: BridgeConfig, versions: &[&str]) -> Self {
         let mut t = Self::raw(cfg);
+        t.ask();
         t.answer_probe(versions).await;
         t.settled().await;
         t
     }
 
-    /// Returns once the bridge has taken the probe's answer.
+    /// Makes the bridge ask the child for its version, with a 2026 message
+    /// that is never forwarded or noted: a cancellation of nothing.
+    fn ask(&self) {
+        let b = self.b.clone();
+        tokio::spawn(async move { b.handle(post(&enveloped(cancel_note(0)), None)).await });
+    }
+
+    /// Returns once the child's answer has decided the verdict.
     async fn settled(&self) {
         for _ in 0..500 {
-            if matches!(self.b.state().probe, Probe::Settled { .. }) {
+            if matches!(self.b.state().probe, Probe::Settled(_)) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -698,9 +708,27 @@ impl Scripted {
         panic!("the bridge never settled");
     }
 
-    /// Reads the bridge's `server/discover` and checks it is the envelope the
-    /// bridge sends. Returns it.
+    /// Reads the bridge's own `initialize`. Returns it.
+    async fn read_own_initialize(&mut self) -> Value {
+        let own = self.read().await;
+        assert_eq!(own["method"], "initialize");
+        assert_eq!(own["params"]["protocolVersion"], "2025-11-25");
+        own
+    }
+
+    /// Rejects the bridge's own `initialize`, and the one in its own name if
+    /// that was a client's, naming no version, which makes it send its
+    /// `server/discover`; reads that and checks it is the envelope the bridge
+    /// sends. Returns it.
     async fn read_probe(&mut self) -> Value {
+        loop {
+            let own = self.read_own_initialize().await;
+            let reply = err(own["id"].clone(), -32601, "Method not found");
+            self.write(format!("{reply}\n").as_bytes()).await;
+            if own["params"] == plain_params() {
+                break;
+            }
+        }
         let probe = self.read().await;
         assert_eq!(probe["method"], "server/discover");
         let meta = &probe["params"]["_meta"];
@@ -850,8 +878,6 @@ async fn oversize_lines_are_dropped_and_reading_goes_on() {
 #[tokio::test]
 async fn closing_input_ends_the_childs_stdin() {
     let mut t = Scripted::raw(BridgeConfig::default());
-    // The probe is the child's first line.
-    t.read_probe().await;
     t.b.close_input();
     let l = tokio::time::timeout(Duration::from_secs(5), t.from_bridge.next_line())
         .await
@@ -931,6 +957,7 @@ async fn a_request_dropped_while_waiting_for_stdin_leaves_nothing_behind() {
         },
         64,
     );
+    t.ask();
     t.answer_probe(V2).await;
     let big = stateless(tool(1, "echo", json!({"text": "z".repeat(200)})));
     let b = t.b.clone();
@@ -1139,6 +1166,13 @@ fn init_refused(id: impl Into<Value>) -> Value {
         "data":{"supported":["2026-07-28"]}}})
 }
 
+/// What a `Modern` fake answers `init_msg`'s `initialize`.
+fn fake_rejection(id: impl Into<Value>) -> Value {
+    json!({"jsonrpc":"2.0","id":id.into(),"error":{"code":-32022,
+        "message":"connection is serving the 2026-07-28 protocol; the initialize handshake is not accepted",
+        "data":{"supported":["2026-07-28"],"requested":"2025-06-18"}}})
+}
+
 /// What the bridge answers `init_msg`'s `initialize` for a child that speaks
 /// MCP v2 (protocol 2026-07-28) only.
 fn refused_initialize(id: impl Into<Value>) -> Value {
@@ -1274,19 +1308,14 @@ async fn matrix_2025_client_on_2025_child_works() {
 // Cell 2: 2025 client, 2026-only child.
 
 #[tokio::test]
-async fn matrix_2025_client_on_2026_child_is_refused_by_the_bridge_naming_its_versions() {
+async fn matrix_2025_client_on_2026_child_is_refused_by_the_child_then_by_the_bridge() {
     let (b, _task) = era_fake(FakeEra::Modern);
-    for id in [1, 2] {
+    for (id, body) in [(1, fake_rejection(1)), (2, refused_initialize(2))] {
         let resp = b.handle(post(&init_msg(id, "legacy-client"), None)).await;
         assert!(!resp.headers().contains_key(SESSION_HEADER));
-        expect(
-            &wire(resp).await,
-            StatusCode::BAD_REQUEST,
-            JSON_TYPE,
-            refused_initialize(id),
-        );
+        expect(&wire(resp).await, StatusCode::BAD_REQUEST, JSON_TYPE, body);
     }
-    // Only the bridge's probe and this call reached the child.
+    // Only the first `initialize` and this call reached the child.
     let s = modern_stats(&b).await;
     assert_eq!(s["requests"], 2);
     assert_eq!(s["initialize"], 0);
@@ -1304,12 +1333,13 @@ async fn matrix_2026_client_on_2025_child_gets_a_400_that_is_not_a_modern_error(
     let list = stateless(rpc(2, "tools/list", json!({})));
     let w = wire(b.handle(post(&list, None)).await).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
-    // The child saw the probe and nothing else.
+    // The child saw the bridge's `initialize` and nothing else; a 2025 client
+    // gets its cached result.
     let sid = init(&b, "legacy-client").await;
     let s = stats(&b, &sid).await;
     assert_eq!(
-        (s["discover"].clone(), s["requests"].clone()),
-        (json!(1), json!(3))
+        order(&s),
+        ["initialize", "notifications/initialized", "tools/call"]
     );
 }
 
@@ -1348,6 +1378,16 @@ async fn matrix_2026_client_on_2026_child_works() {
     )
     .await;
     assert_eq!(text(&r), "hi");
+    assert_eq!(
+        order(&modern_stats(&b).await),
+        [
+            "initialize",
+            "server/discover",
+            "tools/list",
+            "tools/call",
+            "tools/call"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1385,59 +1425,28 @@ fn order(stats: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// The bridge's own probe in [`order`].
-const PROBE: &str = "server/discover as mcpwarp-stdio-bridge";
-
 async fn post_wire(b: &Bridge, msg: &Value) -> Wire {
     wire(b.handle(post(msg, None)).await).await
 }
 
-/// Whether the verdict on the child is settled legacy, whatever the child
-/// answered the probe with.
+/// Whether the child's answer decided that it is served as MCP v1.
 fn is_settled_legacy(b: &Bridge) -> bool {
-    matches!(
-        b.state().probe,
-        Probe::Settled {
-            verdict: Verdict::Legacy,
-            ..
-        }
-    )
+    b.state().probe == Probe::Settled(Verdict::Legacy)
 }
 
 // Cell 3b: 2026 client, 2025-only child that never answers before `initialize`.
-// The bridge takes it for a 2025 child once its probe times out.
+// The bridge's own `initialize` is what it does answer.
 
 #[tokio::test]
-async fn matrix_2026_client_on_a_silent_2025_child_gets_a_400_after_the_probe_times_out() {
-    let (b, _task) = era_fake_with(FakeEra::LegacySilent, quick());
-    // SSE: the probe goes unanswered, then the 400.
+async fn matrix_2026_client_on_a_silent_2025_child_gets_the_400_without_a_timeout() {
+    let (b, _task) = era_fake(FakeEra::LegacySilent);
     let started = Instant::now();
-    let w = wire(
-        b.handle(post(&stateless(rpc(1, "tools/list", json!({}))), None))
-            .await,
-    )
-    .await;
-    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
-    assert!(started.elapsed() >= Duration::from_millis(400));
+    let msg = stateless(rpc(1, "server/discover", json!({})));
+    let (sse, json) = both_forms(&b, &msg, None).await;
+    expect(&sse, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+    expect(&json, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+    assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(b.pending_len(), 0);
-
-    // JSON: the verdict is cached, so no second wait.
-    let started = Instant::now();
-    let w = wire(
-        b.handle(post_json(
-            &stateless(rpc(2, "server/discover", json!({}))),
-            None,
-        ))
-        .await,
-    )
-    .await;
-    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
-    assert!(started.elapsed() < Duration::from_millis(200));
-    assert_eq!(b.pending_len(), 0);
-
-    // The probe is left outstanding, not cancelled.
-    let sid = init(&b, "legacy-client").await;
-    assert_eq!(stats(&b, &sid).await["cancelled"], json!([]));
 }
 
 // Concurrent handshakes that the child rejects.
@@ -1476,21 +1485,14 @@ async fn concurrent_initializes_the_child_rejects_all_get_a_400_and_no_session()
     );
     assert!(t.b.state().sessions.is_empty());
 
-    // Nothing is cached: a third one reaches the child and is refused by it.
-    let third = tokio::spawn({
-        let b = t.b.clone();
-        async move { b.handle(post(&init_msg(3, "c"), None)).await }
-    });
-    let fwd = t.read().await;
-    assert_eq!(fwd["method"], "initialize");
-    t.write(format!("{}\n", init_refused(fwd["id"].clone())).as_bytes())
-        .await;
+    // It named only 2026 versions: the bridge refuses a third one itself.
     expect(
-        &wire(third.await.unwrap()).await,
+        &post_wire(&t.b, &init_msg(3, "c")).await,
         StatusCode::BAD_REQUEST,
         JSON_TYPE,
-        init_refused(3),
+        refused_initialize(3),
     );
+    assert!(nothing_more(&mut t).await, "the third was forwarded");
 }
 
 #[tokio::test]
@@ -1564,13 +1566,15 @@ async fn http_status_a_2026_request_without_capabilities_is_a_400_and_never_reac
     );
     expect(&sse, StatusCode::BAD_REQUEST, JSON_TYPE, body.clone());
     expect(&json, StatusCode::BAD_REQUEST, JSON_TYPE, body);
-    // The probe and this call: the refused requests never arrived.
+    // The bridge's `initialize` and this call: the refused requests never
+    // arrived.
     assert_eq!(modern_stats(&b).await["requests"], 2);
 }
 
 #[tokio::test]
 async fn http_status_the_refusal_of_initialize_by_a_2026_child_is_a_400_without_a_session_id() {
     let (b, _task) = era_fake(FakeEra::Modern);
+    modern_list(&b, 9).await;
     // The bridge's own error, in both forms.
     for accept in [BOTH, "application/json"] {
         let resp = b
@@ -1590,15 +1594,6 @@ async fn http_status_the_refusal_of_initialize_by_a_2026_child_is_a_400_without_
             refused_initialize(1),
         );
     }
-}
-
-#[tokio::test]
-async fn http_status_a_silent_2025_child_gets_a_400_after_the_probe_times_out() {
-    let (b, _task) = era_fake_with(FakeEra::LegacySilent, quick());
-    let (sse, json) = both_forms(&b, &stateless(rpc(1, "server/discover", json!({}))), None).await;
-    expect(&sse, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
-    expect(&json, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
-    assert_eq!(b.pending_len(), 0);
 }
 
 #[tokio::test]
@@ -1637,7 +1632,8 @@ async fn http_status_the_bridges_own_errors_are_4xx_json_in_both_forms() {
     }
 }
 
-// The probe: the bridge's own `server/discover`, and what it makes of the answer.
+// The probe: the bridge's own `server/discover`, sent when the child rejects
+// its `initialize` naming no version, and what it makes of the answer.
 
 fn modern_call(id: u64, text: &str) -> Value {
     stateless(tool(id, "echo", json!({"text": text})))
@@ -1655,20 +1651,14 @@ async fn answer_echo(t: &mut Scripted) {
 
 fn verdict_of(b: &Bridge) -> Verdict {
     match &b.state().probe {
-        Probe::Settled { verdict, .. } => verdict.clone(),
+        Probe::Settled(verdict) => verdict.clone(),
         _ => panic!("no verdict yet"),
     }
 }
 
 async fn until_modern(b: &Bridge) {
     for _ in 0..500 {
-        if matches!(
-            b.state().probe,
-            Probe::Settled {
-                verdict: Verdict::Modern { .. },
-                ..
-            }
-        ) {
+        if matches!(b.state().probe, Probe::Settled(Verdict::Modern { .. })) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1683,8 +1673,7 @@ async fn answered_probe(reply: Value) -> (Scripted, tokio::task::JoinHandle<Resp
     let b = t.b.clone();
     let call = modern_call(1, "x");
     let task = tokio::spawn(async move { b.handle(post(&call, None)).await });
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
+    let probe = t.read_probe().await;
     let mut reply = reply;
     reply["jsonrpc"] = json!("2.0");
     reply["id"] = probe["id"].clone();
@@ -1702,14 +1691,8 @@ async fn the_probe_is_sent_once_and_requests_wait_behind_it() {
             tokio::spawn(async move { b.handle(post(&call, None)).await })
         })
         .collect();
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
-    let meta = &probe["params"]["_meta"];
-    assert_eq!(meta[META_VERSION], "2026-07-28");
-    assert_eq!(meta[META_CAPS], json!({}));
-    assert_eq!(meta[META_INFO]["name"], "mcpwarp-stdio-bridge");
-    let more = tokio::time::timeout(SILENCE, t.from_bridge.next_line()).await;
-    assert!(more.is_err(), "nothing but the probe: {more:?}");
+    let probe = t.read_probe().await;
+    assert!(nothing_more(&mut t).await, "nothing but the probe");
     assert_eq!(t.b.pending_len(), 0, "the probe takes no slot");
 
     let reply = json!({"jsonrpc":"2.0","id":probe["id"],
@@ -1733,8 +1716,7 @@ async fn a_silent_legacy_child_is_taken_legacy_when_the_probe_times_out() {
     let b = t.b.clone();
     let started = Instant::now();
     let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
+    let probe = t.read_probe().await;
     let w = wire(task.await.unwrap()).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
     assert!(started.elapsed() >= Duration::from_millis(400));
@@ -1749,7 +1731,7 @@ async fn a_silent_legacy_child_is_taken_legacy_when_the_probe_times_out() {
     assert!(nothing_more(&mut t).await);
     assert_eq!(t.b.pending_len(), 0);
     assert_eq!(probe["id"], json!(PROBE_ID));
-    assert_eq!(t.b.state().probe, Probe::Silent { held: None });
+    assert_eq!(t.b.state().probe, Probe::Silent);
 }
 
 /// True if the child gets no line within [`SILENCE`].
@@ -1764,7 +1746,7 @@ async fn a_late_probe_answer_upgrades_the_verdict() {
     let mut t = Scripted::raw(quick());
     let b = t.b.clone();
     let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
-    let probe = t.read().await;
+    let probe = t.read_probe().await;
     let w = wire(task.await.unwrap()).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
     assert!(nothing_more(&mut t).await, "the probe is not cancelled");
@@ -1792,7 +1774,7 @@ async fn a_late_v1_probe_answer_settles_v1_and_logs_the_verdict() {
     let mut t = Scripted::raw(quick());
     let b = t.b.clone();
     let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
-    let probe = t.read().await;
+    let probe = t.read_probe().await;
     let w = wire(task.await.unwrap()).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
 
@@ -1808,7 +1790,7 @@ async fn a_late_v1_probe_answer_settles_v1_and_logs_the_verdict() {
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
     assert!(nothing_more(&mut t).await, "no second probe");
     assert_eq!(
-        notes(&t.events),
+        server_notes(&t.events),
         [
             "No answer from the server within 0.5 s; serving it as MCP v1 until it answers.",
             "The server speaks MCP v1 (protocol 2025-11-25 and earlier).",
@@ -1827,8 +1809,7 @@ async fn a_late_upgrade_does_not_replay_requests_refused_while_legacy() {
             tokio::spawn(async move { b.handle(post(&call, None)).await })
         })
         .collect();
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
+    let probe = t.read_probe().await;
     for (i, task) in (1..=2).zip(refused) {
         let w = wire(task.await.unwrap()).await;
         expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(i));
@@ -1866,15 +1847,12 @@ async fn a_slow_starting_modern_child_is_upgraded_once_it_answers() {
     let w = wire(b.handle(post(&modern_call(1, "x"), None)).await).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
     assert!(started.elapsed() >= Duration::from_millis(400));
-    assert_eq!(b.pending_len(), 0);
+    // The bridge's own `initialize` awaits its late answer.
+    assert_eq!(b.pending_len(), 1);
     until_modern(&b).await;
     // Served now; the child never heard a cancellation, nor the refused request.
     let s = modern_stats(&b).await;
-    assert_eq!(s["cancelled"], json!([]));
-    assert_eq!(
-        (s["discover"].clone(), s["requests"].clone()),
-        (json!(1), json!(2))
-    );
+    assert_eq!(order(&s), ["initialize", "tools/call"]);
     assert_eq!(
         text(&last(b.handle(post(&modern_call(2, "y"), None)).await).await),
         "y"
@@ -1886,7 +1864,7 @@ async fn a_late_modern_answer_after_a_successful_handshake_does_not_flip_the_ver
     let mut t = Scripted::raw(quick());
     let b = t.b.clone();
     let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
-    let old = t.read().await;
+    let old = t.read_probe().await;
     let w = wire(task.await.unwrap()).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
 
@@ -1900,8 +1878,7 @@ async fn a_late_modern_answer_after_a_successful_handshake_does_not_flip_the_ver
     t.write(format!("{reply}\n").as_bytes()).await;
     last(handshake.await.unwrap()).await;
 
-    // Only now the first probe's answer arrives. The verdict stays legacy,
-    // and the log says so once.
+    // Only now the first probe's answer arrives: it is dropped.
     let late = json!({"jsonrpc":"2.0","id":old["id"],
         "result":{"supportedVersions":["2026-07-28"],"capabilities":{}}});
     t.write(format!("{late}\n").as_bytes()).await;
@@ -1910,11 +1887,10 @@ async fn a_late_modern_answer_after_a_successful_handshake_does_not_flip_the_ver
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(3));
     assert!(nothing_more(&mut t).await, "no second probe");
     assert_eq!(
-        notes(&t.events),
+        server_notes(&t.events),
         [
             "No answer from the server within 0.5 s; serving it as MCP v1 until it answers.",
             "The server speaks MCP v1 (protocol 2025-11-25 and earlier).",
-            "The server said it speaks MCP v2 (protocol 2026-07-28) after an MCP v1 client had connected; it stays MCP v1 until it restarts.",
         ]
     );
 }
@@ -1924,25 +1900,53 @@ async fn a_child_that_exits_during_the_probe_fails_the_waiters_with_503() {
     let mut t = Scripted::raw(BridgeConfig::default());
     let b = t.b.clone();
     let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
-    assert_eq!(t.read().await["method"], "server/discover");
+    t.read_probe().await;
     t.to_bridge.shutdown().await.unwrap();
     let r = task.await.unwrap();
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
-async fn a_dual_era_answer_to_the_probe_is_modern_and_keeps_only_the_2026_versions() {
-    for versions in [vec!["2026-07-28", "2025-11-25"], vec!["2026-07-28"]] {
-        let (mut t, task) = answered_probe(json!({"result":{"supportedVersions":versions}})).await;
-        answer_echo(&mut t).await;
-        assert_eq!(text(&last(task.await.unwrap()).await), "x");
-        assert_eq!(
-            verdict_of(&t.b),
-            Verdict::Modern {
-                supported: vec!["2026-07-28".into()]
+async fn a_dual_child_is_served_as_v1_whichever_client_comes_first() {
+    for era in [FakeEra::Dual, FakeEra::DualStudio] {
+        for modern_first in [false, true] {
+            let (rd, wr, _task) = FakeServer::pipe(FakeConfig {
+                era,
+                ..FakeConfig::default()
+            });
+            let (sink, events) = recorder();
+            let b = Bridge::new(rd, wr, patient(), sink);
+            assert!(versions(&events).is_empty(), "undecided before any client");
+            let list = stateless(rpc(1, "tools/list", json!({})));
+            if modern_first {
+                let w = post_wire(&b, &list).await;
+                expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
             }
-        );
+            let sid = init(&b, "legacy-client").await;
+            let w = post_wire(&b, &list).await;
+            expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+            assert_eq!(
+                order(&stats(&b, &sid).await),
+                ["initialize", "notifications/initialized", "tools/call"],
+                "{era:?}, 2026 client first: {modern_first}"
+            );
+            assert_eq!(versions(&events), [McpVersion::V1]);
+        }
     }
+}
+
+#[tokio::test]
+async fn an_answer_to_the_probe_naming_both_eras_is_modern_and_keeps_only_the_2026_versions() {
+    let reply = json!({"result":{"supportedVersions":["2026-07-28","2025-11-25"]}});
+    let (mut t, task) = answered_probe(reply).await;
+    answer_echo(&mut t).await;
+    assert_eq!(text(&last(task.await.unwrap()).await), "x");
+    assert_eq!(
+        verdict_of(&t.b),
+        Verdict::Modern {
+            supported: vec!["2026-07-28".into()]
+        }
+    );
 }
 
 #[tokio::test]
@@ -1979,13 +1983,7 @@ async fn any_error_answer_to_the_probe_is_final_legacy_and_is_never_asked_again(
         let (mut t, task) = answered_probe(reply).await;
         let w = wire(task.await.unwrap()).await;
         expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
-        assert!(matches!(
-            t.b.state().probe,
-            Probe::Settled {
-                verdict: Verdict::Legacy,
-                unanswered: false
-            }
-        ));
+        assert!(is_settled_legacy(&t.b));
         // A later 2026 request is refused at once, with no second probe.
         let w = wire(t.b.handle(post(&modern_call(2, "y"), None)).await).await;
         expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
@@ -2011,13 +2009,7 @@ async fn a_result_without_supported_versions_is_legacy() {
 #[tokio::test]
 async fn a_dual_era_client_falls_back_to_initialize_on_a_legacy_child() {
     for era in [FakeEra::Legacy, FakeEra::LegacySilent] {
-        // The silent one is only taken for legacy once the probe times out.
-        let timers = if era == FakeEra::Legacy {
-            patient()
-        } else {
-            quick()
-        };
-        let (b, _task) = era_fake_with(era, timers);
+        let (b, _task) = era_fake(era);
         let w = wire(
             b.handle(post(&stateless(rpc(1, "tools/list", json!({}))), None))
                 .await,
@@ -2185,9 +2177,12 @@ async fn a_provisional_session_is_removed_when_the_late_initialize_reply_is_a_re
     let sid = resp.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
     assert!(t.b.state().sessions.contains_key(&sid));
 
-    t.write(format!("{}\n", init_refused(fwd["id"].clone())).as_bytes())
+    t.write(format!("{}\n", init_bad_params(fwd["id"].clone())).as_bytes())
         .await;
-    assert_eq!(next(resp.body_mut()).await.unwrap(), init_refused(1));
+    assert_eq!(
+        next(resp.body_mut()).await.unwrap(),
+        init_bad_params(json!(1))
+    );
     assert!(next(resp.body_mut()).await.is_none());
     assert!(!t.b.state().sessions.contains_key(&sid));
     // Nothing is remembered: the next initialize is forwarded.
@@ -2238,7 +2233,7 @@ async fn an_initialize_rejection_naming_modern_versions_settles_a_probe_that_onl
     });
     let b = t.b.clone();
     let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
-    assert_eq!(t.read().await["method"], "server/discover");
+    t.read_probe().await;
     let w = wire(task.await.unwrap()).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
 
@@ -2264,38 +2259,21 @@ async fn an_initialize_rejection_naming_modern_versions_settles_a_probe_that_onl
 }
 
 #[tokio::test]
-async fn an_initialize_rejection_never_overrides_a_legacy_answer_from_the_child() {
-    let reply = json!({"error":{"code":-32601,"message":"Method not found"}});
-    let (mut t, task) = answered_probe(reply).await;
+async fn an_initialize_rejection_naming_modern_versions_overrides_a_legacy_answer_to_the_probe() {
+    let mut t = Scripted::v1(patient()).await;
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post(&init_msg(2, "a"), None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    t.write(format!("{}\n", init_refused(fwd["id"].clone())).as_bytes())
+        .await;
     let w = wire(task.await.unwrap()).await;
-    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
-
-    let rejection = |id: Value| {
-        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"nope",
-            "data":{"supported":["2026-07-28"]}}})
-    };
-    for n in 2..=3 {
-        let b = t.b.clone();
-        let task = tokio::spawn(async move { b.handle(post(&init_msg(n, "a"), None)).await });
-        let fwd = t.read().await;
-        assert_eq!(fwd["method"], "initialize");
-        t.write(format!("{}\n", rejection(fwd["id"].clone())).as_bytes())
-            .await;
-        // The child's error as it is, and not cached: the next one is forwarded.
-        let resp = task.await.unwrap();
-        assert!(!resp.headers().contains_key(SESSION_HEADER));
-        let mut expected = rejection(json!(n));
-        expected["error"]["message"] = json!("nope");
-        expect(
-            &wire(resp).await,
-            StatusCode::BAD_REQUEST,
-            JSON_TYPE,
-            expected,
-        );
-    }
-    assert_eq!(verdict_of(&t.b), Verdict::Legacy);
-    let w = wire(t.b.handle(post(&modern_call(4, "z"), None)).await).await;
-    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(4));
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, init_refused(2));
+    assert_eq!(versions(&t.events), [McpVersion::V1, McpVersion::V2]);
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post(&modern_call(3, "y"), None)).await });
+    answer_echo(&mut t).await;
+    assert_eq!(text(&last(task.await.unwrap()).await), "y");
 }
 
 #[tokio::test]
@@ -2727,7 +2705,9 @@ async fn a_provisional_session_ends_with_an_error_event_when_the_first_initializ
         },
         32,
     );
+    t.ask();
     t.refuse_probe().await;
+    t.settled().await;
     fill_stdin(&t).await;
     let b = t.b.clone();
     let first = tokio::spawn(async move { b.handle(post(&init_msg(1, "a"), None)).await });
@@ -2756,7 +2736,7 @@ async fn a_provisional_session_cannot_join_a_later_handshake() {
     let (sink, stream) = Sink::new(1024, true);
     let stale = Handshake {
         generation: 0,
-        client_id: json!(9),
+        msg: init_msg(9, "b"),
         sink,
     };
     let r =
@@ -2783,9 +2763,8 @@ async fn a_listen_to_a_legacy_child_gets_the_400() {
     expect(&json, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
     let sid = init(&b, "a").await;
     let s = stats(&b, &sid).await;
-    assert_eq!(s["discover"], 1);
-    // The probe, `initialize` and this call: the listens never arrived.
-    assert_eq!(s["requests"], 3);
+    // `initialize` and this call: the listens never arrived.
+    assert_eq!(s["requests"], 2);
 }
 
 #[tokio::test]
@@ -2800,7 +2779,7 @@ async fn a_listen_without_sse_is_a_406_and_never_reaches_the_child() {
         err(1, -32600, LISTEN_NEEDS_SSE),
     );
     let s = modern_stats(&b).await;
-    // The probe and the stats call.
+    // The bridge's `initialize` and the stats call.
     assert_eq!(s["requests"], 2);
     assert_eq!(s["listens"], 0);
 }
@@ -2840,8 +2819,7 @@ async fn a_listen_waits_behind_the_probe_and_counts_only_once_forwarded() {
             tokio::spawn(async move { b.handle(post(&msg, None)).await }),
         ));
     }
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
+    let probe = t.read_probe().await;
     let more = tokio::time::timeout(SILENCE, t.from_bridge.next_line()).await;
     assert!(more.is_err(), "only the probe is written: {more:?}");
     // Two listens wait, and neither holds a slot of the one `max_listens` has.
@@ -3508,8 +3486,7 @@ async fn after_a_silent_probe(cfg: BridgeConfig) -> (Scripted, Value) {
     let mut t = Scripted::raw(cfg);
     let b = t.b.clone();
     let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
+    let probe = t.read_probe().await;
     let w = wire(task.await.unwrap()).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
     (t, probe["id"].clone())
@@ -3521,10 +3498,8 @@ async fn silenced_child() -> (Scripted, Value) {
     let mut t = Scripted::raw(patient());
     let b = t.b.clone();
     let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
-    t.b.state().probe = Probe::Silent { held: None };
-    t.b.publish_probe(Verdict::Legacy);
+    let probe = t.read_probe().await;
+    t.b.deadline_passed();
     let w = wire(task.await.unwrap()).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
     (t, probe["id"].clone())
@@ -3538,30 +3513,7 @@ async fn a_second_2026_request_after_the_deadline_sends_no_second_discover() {
     }
     assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
     assert_eq!(t.b.pending_len(), 0);
-    assert!(matches!(t.b.state().probe, Probe::Silent { .. }));
-}
-
-/// The child's side of an `initialize` it answers with `reply`, sent while
-/// the bridge's silent probe is answered first, late and modern: the answer
-/// is held. Returns the `initialize` handler's task.
-async fn held_answer_then_initialize(
-    t: &mut Scripted,
-    first: &Value,
-    reply: fn(Value) -> Value,
-) -> tokio::task::JoinHandle<Response<Body>> {
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "a"), None)).await });
-    let fwd = t.read().await;
-    assert_eq!(fwd["method"], "initialize");
-    t.write(&discover_result(first, &["2026-07-28"])).await;
-    barrier(t).await;
-    assert!(matches!(
-        t.b.state().probe,
-        Probe::Silent { held: Some(_), .. }
-    ));
-    t.write(format!("{}\n", reply(fwd["id"].clone())).as_bytes())
-        .await;
-    task
+    assert_eq!(t.b.state().probe, Probe::Silent);
 }
 
 fn init_ok(id: Value) -> Value {
@@ -3582,106 +3534,63 @@ fn init_unsupported(id: impl Into<Value>) -> Value {
 }
 
 #[tokio::test]
-async fn a_held_answer_and_a_successful_initialize_stay_legacy_noting_the_verdict_then_the_answer()
+async fn a_late_probe_answer_while_an_initialize_is_in_flight_counts_until_the_initialize_succeeds()
 {
     let (mut t, first) = after_a_silent_probe(short_probe()).await;
-    let task = held_answer_then_initialize(&mut t, &first, init_ok).await;
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "a"), None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    t.write(&discover_result(&first, V2)).await;
+    until_modern(&t.b).await;
+    let b = t.b.clone();
+    let second = tokio::spawn(async move { b.handle(post_json(&init_msg(4, "b"), None)).await });
+    until_waiting_for_the_verdict(&t.b, 1).await;
+    t.write(format!("{}\n", init_ok(fwd["id"].clone())).as_bytes())
+        .await;
     assert_eq!(task.await.unwrap().status(), StatusCode::OK);
+    let second = second.await.unwrap();
+    assert!(second.headers().contains_key(SESSION_HEADER));
+    assert_eq!(json_body(second).await, init_ok(json!(4)));
     assert!(is_settled_legacy(&t.b));
     refused(&t.b, 3).await;
     assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
-    // The answer came again: nothing more is said.
-    t.write(&discover_result(&first, &["2026-07-28"])).await;
-    barrier(&mut t).await;
     assert_eq!(
-        notes(&t.events),
+        server_notes(&t.events),
         [
             "No answer from the server within 0.4 s; serving it as MCP v1 until it answers.",
+            "The server answered late; it speaks MCP v2 (protocol 2026-07-28).",
             "The server speaks MCP v1 (protocol 2025-11-25 and earlier).",
-            "The server said it speaks MCP v2 (protocol 2026-07-28) after an MCP v1 client had connected; it stays MCP v1 until it restarts.",
         ]
     );
 }
 
 #[tokio::test]
-async fn a_held_answer_and_a_failed_non_qualifying_initialize_become_modern() {
-    let (mut t, first) = after_a_silent_probe(short_probe()).await;
-    let task = held_answer_then_initialize(&mut t, &first, init_bad_params).await;
-    assert_eq!(task.await.unwrap().status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        verdict_of(&t.b),
-        Verdict::Modern {
-            supported: vec!["2026-07-28".into()]
-        }
-    );
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&modern_call(3, "y"), None)).await });
-    answer_echo(&mut t).await;
-    assert_eq!(text(&last(task.await.unwrap()).await), "y");
-    assert_eq!(
-        notes(&t.events),
-        [
-            "No answer from the server within 0.4 s; serving it as MCP v1 until it answers.",
-            "The server answered late; it speaks MCP v2 (protocol 2026-07-28).",
-        ]
-    );
-}
-
-#[tokio::test]
-async fn a_held_answer_settles_when_the_initialize_never_reaches_the_child() {
-    // The probe's line fills the pipe, so the `initialize` behind it waits
-    // for room in the queue.
-    let mut t = Scripted::raw_with_pipe(
-        BridgeConfig {
-            stdin_queue: 1,
-            ..quick()
-        },
-        32,
-    );
-    let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
-    let w = wire(task.await.unwrap()).await;
-    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
-    assert_eq!(t.b.state().probe, Probe::Silent { held: None });
-    fill_stdin(&t).await;
-    let b = t.b.clone();
-    let handshake = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "a"), None)).await });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(matches!(t.b.state().init, Init::InFlight { .. }));
-    t.write(&discover_result(&json!(PROBE_ID), &["2026-07-28"]))
-        .await;
-    for _ in 0..100 {
-        if matches!(t.b.state().probe, Probe::Silent { held: Some(_) }) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+async fn a_client_waiting_for_the_initialize_in_flight_on_a_v2_child_is_refused_when_that_fails() {
+    for reply in [init_bad_params, init_unsupported, init_as_v2] {
+        let (mut t, first) = after_a_silent_probe(short_probe()).await;
+        let b = t.b.clone();
+        let task = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "a"), None)).await });
+        let fwd = t.read().await;
+        t.write(&discover_result(&first, V2)).await;
+        until_modern(&t.b).await;
+        let b = t.b.clone();
+        let second =
+            tokio::spawn(async move { b.handle(post_json(&init_msg(4, "b"), None)).await });
+        until_waiting_for_the_verdict(&t.b, 1).await;
+        t.write(format!("{}\n", reply(fwd["id"].clone())).as_bytes())
+            .await;
+        assert_eq!(task.await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let w = wire(second.await.unwrap()).await;
+        expect(
+            &w,
+            StatusCode::BAD_REQUEST,
+            JSON_TYPE,
+            refused_initialize(4),
+        );
+        assert!(nothing_more(&mut t).await);
+        assert_eq!(versions(&t.events), [McpVersion::V1, McpVersion::V2]);
     }
-    assert!(matches!(
-        t.b.state().probe,
-        Probe::Silent { held: Some(_), .. }
-    ));
-    // The client leaves before its `initialize` got out: no reply will come.
-    handshake.abort();
-    for _ in 0..100 {
-        if matches!(t.b.state().probe, Probe::Settled { .. }) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert_eq!(
-        verdict_of(&t.b),
-        Verdict::Modern {
-            supported: vec!["2026-07-28".into()]
-        }
-    );
-    assert!(matches!(t.b.state().init, Init::None));
-    assert_eq!(
-        notes(&t.events),
-        [
-            "No answer from the server within 0.5 s; serving it as MCP v1 until it answers.",
-            "The server answered late; it speaks MCP v2 (protocol 2026-07-28).",
-        ]
-    );
 }
 
 #[tokio::test]
@@ -3706,14 +3615,24 @@ async fn a_silent_child_rejecting_initialize_with_only_2026_versions_becomes_mod
     let task = tokio::spawn(async move { b.handle(post(&modern_call(3, "y"), None)).await });
     answer_echo(&mut t).await;
     assert_eq!(text(&last(task.await.unwrap()).await), "y");
-    // The probe never answered, so nothing was late.
     assert_eq!(
-        notes(&t.events),
+        server_notes(&t.events),
         [
             "No answer from the server within 0.4 s; serving it as MCP v1 until it answers.",
-            "The server speaks MCP v2 (protocol 2026-07-28).",
+            "The server answered late; it speaks MCP v2 (protocol 2026-07-28).",
         ]
     );
+}
+
+/// Returns once `n` clients wait for the reply to the `initialize` in flight.
+async fn until_queued(b: &Bridge, n: usize) {
+    for _ in 0..500 {
+        if matches!(&b.state().init, Init::InFlight(joined) if joined.waiters.len() == n) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("{n} clients never waited");
 }
 
 #[tokio::test]
@@ -3733,14 +3652,7 @@ async fn initializes_queued_behind_one_a_silent_child_rejects_as_2026_only_share
             tokio::spawn(async move { b.handle(post(&msg, None)).await }),
         ));
     }
-    let two_waiting = |b: &Bridge| matches!(&b.state().init, Init::InFlight { waiters, .. } if waiters.len() == 2);
-    for _ in 0..500 {
-        if two_waiting(&t.b) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(two_waiting(&t.b));
+    until_queued(&t.b, 2).await;
     assert!(
         nothing_more(&mut t).await,
         "the waiting ones are not forwarded"
@@ -3781,11 +3693,9 @@ async fn initializes_queued_behind_one_a_silent_child_rejects_as_2026_only_share
     assert_eq!(text_body(r).await, NO_SESSIONS_TEXT);
     assert_eq!(versions(&t.events), [McpVersion::V1, McpVersion::V2]);
     assert_eq!(
-        notes(&t.events),
+        client_notes(&t.events)[1..],
         [
-            "No answer from the server within 0.4 s; serving it as MCP v1 until it answers.",
-            "The server speaks MCP v2 (protocol 2026-07-28).",
-            r#"The client "d" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings."#,
+            r#"The client "d" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28)."#
         ]
     );
 }
@@ -3926,13 +3836,6 @@ async fn every_error_answer_is_final_legacy() {
     ] {
         let t = answered_at_once(reply.clone()).await;
         assert!(is_settled_legacy(&t.b), "{reply}");
-        assert!(matches!(
-            t.b.state().probe,
-            Probe::Settled {
-                unanswered: false,
-                ..
-            }
-        ));
     }
 }
 
@@ -3947,8 +3850,7 @@ async fn an_error_answer_is_legacy_at_once_for_everyone_waiting_and_never_asked_
             async move { b.handle(post(&call, None)).await },
         ));
     }
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
+    let probe = t.read_probe().await;
     t.write(&discover_error(&probe["id"], -32602)).await;
     for (i, task) in tasks.into_iter().enumerate() {
         let r = tokio::time::timeout(Duration::from_secs(5), task)
@@ -3980,7 +3882,7 @@ async fn a_legacy_answer_is_never_asked_again_not_even_after_an_initialize_rejec
         refused_at_once(&t.b, 2).await;
         assert!(nothing_for(&mut t, Duration::from_millis(80)).await);
 
-        // Nor does a modern-looking rejection of `initialize` ask again.
+        // Nor does a rejection of `initialize` that names no version.
         let b = t.b.clone();
         let task = tokio::spawn(async move { b.handle(post(&init_msg(3, "a"), None)).await });
         let fwd = t.read().await;
@@ -4002,11 +3904,11 @@ async fn the_probes_own_timer_after_an_answer_changes_nothing() {
     let mut t = Scripted::raw(patient());
     let b = t.b.clone();
     let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
-    let probe = t.read().await;
+    let probe = t.read_probe().await;
     t.write(&discover_error(&probe["id"], -32602)).await;
     assert_eq!(task.await.unwrap().status(), StatusCode::BAD_REQUEST);
     let before = t.b.state().probe.clone();
-    t.b.probe_timed_out();
+    t.b.deadline_passed();
     assert_eq!(t.b.state().probe, before);
 }
 
@@ -4140,12 +4042,22 @@ fn versions(events: &Events) -> Vec<McpVersion> {
         .collect()
 }
 
+fn about_client(note: &str) -> bool {
+    note.starts_with("The client ") || note.starts_with("A client ")
+}
+
 /// The notes about a refused client, not those about the server.
 fn client_notes(events: &Events) -> Vec<String> {
-    notes(events)
-        .into_iter()
-        .filter(|n| n.starts_with("The client ") || n.starts_with("A client "))
-        .collect()
+    let mut notes = notes(events);
+    notes.retain(|n| about_client(n));
+    notes
+}
+
+/// The notes about the server, not those about a refused client.
+fn server_notes(events: &Events) -> Vec<String> {
+    let mut notes = notes(events);
+    notes.retain(|n| !about_client(n));
+    notes
 }
 
 async fn text_body(resp: Response<Body>) -> String {
@@ -4154,7 +4066,7 @@ async fn text_body(resp: Response<Body>) -> String {
 }
 
 #[tokio::test]
-async fn a_v1_bridge_on_a_2025_only_child_sees_the_probe_first_then_the_initialize() {
+async fn a_2025_only_child_sees_one_initialize_and_no_2026_traffic() {
     let (b, _task) = era_fake(FakeEra::Legacy);
     let w = post_wire(&b, &stateless(rpc(1, "tools/list", json!({})))).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
@@ -4164,14 +4076,8 @@ async fn a_v1_bridge_on_a_2025_only_child_sees_the_probe_first_then_the_initiali
     let s = stats(&b, &sid).await;
     assert_eq!(
         order(&s),
-        [
-            PROBE,
-            "initialize",
-            "notifications/initialized",
-            "tools/call"
-        ]
+        ["initialize", "notifications/initialized", "tools/call"]
     );
-    assert_eq!(s["discover"], 1);
     assert!(is_settled_legacy(&b));
 }
 
@@ -4219,12 +4125,7 @@ async fn a_v1_bridge_refuses_a_2026_notification() {
     let s = stats(&b, &sid).await;
     assert_eq!(
         order(&s),
-        [
-            PROBE,
-            "initialize",
-            "notifications/initialized",
-            "tools/call"
-        ]
+        ["initialize", "notifications/initialized", "tools/call"]
     );
 }
 
@@ -4240,13 +4141,14 @@ async fn an_enveloped_message_with_a_null_id_is_an_invalid_request_on_v1_and_bef
 
     // The probe still unanswered: the same answer, without waiting for it.
     let mut t = Scripted::raw(patient());
+    t.ask();
     t.read_probe().await;
     let w = tokio::time::timeout(Duration::from_secs(2), post_wire(&t.b, &msg))
         .await
         .expect("answered without waiting for the verdict");
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, want);
     assert!(nothing_more(&mut t).await, "nothing reached the child");
-    assert_eq!(t.b.state().probe, Probe::Asking);
+    assert_eq!(t.b.state().probe, Probe::Discovering);
 }
 
 #[tokio::test]
@@ -4280,20 +4182,13 @@ async fn a_v1_bridge_refuses_an_initialize_with_the_2026_envelope_and_notes_it_o
     post_wire(&b, &enveloped_init(15, None)).await;
     assert_eq!(client_notes(&events).len(), 3);
 
-    // A plain `initialize` is served, and the child saw only the probe
-    // before it.
+    // A plain `initialize` is served, from the result of the bridge's own.
     let sid = init(&b, "legacy-client").await;
     let s = stats(&b, &sid).await;
     assert_eq!(
         order(&s),
-        [
-            PROBE,
-            "initialize",
-            "notifications/initialized",
-            "tools/call"
-        ]
+        ["initialize", "notifications/initialized", "tools/call"]
     );
-    assert_eq!(s["initialize"], 1);
     assert_eq!(client_notes(&events).len(), 3);
 }
 
@@ -4315,10 +4210,12 @@ async fn a_v1_bridge_stops_noting_new_clients_at_the_cap() {
 
 /// An MCP v2 bridge on a child that serves 2026: 2025 traffic of every kind
 /// is refused without reaching it, and its first line is the bridge's own
-/// probe.
+/// `initialize`.
 #[tokio::test]
-async fn a_v2_bridge_on_a_modern_child_refuses_2025_traffic_and_probes_first() {
+async fn a_v2_bridge_on_a_modern_child_refuses_2025_traffic() {
     let (b, _task) = era_fake(FakeEra::Modern);
+    let r = modern_list(&b, 4).await;
+    assert_eq!(r["result"]["resultType"], "complete");
     let resp = b.handle(post(&init_msg(1, "legacy-client"), None)).await;
     assert!(!resp.headers().contains_key(SESSION_HEADER));
     expect(
@@ -4358,16 +4255,10 @@ async fn a_v2_bridge_on_a_modern_child_refuses_2025_traffic_and_probes_first() {
     );
     assert!(matches!(
         b.state().probe,
-        Probe::Settled {
-            verdict: Verdict::Modern { .. },
-            ..
-        }
+        Probe::Settled(Verdict::Modern { .. })
     ));
-
-    let r = modern_list(&b, 4).await;
-    assert_eq!(r["result"]["resultType"], "complete");
     let s = modern_stats(&b).await;
-    assert_eq!(order(&s), [PROBE, "tools/list", "tools/call"]);
+    assert_eq!(order(&s), ["initialize", "tools/list", "tools/call"]);
     assert_eq!(s["initialize"], 0);
 }
 
@@ -4403,7 +4294,7 @@ async fn a_v2_bridge_refuses_an_initialize_with_the_2026_envelope_without_forwar
     assert_eq!(
         client_notes(&t.events),
         [
-            r#"The client "a" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings."#
+            r#"The client "a" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28)."#
         ]
     );
 }
@@ -4575,9 +4466,31 @@ async fn the_note_about_a_refused_client_is_written_once_per_name() {
     assert_eq!(
         client_notes(&t.events),
         [
-            r#"The client "Claude" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings."#,
-            r#"The client "quote\"d" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings."#,
-            "A client uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings.",
+            r#"The client "Claude" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28)."#,
+            r#"The client "quote\"d" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28)."#,
+            "A client uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28).",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_noted_client_name_is_cut_and_escaped() {
+    let t = Scripted::v2(patient(), V2).await;
+    let long = "é".repeat(NOTED_NAME_MAX);
+    for (id, name) in [
+        (1, long.clone()),
+        (2, format!("{long}1")),
+        (3, format!("{long}2")),
+        (4, "a\nb\u{1b}[31m\u{202e}\\".to_owned()),
+    ] {
+        post_wire(&t.b, &init_msg(id, &name)).await;
+    }
+    let rest = "uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28).";
+    assert_eq!(
+        client_notes(&t.events),
+        [
+            format!("The client \"{long}\" {rest}"),
+            format!(r#"The client "a\nb\u{{1b}}[31m\u{{202e}}\\" {rest}"#),
         ]
     );
 }
@@ -4655,7 +4568,7 @@ fn modern_note(method: &str) -> Value {
 }
 
 #[tokio::test]
-async fn the_probe_goes_before_a_2026_notification() {
+async fn the_bridges_initialize_goes_before_a_2026_notification() {
     let (b, _task) = era_fake(FakeEra::Modern);
     let r = b
         .handle(post(&modern_note("notifications/roots/list_changed"), None))
@@ -4664,7 +4577,11 @@ async fn the_probe_goes_before_a_2026_notification() {
     let s = modern_stats(&b).await;
     assert_eq!(
         order(&s),
-        [PROBE, "notifications/roots/list_changed", "tools/call"]
+        [
+            "initialize",
+            "notifications/roots/list_changed",
+            "tools/call"
+        ]
     );
 }
 
@@ -4676,8 +4593,7 @@ async fn a_2026_notification_waits_for_the_probe() {
         b.handle(post(&modern_note("notifications/roots/list_changed"), None))
             .await
     });
-    let probe = t.read().await;
-    assert_eq!(probe["method"], "server/discover");
+    let probe = t.read_probe().await;
     assert!(nothing_more(&mut t).await, "the notification is held back");
     assert!(!task.is_finished());
     let reply = json!({"jsonrpc":"2.0","id":probe["id"],
@@ -4703,7 +4619,7 @@ async fn a_2026_notification_is_refused_when_the_probe_times_out() {
         b.handle(post(&modern_note("notifications/roots/list_changed"), None))
             .await
     });
-    assert_eq!(t.read().await["method"], "server/discover");
+    t.read_probe().await;
     let w = wire(task.await.unwrap()).await;
     expect_refused_legacy_notification(&w);
     assert!(
@@ -4742,7 +4658,7 @@ async fn a_2026_notification_waiting_for_the_probe_gets_the_503_of_a_closing_bri
         b.handle(post(&modern_note("notifications/roots/list_changed"), None))
             .await
     });
-    assert_eq!(t.read().await["method"], "server/discover");
+    t.read_probe().await;
     t.b.close();
     assert_eq!(
         task.await.unwrap().status(),
@@ -4786,26 +4702,589 @@ fn cancel_note(id: u64) -> Value {
 // The first line, the wait for the verdict, and what a dead stdin does.
 
 #[tokio::test]
-async fn the_probe_is_the_childs_first_line_whatever_it_speaks() {
-    for era in [FakeEra::Legacy, FakeEra::LegacySilent, FakeEra::Modern] {
-        let (b, _task) = era_fake_with(era, quick());
-        let s = match era {
-            FakeEra::Modern => modern_stats(&b).await,
-            FakeEra::Legacy | FakeEra::LegacySilent => {
-                let sid = init(&b, "a").await;
-                stats(&b, &sid).await
-            }
-        };
-        assert_eq!(order(&s)[0], PROBE, "{era:?}");
+async fn nothing_is_written_or_reported_before_a_client_comes() {
+    let mut t = Scripted::raw(quick());
+    assert!(nothing_for(&mut t, Duration::from_millis(700)).await);
+    assert_eq!(t.b.state().probe, Probe::Undecided);
+    assert!(t.events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_bridges_initialize_carries_the_2026_clients_name_and_capabilities() {
+    let info = json!({"name":"cursor","version":"3"});
+    let caps = json!({"sampling":{}});
+    let mut full = modern_call(1, "x");
+    full["params"]["_meta"][META_INFO] = info.clone();
+    full["params"]["_meta"][META_CAPS] = caps.clone();
+    let mut bare = modern_call(1, "x");
+    bare["params"]["_meta"] = json!({META_VERSION: "2026-07-28"});
+    for (call, info, caps) in [(full, info, caps), (bare, bridge_info(), json!({}))] {
+        let mut t = Scripted::raw(patient());
+        let b = t.b.clone();
+        let task = tokio::spawn(async move { b.handle(post(&call, None)).await });
+        let own = t.read_own_initialize().await;
+        assert_eq!(
+            own["params"],
+            json!({"protocolVersion":"2025-11-25","capabilities":caps,"clientInfo":info})
+        );
+        t.write(format!("{}\n", init_ok(own["id"].clone())).as_bytes())
+            .await;
+        let w = wire(task.await.unwrap()).await;
+        expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+
+        // A 2025 client gets the same result, and its `initialized` is the
+        // first the child hears of.
+        let w = t.b.handle(post_json(&init_msg(2, "a"), None)).await;
+        let sid = w.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
+        assert_eq!(json_body(w).await, init_ok(json!(2)));
+        assert!(nothing_more(&mut t).await, "no second initialize");
+        let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        t.b.handle(post(&note, Some(&sid))).await;
+        assert_eq!(t.read().await, note);
+    }
+}
+
+#[test]
+fn the_bridges_initialize_takes_only_what_one_may_carry() {
+    let text = |n| "x".repeat(n);
+    let longest = json!({"name": text(CLIENT_INFO_MAX), "version": "1"});
+    let plain = bridge_info();
+    for (info, sent) in [
+        (longest.clone(), longest),
+        (
+            json!({"name":"a","version":"1","title":5,"icons":"x"}),
+            json!({"name":"a","version":"1"}),
+        ),
+        (
+            json!({"name": text(CLIENT_INFO_MAX + 1), "version": "1"}),
+            plain.clone(),
+        ),
+        (json!({"name":"","version":"1"}), plain.clone()),
+        (json!({"name":"a","version":1}), plain.clone()),
+        (json!({"name":"a"}), plain.clone()),
+        (json!("a"), plain.clone()),
+    ] {
+        let msg = json!({"params":{"_meta":{META_INFO: info}}});
+        assert_eq!(params_for(&msg)["clientInfo"], sent, "{info}");
+    }
+    for (caps, sent) in [
+        (
+            json!({"sampling":{},"roots":5,"elicitation":null,"experimental":{"x":{}}}),
+            json!({"sampling":{},"experimental":{"x":{}}}),
+        ),
+        (json!([1]), json!({})),
+        (Value::Null, json!({})),
+    ] {
+        let msg = json!({"params":{"_meta":{META_CAPS: caps}}});
+        assert_eq!(params_for(&msg)["capabilities"], sent, "{caps}");
+    }
+    for msg in [json!({}), json!({"params":{"_meta":"x"}})] {
+        assert_eq!(params_for(&msg), plain_params());
     }
 }
 
 #[tokio::test]
-async fn an_initialize_waits_for_the_verdict_and_is_forwarded_to_a_v1_child() {
+async fn a_malformed_2026_request_first_leaves_a_child_that_speaks_both_on_v1() {
+    for (key, bad, asked) in [
+        (META_INFO, json!({"name":1,"version":"1"}), 1),
+        (META_CAPS, json!({"roots":5}), 1),
+        (META_CAPS, json!({"roots":{"listChanged":"yes"}}), 2),
+    ] {
+        let (b, _task) = era_fake(FakeEra::Dual);
+        let mut msg = modern_call(1, "x");
+        msg["params"]["_meta"][key] = bad.clone();
+        let w = post_wire(&b, &msg).await;
+        expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+        let sid = init(&b, "a").await;
+        let s = stats(&b, &sid).await;
+        let mut seen = vec!["initialize"; asked];
+        seen.extend(["notifications/initialized", "tools/call"]);
+        assert_eq!(order(&s), seen, "{bad}");
+    }
+}
+
+/// A 2026 request (id 1) from "cursor".
+fn named_call() -> Value {
+    let mut msg = modern_call(1, "x");
+    msg["params"]["_meta"][META_INFO] = json!({"name":"cursor","version":"1"});
+    msg
+}
+
+/// Rejects the `initialize` `id` naming no version.
+async fn reject_unclearly(t: &mut Scripted, id: &Value) {
+    t.write(format!("{}\n", init_bad_params(id.clone())).as_bytes())
+        .await;
+}
+
+#[tokio::test]
+async fn the_bridge_asks_again_in_its_own_name_before_the_probe() {
     let mut t = Scripted::raw(patient());
     let b = t.b.clone();
-    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
+    let task = tokio::spawn(async move { b.handle(post(&named_call(), None)).await });
+    let own = t.read_own_initialize().await;
+    assert_eq!(own["params"]["clientInfo"]["name"], "cursor");
+    reject_unclearly(&mut t, &own["id"]).await;
+    let own = t.read_own_initialize().await;
+    assert_eq!(own["params"], plain_params());
+    t.write(format!("{}\n", init_ok(own["id"].clone())).as_bytes())
+        .await;
+    let w = wire(task.await.unwrap()).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+    assert!(nothing_more(&mut t).await);
+    assert_eq!(versions(&t.events), [McpVersion::V1]);
+}
+
+#[tokio::test]
+async fn all_questions_share_one_deadline() {
+    let mut t = Scripted::raw(BridgeConfig {
+        probe_timeout: Duration::from_secs(1),
+        ..patient()
+    });
+    let started = Instant::now();
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post(&named_call(), None)).await });
+    for _ in 0..2 {
+        let own = t.read_own_initialize().await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        reject_unclearly(&mut t, &own["id"]).await;
+    }
+    assert_eq!(t.read().await["method"], "server/discover");
+    let w = wire(task.await.unwrap()).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+    assert!(started.elapsed() < Duration::from_millis(1600));
+    assert_eq!(t.b.state().probe, Probe::Silent);
+}
+
+#[tokio::test]
+async fn a_silent_child_is_asked_each_question_once_and_holds_no_request() {
+    let mut t = Scripted::raw(short_probe());
+    let w = post_wire(&t.b, &named_call()).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+    for _ in 0..2 {
+        let own = t.read_own_initialize().await;
+        reject_unclearly(&mut t, &own["id"]).await;
+    }
+    let probe = t.read().await;
+    assert_eq!(probe["method"], "server/discover");
+
+    for id in [2, 3] {
+        let b = t.b.clone();
+        let task = tokio::spawn(async move { b.handle(post(&init_msg(id, "a"), None)).await });
+        let fwd = t.read().await;
+        assert_eq!(fwd["params"]["clientInfo"]["name"], "a");
+        reject_unclearly(&mut t, &fwd["id"]).await;
+        let w = wire(task.await.unwrap()).await;
+        assert_eq!(w.body, init_bad_params(json!(id)));
+        assert_eq!(t.b.state().probe, Probe::Silent);
+        refused(&t.b, 4).await;
+    }
+    assert!(nothing_more(&mut t).await, "nothing is asked twice");
+    t.write(&discover_result(&probe["id"], V2)).await;
+    until_modern(&t.b).await;
+}
+
+/// The bridge's own `initialize`, read and unanswered, and behind it: a
+/// client that has left, one ("c", id 3) whose head went out with the session
+/// returned, and one ("d", id 4) still waiting for its head.
+async fn clients_behind_the_bridges_initialize() -> (
+    Scripted,
+    Value,
+    Response<Body>,
+    String,
+    tokio::task::JoinHandle<Response<Body>>,
+) {
+    let mut t = Scripted::raw(BridgeConfig {
+        init_hold: Duration::from_millis(200),
+        ..patient()
+    });
+    t.ask();
+    let own = t.read_own_initialize().await;
+    let b = t.b.clone();
+    let gone = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "gone"), None)).await });
+    until_queued(&t.b, 1).await;
+    let early = t.b.handle(post(&init_msg(3, "c"), None)).await;
+    let sid = early.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
+    let b = t.b.clone();
+    let held = tokio::spawn(async move { b.handle(post_json(&init_msg(4, "d"), None)).await });
+    until_queued(&t.b, 3).await;
+    gone.abort();
+    assert!(gone.await.is_err_and(|e| e.is_cancelled()));
+    (t, own["id"].clone(), early, sid, held)
+}
+
+#[tokio::test]
+async fn clients_behind_the_bridges_rejected_initialize_go_on_with_their_own() {
+    let (mut t, own, mut early, sid, held) = clients_behind_the_bridges_initialize().await;
+    reject_unclearly(&mut t, &own).await;
+    let fwd = t.read().await;
+    assert_eq!(fwd["params"], init_msg(0, "c")["params"]);
+    t.write(format!("{}\n", init_ok(fwd["id"].clone())).as_bytes())
+        .await;
+    assert_eq!(next(early.body_mut()).await.unwrap(), init_ok(json!(3)));
+    assert!(t.b.state().sessions.contains_key(&sid));
+    let held = held.await.unwrap();
+    assert!(held.headers().contains_key(SESSION_HEADER));
+    assert_eq!(json_body(held).await, init_ok(json!(4)));
+    assert!(is_settled_legacy(&t.b));
+    assert!(nothing_more(&mut t).await);
+}
+
+#[tokio::test]
+async fn the_probe_follows_when_the_child_rejects_the_clients_initialize_too() {
+    let (mut t, own, mut early, sid, held) = clients_behind_the_bridges_initialize().await;
+    reject_unclearly(&mut t, &own).await;
+    let fwd = t.read().await;
+    reject_unclearly(&mut t, &fwd["id"]).await;
+    assert_eq!(
+        next(early.body_mut()).await.unwrap(),
+        init_bad_params(json!(3))
+    );
+    assert!(!t.b.state().sessions.contains_key(&sid));
+    let w = wire(held.await.unwrap()).await;
+    assert_eq!(w.body, init_bad_params(json!(4)));
+    assert_eq!(t.read().await["method"], "server/discover");
+}
+
+#[tokio::test]
+async fn a_rejection_naming_a_2025_version_is_v1_and_a_clients_initialize_still_succeeds() {
+    let reply = |id: &Value| {
+        let error = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,
+            "message":"Unsupported protocol version",
+            "data":{"supported":["2025-06-18","2026-07-28"]}}});
+        format!("{error}\n").into_bytes()
+    };
+    for joined in [false, true] {
+        let mut t = Scripted::raw(patient());
+        let b = t.b.clone();
+        let call = tokio::spawn(async move { b.handle(post(&named_call(), None)).await });
+        let own = t.read_own_initialize().await;
+        if !joined {
+            t.write(&reply(&own["id"])).await;
+            t.settled().await;
+        }
+        let b = t.b.clone();
+        let task = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "a"), None)).await });
+        if joined {
+            until_queued(&t.b, 1).await;
+            t.write(&reply(&own["id"])).await;
+        }
+        let fwd = t.read().await;
+        assert_eq!(fwd["params"], init_msg(0, "a")["params"]);
+        let w = wire(call.await.unwrap()).await;
+        expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(1));
+        t.write(format!("{}\n", init_ok(fwd["id"].clone())).as_bytes())
+            .await;
+        let resp = task.await.unwrap();
+        assert!(resp.headers().contains_key(SESSION_HEADER));
+        assert_eq!(json_body(resp).await, init_ok(json!(2)));
+        assert!(nothing_more(&mut t).await);
+        assert_eq!(versions(&t.events), [McpVersion::V1]);
+    }
+}
+
+#[tokio::test]
+async fn a_child_that_exits_on_an_unknown_method_serves_v1_whichever_client_comes_first() {
+    for modern_first in [false, true] {
+        let mut t = Scripted::raw(patient());
+        let b = t.b.clone();
+        tokio::spawn(async move {
+            loop {
+                let msg = t.read().await;
+                match msg["method"].as_str().unwrap() {
+                    "initialize" => {
+                        t.write(format!("{}\n", init_ok(msg["id"].clone())).as_bytes())
+                            .await;
+                    }
+                    "notifications/initialized" => {}
+                    "tools/call" => {
+                        let reply = json!({"jsonrpc":"2.0","id":msg["id"],"result":{"content":[]}});
+                        t.write(format!("{reply}\n").as_bytes()).await;
+                    }
+                    _ => return,
+                }
+            }
+        });
+        if modern_first {
+            refused(&b, 1).await;
+        }
+        let resp = b.handle(post(&init_msg(2, "a"), None)).await;
+        let sid = resp.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
+        last(resp).await;
+        refused(&b, 3).await;
+        let r = last(b.handle(post(&tool(4, "x", json!({})), Some(&sid))).await).await;
+        assert_eq!(r["id"], 4);
+        assert!(!b.is_closed());
+    }
+}
+
+#[tokio::test]
+async fn a_client_joins_the_bridges_initialize_to_a_child_that_did_not_answer_in_time() {
+    let mut t = Scripted::raw(short_probe());
+    refused(&t.b, 1).await;
+    assert_eq!(t.b.state().probe, Probe::Silent);
+    let own = t.read_own_initialize().await;
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "a"), None)).await });
+    until_queued(&t.b, 1).await;
+    assert!(nothing_more(&mut t).await, "no second initialize");
+    t.write(format!("{}\n", init_ok(own["id"].clone())).as_bytes())
+        .await;
+    let resp = task.await.unwrap();
+    assert!(resp.headers().contains_key(SESSION_HEADER));
+    assert_eq!(json_body(resp).await["id"], 2);
+    assert!(is_settled_legacy(&t.b));
+    assert_eq!(versions(&t.events), [McpVersion::V1]);
+    assert_eq!(
+        server_notes(&t.events),
+        [
+            "No answer from the server within 0.4 s; serving it as MCP v1 until it answers.",
+            "The server speaks MCP v1 (protocol 2025-11-25 and earlier).",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_late_unclear_answer_to_the_bridges_initialize_is_followed_by_the_probe() {
+    let mut t = Scripted::raw(short_probe());
+    refused(&t.b, 1).await;
+    t.answer_probe(V2).await;
+    until_modern(&t.b).await;
+    assert_eq!(versions(&t.events), [McpVersion::V1, McpVersion::V2]);
+}
+
+/// A client's `initialize` (id 1) the child has read, and a 2026 `tools/call`
+/// (id 2, from "cursor") waiting for its answer.
+async fn a_2026_request_behind_an_initialize() -> (
+    Scripted,
+    Value,
+    tokio::task::JoinHandle<Response<Body>>,
+    tokio::task::JoinHandle<Response<Body>>,
+) {
+    let mut t = Scripted::raw(patient());
+    let b = t.b.clone();
+    let init = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    assert_eq!(fwd["params"]["clientInfo"]["name"], "a");
+    let b = t.b.clone();
+    let mut msg = modern_call(2, "b");
+    msg["params"]["_meta"][META_INFO] = json!({"name":"cursor","version":"1"});
+    let call = tokio::spawn(async move { b.handle(post(&msg, None)).await });
+    until_waiting_for_the_verdict(&t.b, 1).await;
+    assert!(nothing_more(&mut t).await, "no second initialize");
+    (t, fwd["id"].clone(), init, call)
+}
+
+#[tokio::test]
+async fn a_2026_request_behind_a_clients_initialize_is_refused_when_it_succeeds() {
+    let (mut t, id, init, call) = a_2026_request_behind_an_initialize().await;
+    t.write(format!("{}\n", init_ok(id)).as_bytes()).await;
+    assert_eq!(init.await.unwrap().status(), StatusCode::OK);
+    let w = wire(call.await.unwrap()).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
+    assert!(nothing_more(&mut t).await);
+}
+
+#[tokio::test]
+async fn a_2026_request_behind_a_clients_initialize_is_forwarded_when_only_2026_is_named() {
+    let (mut t, id, init, call) = a_2026_request_behind_an_initialize().await;
+    t.write(format!("{}\n", init_unsupported(id)).as_bytes())
+        .await;
+    let w = wire(init.await.unwrap()).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, init_unsupported(1));
+    answer_echo(&mut t).await;
+    assert_eq!(text(&last(call.await.unwrap()).await), "b");
+    assert_eq!(versions(&t.events), [McpVersion::V2]);
+}
+
+#[tokio::test]
+async fn a_2026_request_behind_a_clients_initialize_has_the_bridge_ask_when_the_rejection_is_unclear()
+ {
+    let (mut t, id, init, call) = a_2026_request_behind_an_initialize().await;
+    t.write(format!("{}\n", init_bad_params(id)).as_bytes())
+        .await;
+    let w = wire(init.await.unwrap()).await;
+    expect(
+        &w,
+        StatusCode::BAD_REQUEST,
+        JSON_TYPE,
+        init_bad_params(json!(1)),
+    );
+    let own = t.read_own_initialize().await;
+    assert_eq!(own["params"]["clientInfo"]["name"], "cursor");
+    t.write(format!("{}\n", init_ok(own["id"].clone())).as_bytes())
+        .await;
+    let w = wire(call.await.unwrap()).await;
+    expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(2));
+}
+
+#[tokio::test]
+async fn an_unclear_rejection_of_a_clients_initialize_leaves_the_version_undecided() {
+    let mut t = Scripted::raw(patient());
+    for id in [1, 2] {
+        let b = t.b.clone();
+        let task = tokio::spawn(async move { b.handle(post(&init_msg(id, "a"), None)).await });
+        let fwd = t.read().await;
+        assert_eq!(fwd["method"], "initialize");
+        t.write(format!("{}\n", init_bad_params(fwd["id"].clone())).as_bytes())
+            .await;
+        let w = wire(task.await.unwrap()).await;
+        expect(
+            &w,
+            StatusCode::BAD_REQUEST,
+            JSON_TYPE,
+            init_bad_params(json!(id)),
+        );
+        assert_eq!(t.b.state().probe, Probe::Undecided);
+    }
+    assert!(t.events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_2026_request_has_the_bridge_ask_when_the_initialize_before_it_never_got_out() {
+    let mut t = Scripted::raw_with_pipe(
+        BridgeConfig {
+            stdin_queue: 1,
+            ..patient()
+        },
+        32,
+    );
+    fill_stdin(&t).await;
+    let b = t.b.clone();
+    let init = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let b = t.b.clone();
+    let _call = tokio::spawn(async move { b.handle(post(&modern_call(2, "b"), None)).await });
+    until_waiting_for_the_verdict(&t.b, 1).await;
+    init.abort();
+    for n in ["one", "two"] {
+        assert_eq!(t.read().await["params"]["n"], n);
+    }
+    let own = t.read_own_initialize().await;
+    assert_eq!(own["params"]["clientInfo"], bridge_info());
+}
+
+#[tokio::test]
+async fn the_bridges_initialize_outlives_the_client_it_was_sent_for() {
+    let mut t = Scripted::raw(patient());
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
+    let own = t.read_own_initialize().await;
+    task.abort();
+    assert!(task.await.is_err_and(|e| e.is_cancelled()));
+    t.write(format!("{}\n", init_ok(own["id"].clone())).as_bytes())
+        .await;
+    t.settled().await;
+    assert!(is_settled_legacy(&t.b));
+    let w = wire(t.b.handle(post_json(&init_msg(2, "a"), None)).await).await;
+    expect(&w, StatusCode::OK, JSON_TYPE, init_ok(json!(2)));
+    assert!(nothing_more(&mut t).await);
+}
+
+fn init_as_v2(id: Value) -> Value {
+    let mut reply = init_ok(id);
+    reply["result"]["protocolVersion"] = json!("2026-07-28");
+    reply
+}
+
+#[tokio::test]
+async fn a_child_that_takes_a_clients_initialize_as_mcp_v2_gives_nobody_a_session() {
+    let mut t = Scripted::raw(quick());
+    let b = t.b.clone();
+    let first = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
+    let fwd = t.read().await;
+    assert_eq!(fwd["method"], "initialize");
+    let b = t.b.clone();
+    let queued = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "b"), None)).await });
+    // No reply within `init_hold`: this one's head goes out with a session.
+    let mut provisional = t.b.handle(post(&init_msg(3, "c"), None)).await;
+    let sid = provisional.headers()[SESSION_HEADER]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    until_queued(&t.b, 2).await;
+
+    t.write(format!("{}\n", init_as_v2(fwd["id"].clone())).as_bytes())
+        .await;
+    for (id, task) in [(1, first), (2, queued)] {
+        let resp = task.await.unwrap();
+        assert!(!resp.headers().contains_key(SESSION_HEADER));
+        let w = wire(resp).await;
+        expect(
+            &w,
+            StatusCode::BAD_REQUEST,
+            JSON_TYPE,
+            refused_initialize(id),
+        );
+    }
+    assert_eq!(
+        next(provisional.body_mut()).await.unwrap(),
+        refused_initialize(3)
+    );
+    assert!(next(provisional.body_mut()).await.is_none());
+    assert!(!t.b.state().sessions.contains_key(&sid));
+    assert!(t.b.state().sessions.is_empty());
+    assert!(matches!(t.b.state().init, Init::None));
+    assert_eq!(versions(&t.events), [McpVersion::V2]);
+    assert_eq!(client_notes(&t.events).len(), 3);
+
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post(&modern_call(4, "y"), None)).await });
+    answer_echo(&mut t).await;
+    assert_eq!(text(&last(task.await.unwrap()).await), "y");
+}
+
+#[tokio::test]
+async fn a_child_that_takes_the_bridges_initialize_as_mcp_v2_gets_the_2026_request() {
+    let mut t = Scripted::raw(patient());
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post(&modern_call(1, "x"), None)).await });
+    let own = t.read_own_initialize().await;
+    t.write(format!("{}\n", init_as_v2(own["id"].clone())).as_bytes())
+        .await;
+    answer_echo(&mut t).await;
+    assert_eq!(text(&last(task.await.unwrap()).await), "x");
+    assert_eq!(versions(&t.events), [McpVersion::V2]);
+}
+
+#[tokio::test]
+async fn a_client_whose_2026_requests_are_refused_is_noted_once_per_name() {
+    let named = |id: u64, name: &str| {
+        let mut msg = modern_call(id, "x");
+        msg["params"]["_meta"][META_INFO] = json!({"name":name,"version":"1"});
+        msg
+    };
+    let note = "sent an MCP v2 request and was refused: this server is served as MCP v1 (protocol 2025-11-25 and earlier).";
+    let hint = " If the client cannot connect with v1 and the server supports v2, set its MCP version to v2 in Settings.";
+    for (choice, hint) in [(VersionChoice::Automatic, hint), (VersionChoice::V1, "")] {
+        let (b, events) = fake_set_to(FakeEra::Legacy, choice);
+        for msg in [
+            named(1, "Claude"),
+            named(2, "Claude"),
+            named(3, "cursor"),
+            modern_call(4, "x"),
+            modern_call(5, "x"),
+        ] {
+            post_wire(&b, &msg).await;
+        }
+        assert_eq!(
+            client_notes(&events),
+            [
+                format!("The client \"Claude\" {note}{hint}"),
+                format!("The client \"cursor\" {note}{hint}"),
+                format!("A client {note}{hint}"),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_initialize_waits_for_the_probes_answer_and_is_forwarded_to_a_v1_child() {
+    let mut t = Scripted::raw(patient());
+    t.ask();
     let probe = t.read_probe().await;
+    let b = t.b.clone();
+    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
     assert!(nothing_more(&mut t).await, "the initialize is held back");
     assert!(!task.is_finished());
     t.write(&discover_error(&probe["id"], -32601)).await;
@@ -4818,9 +5297,10 @@ async fn an_initialize_waits_for_the_verdict_and_is_forwarded_to_a_v1_child() {
 #[tokio::test]
 async fn an_initialize_waiting_for_a_v2_verdict_is_refused_and_never_written() {
     let mut t = Scripted::raw(patient());
+    t.ask();
+    let probe = t.read_probe().await;
     let b = t.b.clone();
     let task = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
-    let probe = t.read_probe().await;
     assert!(nothing_more(&mut t).await, "the initialize is held back");
     t.write(&discover_result(&probe["id"], V2)).await;
     let w = wire(task.await.unwrap()).await;
@@ -4844,19 +5324,11 @@ async fn an_initialize_and_a_2026_request_waiting() -> (
 ) {
     let mut t = Scripted::raw(patient());
     let b = t.b.clone();
-    let init = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
-    let b = t.b.clone();
     let call = tokio::spawn(async move { b.handle(post(&modern_call(2, "b"), None)).await });
     let probe = t.read_probe().await;
-    let mut waiting = false;
-    for _ in 0..500 {
-        if t.b.shared.probe_tx.receiver_count() >= 2 {
-            waiting = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(waiting, "both handlers wait for the verdict");
+    let b = t.b.clone();
+    let init = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
+    until_waiting_for_the_verdict(&t.b, 2).await;
     assert!(nothing_more(&mut t).await, "both are held back");
     (t, probe, init, call)
 }
@@ -4921,8 +5393,9 @@ async fn an_initialize_to_a_silent_child_is_forwarded_when_the_probe_times_out()
     let mut t = Scripted::raw(quick());
     let b = t.b.clone();
     let started = Instant::now();
-    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
+    t.ask();
     t.read_probe().await;
+    let task = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
     let fwd = t.read().await;
     assert_eq!(fwd["method"], "initialize");
     assert!(started.elapsed() >= Duration::from_millis(400));
@@ -4931,22 +5404,22 @@ async fn an_initialize_to_a_silent_child_is_forwarded_when_the_probe_times_out()
     let resp = task.await.unwrap();
     assert!(resp.headers().contains_key(SESSION_HEADER));
     assert_eq!(json_body(resp).await["id"], 1);
-    // The success settles the silent child as v1, and a late probe answer
-    // can only be noted.
+    // The success settles the silent child as v1.
     assert!(is_settled_legacy(&t.b));
 }
 
-/// A child that never answered the probe, once the probe's deadline, counted
-/// from the bridge's start, has passed on the paused clock. The timeout is
+/// A child that never answered the probe, once the deadline, counted from
+/// the probe, has passed on the paused clock. The timeout is
 /// the generous 30 s: a request that waited a deadline of its own would take
 /// another 30 s of that clock, well past the bounds the callers assert.
 async fn past_a_silent_deadline() -> Scripted {
     let cfg = patient();
     let deadline = cfg.probe_timeout;
     let mut t = Scripted::raw(cfg);
+    t.ask();
     t.read_probe().await;
     tokio::time::sleep(deadline + Duration::from_millis(1)).await;
-    assert_eq!(t.b.state().probe, Probe::Silent { held: None });
+    assert_eq!(t.b.state().probe, Probe::Silent);
     t
 }
 
@@ -4983,17 +5456,13 @@ async fn a_slow_child_that_rejects_the_forwarded_initialize_with_2026_versions_b
         ..FakeConfig::default()
     });
     let b = Bridge::new(rd, wr, quick(), recorder().0);
-    // Forwarded at the deadline, rejected by the child once it boots: its own
-    // error comes back as it is.
+    // Rejected by the child once it boots: its own error comes back as it is.
     let w = wire(b.handle(post_json(&init_msg(1, "a"), None)).await).await;
     assert_eq!(w.status, StatusCode::BAD_REQUEST, "{w:?}");
     assert_eq!(w.body["error"]["data"]["supported"], json!(["2026-07-28"]));
     assert!(matches!(
         b.state().probe,
-        Probe::Settled {
-            verdict: Verdict::Modern { .. },
-            ..
-        }
+        Probe::Settled(Verdict::Modern { .. })
     ));
     // From now on the bridge refuses 2025 clients itself and serves 2026.
     let w = post_wire(&b, &init_msg(2, "a")).await;
@@ -5008,7 +5477,7 @@ async fn a_slow_child_that_rejects_the_forwarded_initialize_with_2026_versions_b
 }
 
 #[tokio::test]
-async fn get_delete_and_2025_posts_do_not_wait_for_the_probe() {
+async fn get_delete_and_2025_posts_do_not_wait_for_a_verdict() {
     let t = Scripted::raw(patient());
     let soon = Duration::from_secs(2);
     let call = tool(1, "echo", json!({}));
@@ -5038,16 +5507,17 @@ async fn get_delete_and_2025_posts_do_not_wait_for_the_probe() {
     let r = t.b.handle(req(Method::PUT, None, None, BOTH)).await;
     assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(r.headers()[header::ALLOW], "GET, POST, DELETE");
-    assert_eq!(t.b.state().probe, Probe::Asking);
+    assert_eq!(t.b.state().probe, Probe::Undecided);
 }
 
 #[tokio::test]
 async fn a_closing_bridge_answers_an_initialize_waiting_for_the_verdict_with_503() {
     let mut t = Scripted::raw(patient());
+    t.ask();
+    t.read_probe().await;
     let b = t.b.clone();
     let task = tokio::spawn(async move { b.handle(post_json(&init_msg(1, "a"), None)).await });
-    t.read_probe().await;
-    until_waiting_for_the_verdict(&t.b).await;
+    until_waiting_for_the_verdict(&t.b, 2).await;
     t.b.close();
     assert_eq!(
         task.await.unwrap().status(),
@@ -5055,15 +5525,15 @@ async fn a_closing_bridge_answers_an_initialize_waiting_for_the_verdict_with_503
     );
 }
 
-/// Returns once a handler waits for the probe's verdict.
-async fn until_waiting_for_the_verdict(b: &Bridge) {
+/// Returns once `n` handlers wait for the verdict.
+async fn until_waiting_for_the_verdict(b: &Bridge, n: usize) {
     for _ in 0..500 {
-        if b.shared.probe_tx.receiver_count() > 0 {
+        if b.shared.wake.receiver_count() == n {
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    panic!("nothing waits for the verdict");
+    panic!("{n} handlers never waited for the verdict");
 }
 
 #[tokio::test]
@@ -5071,24 +5541,24 @@ async fn a_failed_write_to_stdin_closes_the_bridge_with_no_verdict() {
     // The child's stdout stays open: only the write can end the bridge.
     let (ours, _child_end) = tokio::io::duplex(1 << 20);
     let (rd, _unused) = tokio::io::split(ours);
-    // The probe does not fit this pipe, so its write waits until the child
-    // reads it or goes away.
+    // The bridge's `initialize` does not fit this pipe, so its write waits
+    // until the child reads it or goes away.
     let (stdin, child_stdin) = tokio::io::duplex(16);
     let (_unread, wr) = tokio::io::split(stdin);
     let b = Bridge::new(rd, wr, patient(), recorder().0);
     let bridge = b.clone();
     let waiting =
-        tokio::spawn(async move { bridge.handle(post_json(&init_msg(1, "a"), None)).await });
-    until_waiting_for_the_verdict(&b).await;
+        tokio::spawn(async move { bridge.handle(post_json(&modern_call(1, "x"), None)).await });
+    until_waiting_for_the_verdict(&b, 1).await;
     drop(child_stdin);
     tokio::time::timeout(Duration::from_secs(5), b.closed())
         .await
-        .expect("the bridge closes when the probe cannot be written");
+        .expect("the bridge closes when its initialize cannot be written");
     assert_eq!(
         waiting.await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(b.state().probe, Probe::Asking);
+    assert_eq!(b.state().probe, Probe::Initializing);
     let r = b.handle(post_json(&init_msg(2, "a"), None)).await;
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
@@ -5120,10 +5590,9 @@ async fn the_notes_about_one_client_name_for_the_two_kinds_of_refusal_do_not_col
     );
     let b = t.b.clone();
     let task = tokio::spawn(async move { b.handle(post_json(&init_msg(2, "x"), None)).await });
-    t.read_probe().await;
-    let fwd = t.read().await;
-    assert_eq!(fwd["method"], "initialize");
-    t.write(format!("{}\n", init_refused(fwd["id"].clone())).as_bytes())
+    until_queued(&t.b, 1).await;
+    let own = t.read_own_initialize().await;
+    t.write(format!("{}\n", init_refused(own["id"].clone())).as_bytes())
         .await;
     let w = wire(task.await.unwrap()).await;
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, init_refused(2));
@@ -5138,12 +5607,12 @@ async fn the_notes_about_one_client_name_for_the_two_kinds_of_refusal_do_not_col
         client_notes(&t.events),
         [
             r#"The client "x" sent an initialize request with the 2026-07-28 request metadata; it was refused and not forwarded."#,
-            r#"The client "x" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28). If the server also supports v1, set its MCP version to v1 in Settings."#,
+            r#"The client "x" uses MCP v1 and was refused: this server speaks MCP v2 (protocol 2026-07-28)."#,
         ]
     );
 }
 
-// The MCP version setting: the verdict from the start, no probe.
+// The MCP version setting: the verdict from the start, nothing asked.
 
 fn set_to(choice: VersionChoice) -> BridgeConfig {
     BridgeConfig {
@@ -5179,7 +5648,7 @@ async fn set_to_v1_the_childs_first_line_is_the_initialize_and_2026_requests_fal
     assert_eq!(w.status, StatusCode::OK, "{w:?}");
     assert_eq!(w.body["result"]["serverInfo"]["name"], "dual");
     assert_eq!(versions(&t.events), [McpVersion::V1]);
-    assert!(notes(&t.events).is_empty(), "{:?}", notes(&t.events));
+    assert!(server_notes(&t.events).is_empty());
 }
 
 #[tokio::test]
@@ -5201,7 +5670,7 @@ async fn set_to_v1_a_2026_only_child_is_reported_once_and_its_rejections_pass_un
     expect(&w, StatusCode::BAD_REQUEST, JSON_TYPE, refused_legacy(3));
     assert_eq!(versions(&events), [McpVersion::V1, McpVersion::NotV1]);
     assert_eq!(
-        notes(&events),
+        server_notes(&events),
         [
             "This server is set to MCP v1, but it does not speak it: it accepts only MCP v2 (protocol 2026-07-28). Set its MCP version to Automatic in Settings."
         ]

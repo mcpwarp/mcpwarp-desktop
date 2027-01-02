@@ -1,27 +1,28 @@
-// node stdin-tap.mjs LOGFILE [--hold-until METHOD] -- CMD ARGS...
+// node stdin-tap.mjs LOGFILE [--hold-ms MS] -- CMD ARGS...
 // Runs CMD with this process's stdin copied to it, and every line of that
-// stdin appended to LOGFILE as it arrives. With --hold-until, CMD gets
-// nothing until a line is a JSON-RPC message with that method, then
-// everything held, in order, and the rest as it comes.
+// stdin appended to LOGFILE as it arrives. With --hold-ms, CMD gets
+// nothing until MS after the first data, then everything held, in order, and
+// the rest as it comes.
 import { spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 
 const argv = process.argv.slice(2);
 const sep = argv.indexOf('--');
-const [log, flag, until] = argv.slice(0, sep);
+const [log, flag, ms] = argv.slice(0, sep);
 const [cmd, ...args] = argv.slice(sep + 1);
 const out = createWriteStream(log, { flags: 'a' });
 const child = spawn(cmd, args, { stdio: ['pipe', 'inherit', 'inherit'] });
 // null stands for stdin's end.
 const deliver = d => (d === null ? child.stdin.end() : child.stdin.write(d));
-let held = flag === '--hold-until' ? [] : null;
-const pass = d => (held ? held.push(d) : deliver(d));
-const method = l => {
-    try {
-        return JSON.parse(l)?.method;
-    } catch {
-        return undefined;
-    }
+let held = flag === '--hold-ms' ? [] : null;
+const release = () => {
+    held.forEach(deliver);
+    held = null;
+};
+const pass = d => {
+    if (!held) return deliver(d);
+    if (held.length === 0) setTimeout(release, Number(ms));
+    held.push(d);
 };
 let pending = '';
 process.stdin.on('data', d => {
@@ -30,10 +31,6 @@ process.stdin.on('data', d => {
     pending = lines.pop();
     for (const l of lines) out.write(`${l}\n`);
     pass(d);
-    if (held && lines.some(l => method(l) === until)) {
-        held.forEach(deliver);
-        held = null;
-    }
 });
 process.stdin.on('end', () => pass(null));
 child.stdin.on('error', () => {});
