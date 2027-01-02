@@ -7,9 +7,10 @@
   let {
     rows = $bindable([]),
     disabled = false,
+    label = "Settings",
     hint,
     kept = [],
-  }: { rows?: EnvRow[]; disabled?: boolean; hint: string; kept?: string[] } = $props();
+  }: { rows?: EnvRow[]; disabled?: boolean; label?: string; hint: string; kept?: string[] } = $props();
 
   const uid = $props.id();
   let shown = $state<boolean[]>([]);
@@ -27,7 +28,7 @@
 </script>
 
 <div class="field">
-  <span class="label" id="{uid}-label">Settings</span>
+  <span class="label" id="{uid}-label">{label}</span>
   {#each rows as row, i (i)}
     <div class="env" role="group" aria-labelledby="{uid}-label">
       <input

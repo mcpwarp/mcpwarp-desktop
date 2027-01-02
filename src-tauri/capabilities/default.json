@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window. Clipboard and opening links go through the app's own commands (copy_to_clipboard, open_url), so their plugins need no JS permissions.",
+  "description": "Capability for the main window. Clipboard, opening links and the file picker go through the app's own commands (copy_to_clipboard, open_url, program_pick), so their plugins need no JS permissions.",
   "windows": ["main"],
   "permissions": [
     "core:default",

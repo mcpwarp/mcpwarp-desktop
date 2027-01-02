@@ -60,7 +60,9 @@ impl ParseError {
         let message = match kind {
             ParseErrorKind::Empty => "Paste a package name or the setup from its instructions.",
             ParseErrorKind::Docker => "Docker servers aren't supported yet.",
-            ParseErrorKind::Command => "That's a command, not a package.",
+            ParseErrorKind::Command => {
+                "That's a command, not a package. Use “Program on this computer” instead."
+            }
             ParseErrorKind::Github => {
                 "That looks like a GitHub repository. Paste the setup command from its README, or the package name from npm or PyPI."
             }

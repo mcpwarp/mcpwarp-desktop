@@ -1,7 +1,7 @@
 <script lang="ts">
   // "How it talks to mcpwarp", for More options only (docs/PHASE3.md §10):
   // Direct (stdio) or Web server (HTTP), and for a web server an optional
-  // port and path. Shared by the package form, the custom command form and
+  // port and path. Shared by the package form, the program form and
   // a server's Settings sheet.
   import { pathProblem, portProblem, type TransportFields } from "$lib/transport";
 

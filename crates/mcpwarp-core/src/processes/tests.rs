@@ -1073,6 +1073,96 @@ async fn bare_tool_names_run_the_bundled_runtimes() {
     pm.shutdown().await;
 }
 
+async fn launched(pm: &ProcessManager, l: &FakeLauncher, name: &str, s: RunSpec) -> LaunchSpec {
+    let before = l.launches();
+    pm.ensure(name, s).await.unwrap();
+    assert!(until(Duration::from_secs(5), || l.launches() == before + 1).await);
+    l.specs.lock().unwrap().last().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_custom_commands_home_folder_is_filled_in_but_never_in_env_values() {
+    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = manager(l.clone(), dir.path(), RestartPolicy::default());
+    pm.secrets()
+        .save_env("own", &BTreeMap::from([("DIR".into(), "~/keep".into())]))
+        .unwrap();
+    let mut s = spec("srv");
+    s.args = vec!["~".into(), "~/a b".into(), "--dir=~/x".into()];
+    s.env_keys = vec!["DIR".into()];
+    s.cwd = Some("~".into());
+    let got = launched(&pm, &l, "own", s).await;
+    let in_home = Path::new(&home).join("a b").to_string_lossy().into_owned();
+    assert_eq!(got.args, [home.clone(), in_home, "--dir=~/x".into()]);
+    assert_eq!(got.cwd, Some(home.into()));
+    assert_eq!(got.env.last(), Some(&("DIR".into(), "~/keep".into())));
+    pm.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_custom_command_with_nothing_to_fill_in_runs_as_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = manager(l.clone(), dir.path(), RestartPolicy::default());
+    let exe = std::env::current_exe().unwrap();
+    for command in [&exe.to_string_lossy(), "deno", "python"] {
+        let mut s = spec(command);
+        s.args = vec!["a b".into(), "".into(), "$HOME".into(), "x~".into()];
+        s.cwd = Some(dir.path().into());
+        let want = pm.inner.assemble(
+            None,
+            command,
+            &s.args,
+            std::iter::empty(),
+            dir.path().into(),
+        );
+        assert!(launched(&pm, &l, "own", s).await == want, "{command}");
+    }
+    pm.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_missing_program_or_folder_gives_up_without_a_launch() {
+    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap();
+    let gone = Path::new(&home).join("mcpwarp-no-such-thing");
+    let dir = tempfile::tempdir().unwrap();
+    let l = FakeLauncher::new(Act::Forever);
+    let pm = manager(l.clone(), dir.path(), RestartPolicy::default());
+    let program = spec("~/mcpwarp-no-such-thing");
+    let mut folder = spec("srv");
+    folder.cwd = Some("~/mcpwarp-no-such-thing".into());
+    for (name, s, want) in [
+        (
+            "program",
+            program,
+            format!(
+                "Couldn't find the program “{}” on this computer.",
+                gone.display()
+            ),
+        ),
+        (
+            "folder",
+            folder,
+            format!("Couldn't find the folder “{}”.", gone.display()),
+        ),
+    ] {
+        pm.ensure(name, s).await.unwrap();
+        assert!(
+            until(Duration::from_secs(5), || matches!(
+                state(&pm, name),
+                Some(ProcessState::Crashed { gave_up: true, message, .. }) if message == want
+            ))
+            .await,
+            "{:?}",
+            state(&pm, name)
+        );
+    }
+    assert_eq!(l.launches(), 0);
+    pm.shutdown().await;
+}
+
 /// Counts reads, to show when the keychain is left alone.
 #[derive(Default)]
 struct CountingSecrets {

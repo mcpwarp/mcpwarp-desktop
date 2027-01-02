@@ -76,11 +76,11 @@ fn inside(dir: &Path, rel: &str) -> Option<PathBuf> {
         .then(|| dir.join(rel))
 }
 
-fn is_file(p: &Path) -> bool {
+pub(super) fn is_file(p: &Path) -> bool {
     p.metadata().is_ok_and(|m| m.is_file())
 }
 
-fn executable(p: &Path) -> bool {
+pub(super) fn executable(p: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -171,18 +171,7 @@ impl Runtimes {
     fn resolve_for(&self, command: &str, args: &[String], os: Os) -> (String, Vec<String>) {
         let with = |prefix: Vec<String>| prefix.into_iter().chain(args.iter().cloned()).collect();
         let lossy = |p: &Path| p.to_string_lossy().into_owned();
-        let name = if os == Os::Windows {
-            let lower = command.to_ascii_lowercase();
-            let bare = lower
-                .strip_suffix(".exe")
-                .or_else(|| lower.strip_suffix(".cmd"))
-                .unwrap_or(&lower)
-                .to_owned();
-            std::borrow::Cow::Owned(bare)
-        } else {
-            std::borrow::Cow::Borrowed(command)
-        };
-        match (name.as_ref(), &self.node, &self.uv) {
+        match (tool_name(command, os).as_str(), &self.node, &self.uv) {
             ("node", Some(n), _) => (lossy(&n.exe), args.to_vec()),
             ("npm", Some(n), _) => (lossy(&n.exe), with(vec![lossy(&n.npm_cli)])),
             ("npx", Some(n), _) => (lossy(&n.exe), with(vec![lossy(&n.npx_cli)])),
@@ -195,18 +184,35 @@ impl Runtimes {
             _ => (command.to_owned(), args.to_vec()),
         }
     }
+
+    /// The bundled tool `command` runs, by its plain name.
+    pub(super) fn built_in(&self, command: &str, os: Os) -> Option<String> {
+        (self.resolve_for(command, &[], os).0 != command).then(|| tool_name(command, os))
+    }
+}
+
+fn tool_name(command: &str, os: Os) -> String {
+    if os != Os::Windows {
+        return command.to_owned();
+    }
+    let lower = command.to_ascii_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .unwrap_or(&lower)
+        .to_owned()
 }
 
 /// The OS a child environment is built for (a parameter so tests cover all three).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Os {
+pub(super) enum Os {
     Mac,
     Linux,
     Windows,
 }
 
 impl Os {
-    const HOST: Os = if cfg!(windows) {
+    pub(super) const HOST: Os = if cfg!(windows) {
         Os::Windows
     } else if cfg!(target_os = "macos") {
         Os::Mac
@@ -244,7 +250,7 @@ const INHERITED_LINUX: &[&str] = &[
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
 ];
-const INHERITED_WINDOWS: &[&str] = &[
+pub(super) const INHERITED_WINDOWS: &[&str] = &[
     "SystemRoot",
     "SystemDrive",
     "windir",
@@ -351,6 +357,13 @@ fn child_path(
     let mut seen = std::collections::HashSet::new();
     parts.retain(|p| seen.insert(p.clone()));
     parts.join(if windows { ";" } else { ":" })
+}
+
+/// This process's environment, without what isn't Unicode.
+pub fn parent_env() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
 }
 
 /// The whole environment of a child: an allow-list from `parent`, `PATH`,

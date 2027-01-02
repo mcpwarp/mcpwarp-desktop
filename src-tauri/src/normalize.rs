@@ -1,4 +1,4 @@
-//! Turns what a user types for "Running on my computer" into a local MCP URL.
+//! Turns what a user types for "Already running" into a local MCP URL.
 //! Mirrors `src/lib/normalize.ts`; the UI normalises first, this keeps the
 //! commands safe for any caller.
 

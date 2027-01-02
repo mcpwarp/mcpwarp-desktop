@@ -52,7 +52,7 @@ class AppStore {
     tray_only_supported: false,
     platform: "macos",
   });
-  features = $state<Features>({ dev_custom_command: false, runtimes: false });
+  features = $state<Features>({ runtimes: false });
   update = $state<UpdateView>({ enabled: true, available: null });
   /** The client last picked in the Connect popover; this session only. */
   connectClient = $state<ConnectClient>("claude");

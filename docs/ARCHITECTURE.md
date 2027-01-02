@@ -203,9 +203,8 @@ Config persists as JSON in the Tauri app-config dir
 (`~/Library/Application Support/io.mcpwarp.desktop/config.json` on macOS),
 atomic write. Secrets never go there. Fields: `version` (written as 2;
 missing = 1; a newer version is refused, not overwritten), `servers`,
-`endpoints`, and three switches, all `false` when missing (older configs):
-`traffic_stopped` (the kill switch, below), `keep_awake` and
-`dev_custom_command` (shows the developer-only "Custom command" card).
+`endpoints`, and two switches, both `false` when missing (older configs):
+`traffic_stopped` (the kill switch, below) and `keep_awake`.
 `skip_update_check` is `false` when missing too, so the update check is on.
 
 ### Stop all traffic (kill switch)
@@ -281,7 +280,10 @@ Settings sheet's Save: env values to the keychain, names to the config,
 `null` deletes one; `transport` sets direct or web server with optional
 port/path, PHASE3.md §10; `mcp_version` who decides a direct server's MCP
 version, PHASE3.md §0; anything changed restarts the child once),
-`features` (`{dev_custom_command, runtimes}`),
+`program_check(command, args, cwd)` (what a program would run as, to confirm
+before adding it) and `program_pick` (the system's file picker; both
+PHASE3.md §5),
+`features` (`{runtimes}`),
 `runtimes_status` (bundled Node.js/uv: `{node, uv}` each `{present, version, path}`, plus `debug_build`),
 `server_probe_http(url)` (POST `server/discover`, then `initialize` for a
 server that is not recognisably 2026-07-28, to see if it speaks MCP),
@@ -335,7 +337,7 @@ at any time.
 - First launch: one "Sign in" button. Device flow: show the code big, open
   browser, auto-advance when polling succeeds.
 - Empty state: "Add a server" with cards. This phase ships only
-  "Running on my computer" (URL or port; probe shows green/red before saving).
+  "Already running" (URL or port; probe shows green/red before saving).
 - Server row: name, status dot, public URL, Copy button, a "?" that opens
   client setup help, and inline buttons (Pause or Resume / Logs / Settings
   for servers that run here / Remove). Remove asks first with an

@@ -16,6 +16,7 @@
     backDisabled = false,
     centered = false,
     describedby,
+    scrimCloses = true,
   }: {
     title: string;
     onclose: () => void;
@@ -29,6 +30,8 @@
     centered?: boolean;
     /** Id of the text that explains the dialog. */
     describedby?: string;
+    /** Off where a stray click must not lose what was entered. */
+    scrimCloses?: boolean;
   } = $props();
 
   let panel: HTMLElement | undefined = $state();
@@ -44,7 +47,12 @@
   $effect(() => app.layer(() => onclose()));
 </script>
 
-<div class="scrim" transition:fade={{ duration: 140 }} onclick={onclose} role="presentation"></div>
+<div
+  class="scrim"
+  transition:fade={{ duration: 140 }}
+  onclick={scrimCloses ? onclose : undefined}
+  role="presentation"
+></div>
 <div
   class="sheet"
   class:centered

@@ -185,6 +185,36 @@ checklist below.
   and run it. A package server works in both; Quit leaves no `node`/`uv`.
   The same on an arm64 machine with `mcpwarp_<v>_arm64.deb` and
   `mcpwarp_<v>_aarch64.AppImage`.
+- **Program on this computer, macOS** (with Roblox Studio installed):
+  - Choose `RobloxStudio.app`: StudioMCP is filled in, the confirmation shows
+    its full path, and it goes Online. With a place open and "Enable Studio as
+    MCP server" on, an MCP v1 and an MCP v2 client each list its tools and call
+    `list_roblox_studios` through the public address.
+  - An app with no MCP server inside asks for the path. A path with a space
+    and one with an apostrophe work, chosen and typed.
+  - Paste a setup with one server and one with several. Values stay hidden
+    until Show; the key is in the keychain, not in `config.json`.
+  - `--api-key=<YOUR_KEY>`, a missing file, a folder and a script that isn't
+    executable are refused at Continue. `python` names the built-in Python.
+  - Double-clicking Continue, with a short and a long command, only opens the
+    confirmation (on Windows too).
+  - With a command of 30 arguments, "More below ↓" shows and "Run and add" is
+    off until the end is reached, by scrolling and by the button.
+  - Keyboard and VoiceOver: focus starts on Back, and the warning is read.
+    Pause, Remove and Quit leave no process.
+  - A program server added by the previous release still starts.
+- **Program on this computer, Windows** (the same with a user folder that has
+  a space):
+  - `cmd.exe /c %LOCALAPPDATA%\Roblox\mcp.bat` and
+    `cmd.exe /c "cd /d %LOCALAPPDATA%\Roblox && .\mcp.bat"`, typed and pasted;
+    `%LOCALAPPDATA%\Roblox\mcp.bat` typed alone; `mcp.bat` chosen (its folder
+    is filled in). Each makes one real tool call through the public address.
+  - A `.bat` in a folder with parentheses or `&` in its name works when
+    chosen. Through `cmd /c` it may not: cmd reads those characters itself.
+  - An `.exe` under `C:\Program Files` works; a `.py` and a `.txt` are
+    refused; a missing `.bat` says "Couldn't find", not "Keeps stopping".
+  - No console window flashes. Pause, Quit and killing mcpwarp leave no
+    `cmd.exe` or StudioMCP in Task Manager.
 - **Notices**: in one installer per OS, open `THIRD-PARTY-NOTICES.txt`
   (paths under "Third-party notices") and see that it lists the crates and
   the Node/uv versions of this build. The draft holds both

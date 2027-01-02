@@ -20,17 +20,22 @@ describe("runtimes line", () => {
   });
 });
 
-describe("custom command hint", () => {
+describe("program name hint", () => {
   it("names only the tools that are bundled", () => {
-    expect(commandHint(status())).toBe(
+    expect(commandHint(status(), "macos")).toBe(
       "node, npm, npx, uv, uvx and python use mcpwarp's built-in copies; other program names are looked up in the system folders (and Homebrew's on a Mac), not your shell's PATH.",
     );
-    expect(commandHint(status(gone, uv))).toBe(
+    expect(commandHint(status(gone, uv), "macos")).toBe(
       "uv, uvx and python use mcpwarp's built-in copies; other program names are looked up in the system folders (and Homebrew's on a Mac), then your PATH.",
     );
-    expect(commandHint(status(gone, gone))).toBe(
+    expect(commandHint(status(gone, gone), "macos")).toBe(
       "A program name is looked up in the system folders (and Homebrew's on a Mac), then your PATH.",
     );
-    expect(commandHint(null)).toBe(commandHint(status(gone, gone)));
+    expect(commandHint(null, "macos")).toBe(commandHint(status(gone, gone), "macos"));
+  });
+
+  it("says Windows looks on the PATH too", () => {
+    expect(commandHint(status(), "windows")).toContain(", then your PATH.");
+    expect(commandHint(status(), "linux")).toContain(", not your shell's PATH.");
   });
 });

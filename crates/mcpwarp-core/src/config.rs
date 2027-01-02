@@ -53,8 +53,9 @@ pub fn validate_name(name: &str) -> Result<(), NameError> {
 pub enum Target {
     /// A local streamable-HTTP MCP server.
     Http { url: Url },
-    /// Developer-only "Custom command": runs `command` as given, found on
-    /// the system `PATH` when it is a bare name.
+    /// A program on this computer: runs `command` as typed, with `~` and, on
+    /// Windows, `%NAME%` filled in at every start; a bare name runs a
+    /// bundled tool or is looked up on the child's `PATH`.
     Stdio {
         command: String,
         args: Vec<String>,
@@ -579,10 +580,6 @@ pub struct AppConfig {
     /// the check is on.
     #[serde(default)]
     pub skip_update_check: bool,
-    /// Shows the developer-only "Custom command" card. `MCPWARP_DEV=1`
-    /// forces it on.
-    #[serde(default)]
-    pub dev_custom_command: bool,
 }
 
 /// The file as written: `version` first, then the config.
@@ -790,7 +787,6 @@ mod tests {
         cfg.hide_tray_icon = true;
         cfg.tray_only = true;
         cfg.skip_update_check = true;
-        cfg.dev_custom_command = true;
         cfg.save(&path).unwrap();
         assert_eq!(AppConfig::load(&path).unwrap(), cfg);
         let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
@@ -838,7 +834,7 @@ mod tests {
 
     #[test]
     fn v1_file_migrates_to_v2_and_round_trips() {
-        // What phase 2 wrote: no version, no dev flag.
+        // What phase 2 wrote: no version.
         let v1 = br#"{
           "servers": [{"name":"echo","target":{"type":"http","url":"http://127.0.0.1:3000/mcp"},"enabled":false}],
           "traffic_stopped": true,
@@ -851,7 +847,6 @@ mod tests {
         assert_eq!(cfg.servers.len(), 1);
         assert!(!cfg.servers[0].enabled);
         assert!(cfg.traffic_stopped && cfg.keep_awake);
-        assert!(!cfg.dev_custom_command);
         assert!(!cfg.skip_update_check);
         cfg.save(&path).unwrap();
         let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -1169,9 +1164,19 @@ mod tests {
         assert_eq!(
             v,
             json!({"version": 2, "servers": [], "traffic_stopped": true, "keep_awake": false,
-                   "hide_tray_icon": false, "tray_only": false, "skip_update_check": false,
-                   "dev_custom_command": false})
+                   "hide_tray_icon": false, "tray_only": false, "skip_update_check": false})
         );
+    }
+
+    #[test]
+    fn the_old_custom_command_switch_is_dropped() {
+        let old = json!({
+            "version": 2, "dev_custom_command": true,
+            "servers": [{"name":"fs","target":{"type":"stdio","command":"npx"},"enabled":true}]
+        });
+        let cfg = AppConfig::from_slice(old.to_string().as_bytes()).unwrap();
+        assert_eq!(cfg.servers, [stdio("fs", "npx", &[])]);
+        assert_eq!(cfg.to_json().get("dev_custom_command"), None);
     }
 
     #[test]

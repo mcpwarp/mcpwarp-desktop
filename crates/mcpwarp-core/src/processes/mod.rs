@@ -14,6 +14,7 @@
 mod package_test;
 pub mod packages;
 mod pidfile;
+pub mod program;
 pub mod runtimes;
 mod secrets;
 pub(crate) mod web;
@@ -50,6 +51,7 @@ use crate::config::{McpVersionSetting, Registry, Target, Transport};
 use crate::engine::BoxFuture;
 use crate::logs::{LogBook, LogSource};
 use packages::{InstallEnv, Pick, Prepared};
+use program::Missing;
 use runtimes::Extra;
 use web::Tail;
 
@@ -140,9 +142,9 @@ impl RunSpec {
     }
 }
 
-/// `~` and `~/…` in a package server's arguments mean the home folder, as
-/// they would in the shell the README snippet was written for (no shell
-/// runs here).
+/// `~` and `~/…` in a server's arguments mean the home folder, as they
+/// would in the shell the README snippet was written for (no shell runs
+/// here).
 fn expand_home(arg: &str, home: Option<&str>) -> String {
     match (arg, home) {
         ("~", Some(h)) => h.to_owned(),
@@ -1148,8 +1150,9 @@ impl Inner {
         })
     }
 
-    /// What to spawn: bare tool names resolved to the bundled runtimes (or
-    /// a package's program), an isolated environment (docs/PHASE3.md §3,
+    /// What to spawn: a custom command with `~` and `%NAME%` filled in (never
+    /// in env values) and bare tool names resolved to the bundled runtimes,
+    /// or a package's program; an isolated environment (docs/PHASE3.md §3,
     /// "Child environment") with the env values from the keychain last,
     /// then `PORT` for a web server child.
     async fn launch_spec(
@@ -1159,6 +1162,24 @@ impl Inner {
         prepared: Option<&Prepared>,
         port: Option<u16>,
     ) -> Result<LaunchSpec, String> {
+        let parent = runtimes::parent_env();
+        let fill = |s: &str| match spec.package {
+            None => program::expand(s, &parent),
+            Some(_) => s.to_owned(),
+        };
+        let command = fill(&spec.command);
+        let args: Vec<String> = spec.args.iter().map(|a| fill(a)).collect();
+        let cwd = match &spec.cwd {
+            Some(c) => fill(&c.to_string_lossy()).into(),
+            None => self.work_dir(name),
+        };
+        match program::missing(&command, Some(&cwd), runtimes::Os::HOST) {
+            Some(Missing::Folder(f)) => return Err(program::no_folder(f)),
+            Some(Missing::Program) => {
+                return Err(spawn_error(&command, &io::ErrorKind::NotFound.into()));
+            }
+            None => {}
+        }
         // No names, no keychain read (and no keychain prompt per start).
         let stored = if spec.env_keys.is_empty() {
             BTreeMap::new()
@@ -1179,11 +1200,7 @@ impl Inner {
             .iter()
             .filter_map(|k| stored.get(k).map(|v| (k.clone(), v.clone())))
             .chain(port.map(|p| ("PORT".to_owned(), p.to_string())));
-        let cwd = match &spec.cwd {
-            Some(c) => c.clone(),
-            None => self.work_dir(name),
-        };
-        Ok(self.assemble(prepared, &spec.command, &spec.args, user, cwd))
+        Ok(self.assemble(prepared, &command, &args, user, cwd))
     }
 
     /// `<servers>/<name>/`, created: GUI apps start in `/`.
@@ -1210,10 +1227,9 @@ impl Inner {
         user: impl IntoIterator<Item = (String, String)>,
         cwd: PathBuf,
     ) -> LaunchSpec {
-        let parent = std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
         let none = Extra::default();
         let extra = prepared.map_or(&none, |p| &p.extra);
+        let parent = runtimes::parent_env();
         let env = runtimes::child_env_with(parent, &self.runtimes, self.env_dirs(), extra, user);
         let (program, args) = match prepared {
             Some(p) => {

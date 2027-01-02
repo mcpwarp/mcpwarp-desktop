@@ -278,11 +278,25 @@ export interface PresenceView {
 }
 
 export interface Features {
-  /** The developer-only "Custom command" source (`MCPWARP_DEV=1` or the config flag). */
-  dev_custom_command: boolean;
   /** Both bundled runtimes (Node.js and uv) are in this copy; false if either is missing. */
   runtimes: boolean;
 }
+
+/** `program_check`: what would run, with `~` and %NAME% filled in. */
+export type ProgramCheck = {
+  program: string;
+  args: string[];
+  cwd: string | null;
+} & (
+  | { kind: "path" }
+  /** A bare name: which file it is shows only when it starts. */
+  | { kind: "looked_up" }
+  /** `tool`: the bundled tool it runs, like `npx`. */
+  | { kind: "built_in"; tool: string }
+);
+
+/** `program_pick`: a program's path, or the name of a macOS app without one clear MCP server inside. */
+export type PickedProgram = { path: string } | { app: string };
 
 /** One bundled runtime: `version` and `path` are null when it's missing. */
 export interface RuntimeView {
@@ -409,6 +423,11 @@ export const api = {
   serverProbeHttp: (url: string) => invoke<ProbeResult>("server_probe_http", { url }),
   /** `input` is what the user typed, not a normalised URL. */
   serverDiscoverHttp: (input: string) => invoke<Discovery>("server_discover_http", { input }),
+  /** Checks a program before it's added; rejects with what to fix. */
+  programCheck: (command: string, args: string[], cwd: string) =>
+    invoke<ProgramCheck>("program_check", { command, args, cwd }),
+  /** The system's file picker; `null` when it was cancelled. */
+  programPick: () => invoke<PickedProgram | null>("program_pick"),
   /** `input`: a name or a pasted snippet; what it says beats `registry` (the toggle). */
   packageLookup: (registry: Registry | null, input: string) =>
     invoke<PackageLookup>("package_lookup", { registry, input }),

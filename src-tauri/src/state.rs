@@ -128,16 +128,8 @@ pub struct AppSnapshot {
 /// What this build or setup turns on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Features {
-    /// The developer-only "Custom command" source: `MCPWARP_DEV=1` or
-    /// `dev_custom_command` in `config.json`.
-    pub dev_custom_command: bool,
     /// Both bundled runtimes (Node.js and uv) are in this copy.
     pub runtimes: bool,
-}
-
-/// `MCPWARP_DEV=1` (or `true`) forces developer features on.
-pub fn dev_env(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim(), "1" | "true"))
 }
 
 /// The keep-awake setting and whether the assertion is held right now.
@@ -343,10 +335,8 @@ impl AppState {
             })
     }
 
-    pub async fn features(&self) -> Features {
-        let flag = self.config.lock().await.dev_custom_command;
+    pub fn features(&self) -> Features {
         Features {
-            dev_custom_command: flag || dev_env(std::env::var("MCPWARP_DEV").ok().as_deref()),
             runtimes: self.runtimes.complete(),
         }
     }
@@ -378,7 +368,7 @@ impl AppState {
         let engine = rt.engine.snapshot();
         let keep_awake = self.keep_awake().await;
         let presence = self.presence().await;
-        let features = self.features().await;
+        let features = self.features();
         AppSnapshot {
             auth: rt.auth.status(),
             tunnel: engine.tunnel,
@@ -1399,19 +1389,10 @@ mod tests {
     }
 
     #[test]
-    fn dev_flag_from_the_environment() {
-        assert!(dev_env(Some("1")));
-        assert!(dev_env(Some("true")));
-        assert!(!dev_env(Some("0")));
-        assert!(!dev_env(Some("")));
-        assert!(!dev_env(None));
+    fn features_shape() {
         assert_eq!(
-            serde_json::to_value(Features {
-                dev_custom_command: true,
-                runtimes: false,
-            })
-            .unwrap(),
-            serde_json::json!({"dev_custom_command": true, "runtimes": false})
+            serde_json::to_value(Features { runtimes: false }).unwrap(),
+            serde_json::json!({"runtimes": false})
         );
     }
 

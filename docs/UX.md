@@ -30,10 +30,11 @@ bar too). Sign out asks first in a small dialog centred in the window (a
 `centered` Sheet: scrim, page behind inert): "Sign out of mcpwarp?" /
 "Your servers stop until you sign in again." with **Cancel** and **Sign
 out** (filled danger). Signing out closes the tunnel and stops every
-server mcpwarp runs (package and custom-command servers), without pausing
+server mcpwarp runs (packages and programs on this computer), without pausing
 any: signing in starts the ones that aren't paused again. Focus starts on Cancel; Esc, the scrim or Cancel close it
-and focus goes back to the Sign out button. The app has no native dialog
-plugin, so this is in-app rather than a system alert.
+and focus goes back to the Sign out button. This is in-app
+rather than a system alert; the only system dialog is the file picker of
+"Program on this computer".
 
 The footer is the kill switch, at the bottom of the window: same solid
 `--paper`, a `--line` hairline above it, padding 10 px 14 px (about 52 px).
@@ -87,3 +88,34 @@ the dated form (`MCP v2 (2026-07-28)`, `MCP v1 (2025-11-25 and earlier)`).
 Strings live in `LABELS` and the status functions in `src/lib/words.ts`.
 
 The window uses standard OS decorations, so the bar has no drag region.
+
+## Program on this computer
+
+The form: **Program or command** with **Choose…** (the system's file picker),
+**More arguments** (one per line), **Keys and tokens**, More options
+(**Folder it starts in** and how it talks to mcpwarp) and **Name**. A JSON
+setup pasted into the first field fills in the rest, also with a Markdown
+fence, comments or trailing commas, or only its `"name": {…}` part; with
+several servers in it the user picks one first. Choosing a `.bat` or `.cmd`
+also fills in its folder. What's wrong with the program shows under the first
+field, and Continue refuses an argument that is still a `<placeholder>`, and
+VS Code's `${input:…}` in an argument or a setting.
+
+Continue leads to "Run this program?", once, when adding: the program, every
+argument on its own line, the folder and the settings, exactly as they will
+run (`~` and `%NAME%` filled in, hidden characters as codes like `[U+202E]`),
+with values hidden behind **Show**. Settings that change what runs (`PATH`,
+`NODE_OPTIONS`, `LD_PRELOAD`, `DYLD_*`, `npm_config_registry`,
+`UV_INDEX_URL` and the like) show at once, with only a login in a URL hidden
+(`https://••••@host`); the list is `changesWhatRuns` in
+`src/lib/command.ts`. How it talks to mcpwarp (web server mode, its port and
+path) isn't shown. A bare name says "Looked up when it starts." or that
+mcpwarp's built-in copy runs. Back keeps the form as it was, and what was
+confirmed is exactly what is added.
+
+Nothing starts by accident: focus starts on **Back**, and for the first
+second after the form and the confirmation swap, **Run and add**, Continue
+and Cancel are off, so the second click of a double click does nothing
+(`src/lib/program.svelte.ts`). The scrim doesn't close the confirmation.
+While part of what will run is below the fold, **More below ↓** shows and
+**Run and add** stays off.

@@ -5,7 +5,7 @@
     onadd,
     onpackage,
     oncommand,
-  }: { onadd: () => void; onpackage?: () => void; oncommand?: () => void } = $props();
+  }: { onadd: () => void; onpackage?: () => void; oncommand: () => void } = $props();
 </script>
 
 <section class="empty">

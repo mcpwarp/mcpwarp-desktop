@@ -1,4 +1,4 @@
-// What a user types for "Running on my computer" → a local MCP URL, a
+// What a user types for "Already running" → a local MCP URL, a
 // suggested name, and the name rule. Mirrors src-tauri/src/normalize.rs and
 // mcpwarp-core's config::validate_name.
 

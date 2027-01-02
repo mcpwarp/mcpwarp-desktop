@@ -73,7 +73,8 @@ pub fn run() {
     }));
     let builder = builder
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_clipboard_manager::init());
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_dialog::init());
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_autostart::init(
         tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -99,6 +100,8 @@ pub fn run() {
             commands::runtimes_status,
             commands::server_probe_http,
             commands::server_discover_http,
+            commands::program_check,
+            commands::program_pick,
             commands::package_lookup,
             commands::package_suggest,
             commands::package_test,

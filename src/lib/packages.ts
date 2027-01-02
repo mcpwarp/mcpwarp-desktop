@@ -6,6 +6,7 @@
 import type { PackageLookup, PackageTestResult, ProgressPhase, Registry, Target } from "./api";
 import { splitArgs, type EnvRow } from "./command";
 import { slugify } from "./normalize";
+import { snippetArgs, snippetEnv, snippetRows, snippetServers, type SnippetServer } from "./snippet";
 
 export interface Parsed {
   /** `null` when the input doesn't say (a bare name): the toggle decides. */
@@ -28,7 +29,7 @@ export type ParseResult = { ok: true; value: Parsed } | { ok: false; kind: Parse
 const MESSAGES: Record<ParseErrorKind, string> = {
   empty: "Paste a package name or the setup from its instructions.",
   docker: "Docker servers aren't supported yet.",
-  command: "That's a command, not a package.",
+  command: "That's a command, not a package. Use “Program on this computer” instead.",
   github: "That looks like a GitHub repository. Paste the setup command from its README, or the package name from npm or PyPI.",
   unsupported: "Custom registries and extra packages aren't supported.",
   unrecognized: "mcpwarp couldn't find a package name in that.",
@@ -87,23 +88,6 @@ function parse(input: string): Parsed {
   return parseTokens(splitArgs(s.replace(/\\\r?\n/g, " ")));
 }
 
-type Json = Record<string, unknown>;
-
-function isObject(v: unknown): v is Json {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-/**
- * A JSON scalar as a shell would pass it; `null` only where `nullOk`.
- * Numbers as `String(n)` (`3000.0` → `3000`); Rust's `number` matches it.
- */
-function scalar(v: unknown, nullOk: boolean): string {
-  if (typeof v === "string") return v;
-  if (typeof v === "number" || typeof v === "boolean") return String(v);
-  if (v === null && nullOk) return "";
-  throw new ParseError("unrecognized");
-}
-
 function parseJson(s: string): Parsed {
   let v: unknown;
   try {
@@ -111,29 +95,15 @@ function parseJson(s: string): Parsed {
   } catch {
     throw new ParseError("unrecognized");
   }
-  const hasCommand = (x: unknown): x is Json => isObject(x) && typeof x.command === "string";
   // Several servers: the first by name, like the Rust side.
-  const firstEntry = (m: unknown): [string | null, Json] | null => {
-    if (!isObject(m)) return null;
-    const found = Object.entries(m)
-      .filter((e): e is [string, Json] => hasCommand(e[1]))
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return found[0] ?? null;
-  };
-  let entry: [string | null, Json] | null = null;
-  if (hasCommand(v)) entry = [null, v];
-  else if (isObject(v)) entry = firstEntry(v.mcpServers) ?? firstEntry(v.servers) ?? firstEntry(v);
-  if (!entry) throw new ParseError("unrecognized");
-  const [name, server] = entry;
-  const tokens = [server.command as string];
-  if (Array.isArray(server.args)) for (const a of server.args) tokens.push(scalar(a, false));
-  else if (server.args !== undefined && server.args !== null) throw new ParseError("unrecognized");
-  const p = parseTokens(tokens);
-  p.name = name;
-  if (isObject(server.env)) {
-    for (const [k, x] of Object.entries(server.env)) p.env[k] = scalar(x, true);
-  } else if (server.env !== undefined && server.env !== null) throw new ParseError("unrecognized");
-  return p;
+  const byName = ({ name: a }: SnippetServer, { name: b }: SnippetServer) => ((a ?? "") < (b ?? "") ? -1 : 1);
+  const first = snippetServers(v).sort(byName)[0];
+  const args = first && snippetArgs(first);
+  if (!args) throw new ParseError("unrecognized");
+  const p = parseTokens([first.server.command, ...args]);
+  const env = snippetEnv(first);
+  if (!env) throw new ParseError("unrecognized");
+  return { ...p, name: first.name, env };
 }
 
 function program(t: string): string {
@@ -395,12 +365,7 @@ export function snippetFill(input: string): SnippetFill | null {
     registry: p.registry,
     package: p.package,
     args: p.args.join("\n"),
-    rows: Object.entries(p.env).map(([name, value]) => ({
-      name,
-      // Placeholders like <YOUR_TOKEN> aren't values: the form drops them,
-      // the parser keeps what was pasted.
-      value: /^<.*>$|^your[-_ ]/i.test(value) ? "" : value,
-    })),
+    rows: snippetRows(p.env),
     command: p.command ?? "",
     name: p.name,
   };

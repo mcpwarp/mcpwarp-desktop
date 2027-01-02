@@ -518,8 +518,9 @@ values are never logged.
 ```rust
 pub enum Target {
     Http { url: Url },
-    /// Developer-only "Custom command". Runs `command` as given; `node`, `npx`,
-    /// `npm`, `uv`, `uvx` as a bare name resolve to the bundled runtimes.
+    /// "Program on this computer". Runs `command` with `~` and, on Windows,
+    /// %NAME% filled in; `node`, `npx`, `npm`, `uv`, `uvx` as a bare name
+    /// resolve to the bundled runtimes.
     Stdio { command: String, args: Vec<String>, env_keys: Vec<String>, cwd: Option<PathBuf>,
             transport: Transport, mcp_version: McpVersionSetting },
     Package { registry: Registry, package: String, version: String,
@@ -683,6 +684,16 @@ into `UV_PYTHON_INSTALL_DIR` on first use, about 25 MB; verified with
 Unix matches the name exactly; Windows ignores case and a trailing
 `.exe`/`.cmd` (`NPX.cmd` → npx). A path, any other name, or a name whose
 runtime is missing runs as given.
+
+At every start, a custom command's `command`, `args` and `cwd` get a leading
+`~` filled in, and on Windows also `%NAME%` for the variables the child
+environment copies anyway (`INHERITED_WINDOWS`); anything else stays as
+typed. The config keeps what was typed. Values from the keychain are never
+filled in. A path that isn't there gives up at once with "Couldn't find …"
+(`processes/program.rs`). A `.bat`/`.cmd` is handed to Rust's `Command` as
+the program itself, so std escapes its arguments; mcpwarp never builds a
+`cmd.exe` line. `cmd /c …` typed by the user runs as an ordinary program.
+
 Resource dirs: macOS `<app>/Contents/Resources`, Windows the install dir,
 Linux `/usr/lib/mcpwarp` (deb/rpm) or the AppImage mount (changes per run,
 which is fine because we resolve every launch).
@@ -1107,8 +1118,7 @@ asks again.
                "command":"mcp-server-fetch","args":["--ignore-robots-txt"],"env_keys":[]}}
   ],
   "traffic_stopped": false,
-  "keep_awake": false,
-  "dev_custom_command": false
+  "keep_awake": false
 }
 ```
 
@@ -1122,8 +1132,6 @@ asks again.
 - **Downgrade:** a phase-2 build reading a v2 file with a package target
   fails to parse, moves the file aside and says so (its existing behaviour).
   No silent loss; accepted.
-- `dev_custom_command` (default false): shows the "Custom command" card.
-  Also forced on by env `MCPWARP_DEV=1`. Not in the Settings UI in 3a.
 - Optional fields (`command`, `cwd`, empty `args`/`env_keys`) are omitted
   when empty.
 - `mcp_version` on a package or stdio target: `"auto"` (default, never
@@ -1171,9 +1179,15 @@ type LogLine = { seq; name; ts; line; source: "app" | "stderr" | "stdout" };
   saving; refused when the runtimes aren't bundled. No `test_id`: installs
   are keyed by `name@version`, so a server finds a tested install by itself;
   a missing one installs in the background and the row shows Installing) and
-  `{type:"stdio", command, args?, env?, cwd?}` (refused unless the dev flag
-  is on: "Custom commands are turned off."). Env values go to the keychain,
+  `{type:"stdio", command, args?, env?, cwd?}`. Env values go to the keychain,
   names to config.
+- `program_check(command, args, cwd)` → `{program, args, cwd, kind}` with
+  `kind: "path" | "looked_up" | "built_in"` (then also `tool`): what a custom
+  command would run, filled in, for the confirmation; rejects with what to
+  fix. It starts nothing and saves nothing.
+- `program_pick()` → `null | {path} | {app}`: the system's file picker. For a
+  macOS `.app`, `path` is the one executable inside whose name contains
+  "mcp"; `app` is the app's name when there isn't exactly one.
 - `package_lookup(registry?, input)` →
   `{found:true, registry, package, version, latest, versions: string[], description, homepage, bins: string[] | null, parsed}` |
   `{found:false, reason:"not_found"|"no_version"|"offline"|"invalid", detail, parsed}`.
@@ -1221,9 +1235,9 @@ type LogLine = { seq; name; ts; line; source: "app" | "stderr" | "stdout" };
   shows it as one "Runtimes" line ("Node 24.21.0 · uv 0.12.19"; when
   missing, "not bundled: run pnpm runtimes" in a debug build and "not
   bundled: reinstall mcpwarp" otherwise, or "Node 24.21.0 · uv missing (…)"
-  for one). The Custom command hint names only the tools whose runtime is
-  present.
-- `snapshot` gains `features: {dev_custom_command: boolean, runtimes: boolean}`
+  for one). The "Program on this computer" hint names only the tools whose
+  runtime is present.
+- `snapshot` gains `features: {runtimes: boolean}`
   (also the `features` command); `runtimes` means **both** Node.js and uv
   are bundled, false if either is missing (it gates the package card in
   3c, which needs both).
@@ -1248,10 +1262,10 @@ type LogLine = { seq; name; ts; line; source: "app" | "stderr" | "stdout" };
 ### SourceCards
 
 "From a package" becomes live (`onpackage` prop), the description stays:
-"Install a server from npm or PyPI and run it here." A fourth, dashed
-"Custom command" card ("Run a program on this computer. For developers.")
-shows only when `features.dev_custom_command`. If `features.runtimes` (3b) is false,
-"From a package" is disabled with the tag "Not in this build".
+"Install a server from npm or PyPI and run it here." If `features.runtimes`
+(3b) is false, it is disabled with the tag "Not in this build". The third
+card, "Program on this computer" ("Run an MCP server that's already
+installed here."), always shows; its form is in UX.md.
 
 ### AddServerSheet
 
@@ -1300,8 +1314,8 @@ existing HTTP form is unchanged. Sheet title "From a package", width 560.
      (`pkg[cli]`) → refused: "Custom registries and extra packages aren't
      supported." (not silently dropped, since the server wouldn't get them)
    - `docker …` → "Docker servers aren't supported yet."
-   - `node …`, `python …`, a path → "That's a command, not a package." (plus
-     "Use Custom command" when the dev flag is on)
+   - `node …`, `python …`, a path → "That's a command, not a package. Use
+     “Program on this computer” instead."
    - **Suggestions** (npm only): while a partly typed name (≥ 2 characters,
      no snippet, no version) is in the field, `package_suggest` (debounced
      300 ms, stale answers dropped by sequence number) fills a listbox under
@@ -1492,7 +1506,8 @@ until the package card goes live in 3c.
 - Tauri: `server_restart`, `server_set_env`, `features`, log `source`,
   shutdown runs engine and manager concurrently inside `SHUTDOWN_TIMEOUT`.
 - UI: "Custom command" card + form (command, args, env, name) behind
-  `MCPWARP_DEV=1` / `dev_custom_command`; process words on the row.
+  a developer switch; process words on the row. (Since changed: everyone has
+  it, as "Program on this computer", and the switch is gone.)
 - Runtimes: none yet. A custom command runs what's on the system (`node`
   from Homebrew etc.). Its environment is the app's own plus the user's env
   values; on macOS `/opt/homebrew/bin` and `/usr/local/bin` are appended to
@@ -1616,7 +1631,7 @@ Answered 2026-10-11 by the product owner; the questions are kept for context.
 | 2 | No bundled CPython. uv downloads it on the first PyPI install. A later version picker per package is wanted (a dropdown to change the pinned version), so keep the version pin a first-class field. |
 | 3 | Updates are explicit only: an "Update available" action the user clicks. Never automatic. |
 | 4 | Separate installers. Phase 3 ships macOS arm64, Windows x64, Linux x64 (deb + AppImage). No macOS x86_64 until users ask; no universal build. Later: Linux arm64 (deb + AppImage) and Windows arm64 (NSIS + MSI) ship too. |
-| 5 | Custom command stays developer-only. Regular users only: no support for private registries or the user's `~/.npmrc` / `uv.toml`. |
+| 5 | Custom command stays developer-only. Reversed 2027-01-02: everyone gets it, as "Program on this computer". Still no support for private registries or the user's `~/.npmrc` / `uv.toml`. |
 
 1. **Should "Stop all traffic" also stop package servers?** This doc says
    no: the tunnel closing already cuts the public path, and the switch stays
@@ -1636,9 +1651,9 @@ Answered 2026-10-11 by the product owner; the questions are kept for context.
    x64 DMGs (no universal build), Windows x64, Linux x64 (deb + AppImage).
    Adding Windows arm64 and Linux arm64 is mostly CI time; universal macOS
    costs ~+170 MB installed.
-5. **Should "Custom command" reach regular users?** Assumed developer-only
-   (env flag / config). Shipping it to everyone needs its own trust copy
-   and a file picker, and it widens what support has to explain. Related
+5. **Should "Custom command" reach regular users?** First assumed
+   developer-only; since 2027-01-02 yes, with its own trust copy and a file
+   picker. It widens what support has to explain. Related
    default: npm/uv ignore the user's `~/.npmrc` and `uv.toml`, so private
    registries don't work. Say if corporate users matter.
 
@@ -1660,7 +1675,7 @@ pub enum Transport {                    // serde: tag "mode", lowercase
     Http { port: Option<u16>, path: Option<String> },
 }
 // Target::Package { …, transport: Transport }   #[serde(default)]
-// Target::Stdio   { …, transport: Transport }   (dev Custom command, same mechanism)
+// Target::Stdio   { …, transport: Transport }   (custom command, same mechanism)
 ```
 
 ```json
@@ -1786,7 +1801,7 @@ and for a web server Port ("mcpwarp picks one"; 1–65535) and Path
 ("mcpwarp finds it"; starts with `/`), checked like the other fields
 (`src/lib/transport.ts`). The words stdio, HTTP, transport and PORT
 appear nowhere else. The same fields (`ModeFields.svelte`) are in the
-dev-only Custom command form.
+"Program on this computer" form.
 
 Deviation from the brief: the brief named this disclosure "Advanced". The
 package form already has a collapsed "More options" (program, working

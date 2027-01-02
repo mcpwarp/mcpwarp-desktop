@@ -511,6 +511,102 @@ async fn stderr_floods_are_rate_limited() {
     );
 }
 
+/// Batch files go through the standard library's own rules for them: no
+/// command line is put together here.
+#[cfg(windows)]
+mod batch {
+    use super::*;
+
+    /// `<tmp>/<dir>/mcp.bat`, which runs fake-mcp with the arguments it got.
+    fn bat(dir: &str) -> std::path::PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bat = dir.join("mcp.bat");
+        std::fs::write(&bat, format!("@echo off\r\n\"{FAKE}\" %*\r\n")).unwrap();
+        bat
+    }
+
+    fn run(program: &str, args: &[&str]) -> LaunchSpec {
+        LaunchSpec {
+            program: program.into(),
+            ..spec(args)
+        }
+    }
+
+    /// A session works, and these are the arguments fake-mcp got.
+    async fn args_of(s: LaunchSpec) -> Vec<String> {
+        let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();
+        let (sink, events) = recorder();
+        let server = StdioServer::start(&s, &ep, quick(), sink).unwrap();
+        handshake(&Client::new(&ep)).await;
+        tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
+        let events = events.lock().unwrap();
+        events
+            .iter()
+            .filter_map(|e| match e {
+                BridgeEvent::Stderr(l) => l.strip_prefix("arg ").map(str::to_owned),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn arguments_arrive_unchanged_from_any_folder() {
+        let args = ["two words", "%PATH%", "a&b", "& echo arg injected"];
+        for dir in ["batch direct", "batch (x) & y"] {
+            let bat = bat(dir);
+            let got = args_of(run(
+                &bat.to_string_lossy(),
+                &[&["--args"], &args[..]].concat(),
+            ))
+            .await;
+            assert_eq!(got, args, "{dir}");
+        }
+    }
+
+    #[tokio::test]
+    async fn both_cmd_forms_run_from_a_folder_with_a_space() {
+        let bat = bat("batch through cmd");
+        args_of(run("cmd.exe", &["/c", &bat.to_string_lossy()])).await;
+        let there = format!(
+            r"cd /d {} && .\mcp.bat",
+            bat.parent().unwrap().to_string_lossy()
+        );
+        args_of(run("cmd.exe", &["/c", &there])).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_what_the_batch_file_started() {
+        let bat = bat("batch stop");
+        let (sink, events) = recorder();
+        let s = run(&bat.to_string_lossy(), &["--http"]);
+        let server = StdioServer::start_web(&s, quick(), sink).unwrap();
+        let deadline = std::time::Instant::now() + LIMIT;
+        let port: u16 = loop {
+            let found = events.lock().unwrap().iter().find_map(|e| match e {
+                BridgeEvent::Stderr(l) => l
+                    .strip_prefix("fake-mcp listening on http://127.0.0.1:")?
+                    .strip_suffix("/mcp")?
+                    .parse()
+                    .ok(),
+                _ => None,
+            });
+            if let Some(p) = found {
+                break p;
+            }
+            assert!(std::time::Instant::now() < deadline, "it never listened");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        tokio::time::timeout(LIMIT, server.stop()).await.unwrap();
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err(),
+            "the port is closed"
+        );
+    }
+}
+
 #[tokio::test]
 async fn exit_codes_and_spawn_errors_are_reported() {
     let ep = Endpoint::bind(BridgeConfig::default()).await.unwrap();

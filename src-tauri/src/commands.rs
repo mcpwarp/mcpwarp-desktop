@@ -15,10 +15,13 @@ use mcpwarp_core::logs::LogLine;
 use mcpwarp_core::probe::{self, Discovery, ProbeResult};
 use mcpwarp_core::processes::packages::input::{self, Parsed};
 use mcpwarp_core::processes::packages::{NO_RUNTIME, registry};
+use mcpwarp_core::processes::program::{self, ProgramCheck};
+use mcpwarp_core::processes::runtimes::parent_env;
 use mcpwarp_core::processes::{Lookup, PackageTestResult, SecretStore, Suggestion, TestSpec};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::errors;
@@ -147,6 +150,14 @@ fn working_folder(cwd: Option<&str>) -> Res<Option<std::path::PathBuf>> {
         Some(_) => Err("The working folder must be a full path.".into()),
         None => Ok(None),
     }
+}
+
+/// A custom command's: a full path once filled in, saved as typed.
+fn program_folder(cwd: Option<String>) -> Res<Option<std::path::PathBuf>> {
+    let typed = trimmed(cwd);
+    let full = typed.as_deref().map(|c| program::expand(c, &parent_env()));
+    working_folder(full.as_deref())?;
+    Ok(typed.map(Into::into))
 }
 
 fn trimmed(s: Option<String>) -> Option<String> {
@@ -298,7 +309,7 @@ impl TargetInput {
                     return Err("Enter the command to run.".into());
                 }
                 let values = env_values(env)?;
-                let cwd = working_folder(cwd.as_deref())?;
+                let cwd = program_folder(cwd)?;
                 Ok((
                     Target::Stdio {
                         command,
@@ -429,7 +440,7 @@ pub async fn server_add(state: State<'_, AppState>, name: String, target: Target
     // Resolved before taking any lock: it may ask the registry.
     let target = match target {
         TargetInput::Package(mut p) => {
-            if !state.features().await.runtimes {
+            if !state.features().runtimes {
                 return Err(NO_RUNTIME.into());
             }
             let pm = state.processes();
@@ -445,9 +456,6 @@ pub async fn server_add(state: State<'_, AppState>, name: String, target: Target
     };
     let _guard = state.guard().await;
     let _servers = state.servers_lock().await;
-    if matches!(target, TargetInput::Stdio { .. }) && !state.features().await.dev_custom_command {
-        return Err("Custom commands are turned off.".into());
-    }
     let (target, env) = target.into_target()?;
     let cfg = ServerConfig {
         name: name.trim().to_owned(),
@@ -521,6 +529,62 @@ pub async fn server_remove(state: State<'_, AppState>, name: String) -> Res<()> 
     Ok(())
 }
 
+/// What a custom command would run, filled in, for the user to confirm
+/// before `server_add`. The error says what to fix.
+#[tauri::command]
+pub async fn program_check(
+    state: State<'_, AppState>,
+    command: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+) -> Res<ProgramCheck> {
+    program::check(
+        &command,
+        &args,
+        cwd.as_deref(),
+        state.runtimes(),
+        &parent_env(),
+    )
+}
+
+/// What `program_pick` returns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Picked {
+    Path(String),
+    /// A macOS app (by name) without one clear MCP server inside.
+    App(String),
+}
+
+/// The system's file picker; `null` when it was cancelled.
+#[tauri::command]
+pub async fn program_pick(app: AppHandle, window: tauri::WebviewWindow) -> Res<Option<Picked>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let dialog = app.dialog().file().set_parent(&window);
+    // Elsewhere programs have no extension, and a filter greys them out.
+    #[cfg(windows)]
+    let dialog = dialog.add_filter("Programs", &["exe", "com", "bat", "cmd"]);
+    dialog.pick_file(move |f| {
+        let _ = tx.send(f);
+    });
+    let Some(file) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    Ok(Some(picked(file.into_path().map_err(|e| e.to_string())?)))
+}
+
+/// The macOS picker can't look inside an app: it returns the app itself.
+fn picked(path: std::path::PathBuf) -> Picked {
+    let lossy = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    if !(path.is_dir() && path.extension().is_some_and(|e| e == "app")) {
+        return Picked::Path(lossy(&path));
+    }
+    match program::inside_app(&path) {
+        Some(p) => Picked::Path(lossy(&p)),
+        None => Picked::App(lossy(path.file_stem().unwrap_or_default().as_ref())),
+    }
+}
+
 /// What `package_lookup` returns: the registry's answer and what was read
 /// from the input (`null` when it couldn't be read).
 #[derive(Clone, Debug, Serialize)]
@@ -587,7 +651,7 @@ pub async fn package_test(
     // First, so a cancel sent while the checks below run isn't lost; the
     // guard ends the test however this returns.
     let guard = state.processes().begin_test(&test_id);
-    if !state.features().await.runtimes {
+    if !state.features().runtimes {
         return Err(NO_RUNTIME.into());
     }
     let spec = spec.into_test_spec()?;
@@ -747,8 +811,8 @@ fn apply_renames(
 }
 
 #[tauri::command]
-pub async fn features(state: State<'_, AppState>) -> Res<Features> {
-    Ok(state.features().await)
+pub fn features(state: State<'_, AppState>) -> Features {
+    state.features()
 }
 
 /// The bundled Node.js and uv: whether each is in this copy, its version
@@ -1102,6 +1166,41 @@ mod tests {
             bad(serde_json::json!({"type":"stdio","command":"x","cwd":"rel/dir"}))
                 .contains("full path")
         );
+    }
+
+    #[test]
+    fn a_custom_command_is_saved_as_typed() {
+        let t: TargetInput = serde_json::from_value(serde_json::json!({
+            "type": "stdio", "command": "~/bin/x", "args": ["~/y"], "cwd": " ~/z "
+        }))
+        .unwrap();
+        let (target, _) = t.into_target().unwrap();
+        assert_eq!(
+            serde_json::to_value(&target).unwrap(),
+            serde_json::json!({"type": "stdio", "command": "~/bin/x", "args": ["~/y"], "cwd": "~/z"})
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_picked_app_is_its_mcp_program_or_its_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("My Studio.app");
+        let bin = app.join("Contents/MacOS");
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(
+            serde_json::to_value(picked(app.clone())).unwrap(),
+            serde_json::json!({"app": "My Studio"})
+        );
+        let mcp = bin.join("StudioMCP");
+        std::fs::write(&mcp, b"").unwrap();
+        std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            serde_json::to_value(picked(app)).unwrap(),
+            serde_json::json!({"path": mcp})
+        );
+        assert_eq!(picked("/bin/ls".into()), Picked::Path("/bin/ls".into()));
     }
 
     #[test]

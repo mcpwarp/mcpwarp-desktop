@@ -2,10 +2,12 @@
   import { api, errorText, type ProbeResult } from "$lib/api";
   import { chooseUrl, replyText, type Found } from "$lib/addserver";
   import { normalizeLocalUrl, suggestName, validateName } from "$lib/normalize";
+  import { ProgramFlow } from "$lib/program.svelte";
   import { app } from "$lib/state.svelte";
   import { tick } from "svelte";
   import CommandForm from "./CommandForm.svelte";
   import PackageForm from "./PackageForm.svelte";
+  import ProgramReview from "./ProgramReview.svelte";
   import Sheet from "./Sheet.svelte";
   import SourceCards from "./SourceCards.svelte";
 
@@ -26,8 +28,35 @@
     else if (step === "form") addressField?.focus();
   });
 
-  let commandCanSave = $state(false);
-  let commandSaving = $state(false);
+  const program = new ProgramFlow();
+  let programCanContinue = $state(false);
+  let programReview = $state<ReturnType<typeof ProgramReview>>();
+  let programBack = $state<HTMLButtonElement>();
+
+  // Not on "Run and add": a second Enter must not start the program.
+  $effect(() => {
+    if (program.check) programBack?.focus();
+  });
+
+  // At the end "More below" goes away, maybe with the focus on it.
+  $effect(() => {
+    if (program.seen && document.activeElement === document.body) programBack?.focus();
+  });
+
+  async function addProgram() {
+    if (await program.add()) onclose();
+  }
+
+  function toChooser() {
+    program.error = null;
+    step = "choose";
+  }
+
+  // Not while adding: its error would be lost, and its end would close the
+  // next sheet.
+  function close() {
+    if (!saving && !packageAdding && !(program.check && program.busy)) onclose();
+  }
 
   let packageForm = $state<ReturnType<typeof PackageForm>>();
   let packageCanTest = $state(false);
@@ -169,18 +198,35 @@
       The test failed. mcpwarp keeps trying once it's saved.
     {/if}
   </span>
-  <button class="btn quiet" type="button" onclick={onclose}>Cancel</button>
+  <button class="btn quiet" type="button" disabled={saving} onclick={close}>Cancel</button>
   <button class="btn primary" type="submit" form="add-server" disabled={!canSave}>
     {finding ? "Looking…" : saving ? "Adding…" : "Add server"}
   </button>
 {/snippet}
 
 {#snippet commandFooter()}
-  <span class="warn">It starts as soon as you add it, and whenever mcpwarp starts.</span>
-  <button class="btn quiet" type="button" onclick={onclose}>Cancel</button>
-  <button class="btn primary" type="submit" form="add-command" disabled={!commandCanSave}>
-    {commandSaving ? "Adding…" : "Add server"}
-  </button>
+  {#if program.check}
+    {#if !program.seen}
+      <button class="btn more" type="button" onclick={() => programReview?.more()}>More below ↓</button>
+    {/if}
+    <!-- Enter still held down from the form isn't meant for Back either. -->
+    <button
+      class="btn quiet"
+      type="button"
+      disabled={program.busy}
+      bind:this={programBack}
+      onkeydown={(e) => e.repeat && e.preventDefault()}
+      onclick={() => program.back()}>Back</button
+    >
+    <button class="btn primary" type="button" disabled={!program.canAdd} onclick={addProgram}>
+      {program.busy ? "Adding…" : "Run and add"}
+    </button>
+  {:else}
+    <button class="btn quiet" type="button" disabled={program.held} onclick={onclose}>Cancel</button>
+    <button class="btn primary" type="submit" form="add-command" disabled={!programCanContinue || program.held}>
+      {program.busy ? "Checking…" : "Continue"}
+    </button>
+  {/if}
 {/snippet}
 
 {#snippet packageFooter()}
@@ -220,13 +266,17 @@
   title={step === "choose"
     ? "Add a server"
     : step === "command"
-      ? "Custom command"
+      ? program.check
+        ? "Run this program?"
+        : "Program on this computer"
       : step === "package"
         ? "From a package"
-        : "Running on my computer"}
+        : "Already running"}
   width={step === "choose" ? 640 : step === "command" || step === "package" ? 560 : 520}
-  onback={step !== "choose" && hasChooser ? () => (step = "choose") : undefined}
-  backDisabled={saving || commandSaving || packageBusy}
+  onback={step !== "choose" && hasChooser && !program.check ? toChooser : undefined}
+  backDisabled={saving || program.busy || packageBusy}
+  describedby={program.check ? "program-warning" : undefined}
+  scrimCloses={!program.check && !program.held}
   footer={step === "form"
     ? formFooter
     : step === "command"
@@ -234,7 +284,7 @@
       : step === "package"
         ? packageFooter
         : undefined}
-  {onclose}
+  onclose={close}
 >
   {#if step === "choose"}
     <div bind:this={chooser}>
@@ -245,7 +295,15 @@
       />
     </div>
   {:else if step === "command"}
-    <CommandForm {onclose} bind:canSave={commandCanSave} bind:saving={commandSaving} />
+    <CommandForm {program} bind:canContinue={programCanContinue} />
+    {#if program.check}
+      <ProgramReview
+        bind:this={programReview}
+        check={program.check}
+        env={program.request?.target.env ?? {}}
+        bind:seen={program.seen}
+      />
+    {/if}
   {:else if step === "package"}
     <PackageForm
       bind:this={packageForm}
@@ -424,6 +482,9 @@
     background: var(--bad-soft);
     color: var(--bad);
     font-size: 13px;
+  }
+  .more {
+    margin-right: auto;
   }
   .warn {
     margin-right: auto;

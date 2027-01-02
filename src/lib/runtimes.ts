@@ -1,6 +1,6 @@
 // Words for the bundled Node.js and uv (`runtimes_status`).
 
-import type { RuntimesStatus } from "./api";
+import type { Platform, RuntimesStatus } from "./api";
 
 function fix(s: RuntimesStatus): string {
   return s.debug_build ? "run pnpm runtimes" : "reinstall mcpwarp";
@@ -21,17 +21,19 @@ function list(names: string[]): string {
 }
 
 /**
- * The Custom command hint, accurate per runtime: names whose runtime is
- * bundled run it; everything else is looked up in the system folders, and
- * also on the app's PATH while a runtime is missing.
+ * The "Program on this computer" hint about names, accurate per runtime:
+ * names whose runtime is bundled run it; everything else is looked up in
+ * the system folders, and also on the app's PATH while a runtime is
+ * missing, and always on Windows.
  */
-export function commandHint(s: RuntimesStatus | null): string {
+export function commandHint(s: RuntimesStatus | null, platform: Platform): string {
   const builtIn = [
     ...(s?.node.present ? ["node", "npm", "npx"] : []),
     ...(s?.uv.present ? ["uv", "uvx", "python"] : []),
   ];
   const where = "the system folders (and Homebrew's on a Mac)";
   if (builtIn.length === 0) return `A program name is looked up in ${where}, then your PATH.`;
-  const rest = s?.node.present && s?.uv.present ? "not your shell's PATH" : "then your PATH";
+  const own = platform !== "windows" && s?.node.present && s?.uv.present;
+  const rest = own ? "not your shell's PATH" : "then your PATH";
   return `${list(builtIn)} use mcpwarp's built-in copies; other program names are looked up in ${where}, ${rest}.`;
 }

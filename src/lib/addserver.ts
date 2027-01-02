@@ -1,4 +1,4 @@
-// Which local URL the "Running on my computer" sheet shows, probes and saves.
+// Which local URL the "Already running" sheet shows, probes and saves.
 
 import { type Normalized, withPath } from "./normalize";
 

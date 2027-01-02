@@ -9,6 +9,7 @@
 //! is a web server: on `$PORT` (else any free port), at `/mcp`. It prints
 //! `fake-mcp listening on http://127.0.0.1:<port>/mcp` to stderr once it
 //! listens, and leaves stdin alone.
+//! `--args …` prints each argument after it to stderr as `arg <it>`.
 //! `--sleep-forever` is the grandchild itself. Nothing here outlives
 //! [`MAX_LIFE`], so a test that fails to reap leaks nothing for long.
 
@@ -91,6 +92,7 @@ fn main() {
                 }
             }
             "--http" => http = true,
+            "--args" => args.by_ref().for_each(|a| eprintln!("arg {a}")),
             "--sleep-forever" => linger_then_exit(),
             other => {
                 eprintln!("fake-mcp: unknown flag {other}");

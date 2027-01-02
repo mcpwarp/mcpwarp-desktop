@@ -6,19 +6,16 @@
     onlocal,
     onpackage,
     oncommand,
-  }: { onlocal: () => void; onpackage?: () => void; oncommand?: () => void } = $props();
+  }: { onlocal: () => void; onpackage?: () => void; oncommand: () => void } = $props();
 
   // The catalog is parked; its card comes back when this flips to true.
   const SHOW_CATALOG = false;
 
   // Packages need both bundled runtimes.
   const packages = $derived(app.features.runtimes && onpackage !== undefined);
-  const dev = $derived(app.features.dev_custom_command && oncommand !== undefined);
-  // Up to three across, so the cards that show fill the row.
-  const cols = $derived(Math.min(3, 2 + Number(SHOW_CATALOG) + Number(dev)));
 </script>
 
-<div class="cards" style:--cols={cols}>
+<div class="cards">
   <button class="card live" type="button" onclick={onlocal}>
     <span class="glyph" aria-hidden="true">
       <svg viewBox="0 0 32 32" width="28" height="28">
@@ -27,7 +24,7 @@
         <circle cx="16" cy="14" r="3" fill="var(--warp)" />
       </svg>
     </span>
-    <span class="name">Running on my computer</span>
+    <span class="name">Already running</span>
     <span class="desc">A server you already started, at a port like 3000.</span>
   </button>
 
@@ -60,24 +57,22 @@
     </button>
   {/if}
 
-  {#if dev}
-    <button class="card dev" type="button" onclick={oncommand}>
-      <span class="glyph" aria-hidden="true">
-        <svg viewBox="0 0 32 32" width="28" height="28">
-          <rect x="4" y="6" width="24" height="20" rx="3" fill="none" stroke="currentColor" stroke-width="2" />
-          <path d="M9 13l4 3-4 3M15 20h7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-      </span>
-      <span class="name">Custom command</span>
-      <span class="desc">Run a program on this computer. For developers.</span>
-    </button>
-  {/if}
+  <button class="card live" type="button" onclick={oncommand}>
+    <span class="glyph" aria-hidden="true">
+      <svg viewBox="0 0 32 32" width="28" height="28">
+        <rect x="4" y="6" width="24" height="20" rx="3" fill="none" stroke="currentColor" stroke-width="2" />
+        <path d="M9 13l4 3-4 3M15 20h7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </span>
+    <span class="name">Program on this computer</span>
+    <span class="desc">Run an MCP server that's already installed here.</span>
+  </button>
 </div>
 
 <style>
   .cards {
     display: grid;
-    grid-template-columns: repeat(var(--cols), 1fr);
+    grid-template-columns: repeat(3, 1fr);
     gap: 14px;
   }
   .card {
@@ -105,14 +100,6 @@
     background: transparent;
     border-style: dashed;
     color: var(--muted);
-  }
-  .dev {
-    background: transparent;
-    border-style: dashed;
-    transition: border-color 140ms;
-  }
-  .dev:hover {
-    border-color: var(--warp);
   }
   .glyph {
     color: var(--ink-2);
