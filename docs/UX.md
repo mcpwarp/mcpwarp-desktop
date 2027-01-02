@@ -13,13 +13,14 @@ Left: the status as plain text, not a button:
 when the account has a name; the count only while connected with at least
 one server. Only the account truncates at narrow widths; nothing wraps.
 After it, when they apply: "Reconnect", **Sign out** (while signed in), and
-the state's one-line explanation. Right: **Update available: 0.2.0 ↗**
-(only when a newer release is out; opens its release page), "Staying awake"
+the state's one-line explanation. Right: **Update available: 0.2.0**
+(only when a newer release is out; opens the update dialog below, or, with
+an ↗, the release page where mcpwarp can't replace itself), "Staying awake"
 (only while held), then **Dashboard ↗**, **Docs ↗** and **Settings** (16 px
 outline gear + label). While the update button shows, the bar measures
 itself and gives way one step at a time when the line is full, the
 explanation is cut short, or the account is cut below its own 22ch cap:
-the button reads **Update available ↗**, then **Update ↗**, then "Staying
+the button reads **Update available**, then **Update**, then "Staying
 awake" hides (the setting stays in Settings), then the button is a 16 px
 up-arrow-in-circle icon.
 Its accessible name ("Update available: 0.2.0") and tooltip stay the same
@@ -88,6 +89,40 @@ the dated form (`MCP v2 (2026-07-28)`, `MCP v1 (2025-11-25 and earlier)`).
 Strings live in `LABELS` and the status functions in `src/lib/words.ts`.
 
 The window uses standard OS decorations, so the bar has no drag region.
+
+## Updating
+
+A centred dialog like Sign out's; the texts are in `updateWords` and
+`updateDialog` in `src/lib/words.ts`.
+
+| State | Dialog | Buttons |
+|---|---|---|
+| Ask | "Update mcpwarp to 0.1.6?", what happens to the servers, **What's new ↗** | Not now, **Install and restart** |
+| Run from the DMG | "Move mcpwarp to Applications first" | Close |
+| Downloading | "Updating mcpwarp", "12 of 64 MB", servers keep running | Cancel |
+| Installing | "Updating mcpwarp", "mcpwarp will open again by itself." | none |
+| Failed | "The update wasn't installed", why, "mcpwarp 0.1.5 keeps running." | Close |
+
+Nothing is downloaded before **Install and restart**. Focus starts on the
+button that changes nothing. Esc does what that button does, and nothing
+while installing; the scrim closes only the question and a failure, so a
+stray click doesn't stop a download. For the first second of each step
+(`HOLD_MS`, as in "Program on this computer") the button of the new step and
+the scrim do nothing, so a double click on **Install and restart** doesn't hit
+**Cancel**. A window opened again during an update
+shows the dialog in its current state. Steps are announced through a polite
+live region, without the megabytes.
+
+Only the "Something went wrong." failure links to the download page. A failed
+safety check never does: whoever changed the file could have changed that
+page too.
+
+When the previous version starts again after an update (Windows didn't start the
+installer, or it ended before it replaced the program), a banner says so:
+"mcpwarp wasn't updated to 0.1.6. You still have 0.1.5, and your servers are
+starting as usual." An installer that stops halfway may leave no mcpwarp that
+starts, so nothing of ours can say anything then: the installer shows its own
+error, and running the setup.exe again repairs it.
 
 ## Program on this computer
 

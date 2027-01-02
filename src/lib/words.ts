@@ -10,6 +10,9 @@ import type {
   ServerView,
   Transport,
   TunnelState,
+  UpdateFailure,
+  UpdateHow,
+  UpdateView,
 } from "./api";
 
 const PRESENCE_OTHER = {
@@ -44,7 +47,7 @@ export const LABELS = {
   reconnect: "Reconnect",
   stayingAwake: "Staying awake",
   checkUpdates: "Check for updates",
-  checkUpdatesHint: "Asks GitHub for a newer mcpwarp shortly after launch, then daily (hourly while it gets no answer). Nothing is downloaded or installed.",
+  checkUpdatesHint: "Asks GitHub for a newer mcpwarp shortly after launch, then daily (hourly while it gets no answer). Nothing is downloaded until you choose to install.",
   quit: "Quit mcpwarp",
   quitHint: "With the tray icon hidden, quit from here. Your servers go offline.",
   quitHintLinux: "Closing only minimizes mcpwarp. Quit from here; your servers go offline.",
@@ -76,13 +79,109 @@ export function presenceLabels(platform: Platform) {
 }
 
 /** The app bar's update button: its label, the shorter ones narrow windows show, and its tooltip. */
-export function updateWords(version: string): { label: string; medium: string; short: string; title: string } {
+export function updateWords(
+  version: string,
+  how: UpdateHow,
+): { label: string; medium: string; short: string; title: string } {
+  const leadsTo = {
+    install: "Click to install it.",
+    move_first: "Click to install it.",
+    setup_exe:
+      "On the download page, choose the file ending in -setup.exe. After that, updates install with one click.",
+    download: "Opens the download page.",
+  }[how];
   return {
     label: `Update available: ${version}`,
     medium: "Update available",
     short: "Update",
-    title: `mcpwarp ${version} is out. Opens its release page; nothing is installed.`,
+    title: `mcpwarp ${version} is out. ${leadsTo}`,
   };
+}
+
+/** Whether the update button opens the dialog; otherwise it opens the release page. */
+export function updateInApp(how: UpdateHow): boolean {
+  return how === "install" || how === "move_first";
+}
+
+function failureWords(why: UpdateFailure, path: string): string {
+  switch (why) {
+    case "check":
+      return "mcpwarp couldn't get the update from GitHub. Check your internet connection, or try again later.";
+    case "network":
+      return "The download didn't finish. Check your internet connection and try again.";
+    case "signature":
+      return "The downloaded file didn't pass the safety check, so it was not used. Try again later.";
+    case "disk_full":
+      return "There isn't enough free space on this computer.";
+    case "not_allowed":
+      return "mcpwarp doesn't have permission to replace itself in this folder.";
+    case "withdrawn":
+      return "This version is no longer offered.";
+    case "old_app_moved":
+      return `The update failed partway. Your previous version is now at ${path}. Move it back to Applications before you quit.`;
+    case "other":
+      return "Something went wrong.";
+  }
+}
+
+/** The update dialog in one state. */
+export interface UpdateDialogWords {
+  title: string;
+  lines: string[];
+  /** A link to the release page. Never after a failed safety check: that page could be false too. */
+  link?: string;
+  /** The button that closes the dialog or stops the download. */
+  dismiss?: string;
+  /** The button that installs. */
+  confirm?: string;
+}
+
+/** What the update dialog shows; `current` is the running version. `null`: nothing to show. */
+export function updateDialog({ available, install }: UpdateView, current: string): UpdateDialogWords | null {
+  if (install?.step === "downloading") {
+    const mb = (bytes: number) => Math.round(bytes / 1_000_000);
+    const of = install.total === null ? "" : ` of ${mb(install.total)}`;
+    const amount = install.received > 0 ? ` ${mb(install.received)}${of} MB.` : "";
+    return {
+      title: "Updating mcpwarp",
+      lines: [
+        `Downloading ${install.version}…${amount} Your servers keep running. Closing the window doesn't stop the update.`,
+      ],
+      dismiss: "Cancel",
+    };
+  }
+  if (install?.step === "installing") {
+    return { title: "Updating mcpwarp", lines: ["Installing… mcpwarp will open again by itself."] };
+  }
+  if (install?.step === "failed") {
+    return {
+      title: "The update wasn't installed",
+      lines: [failureWords(install.why, install.path ?? ""), `mcpwarp ${current} keeps running.`],
+      link: install.why === "other" && available ? "Download page" : undefined,
+      dismiss: "Close",
+    };
+  }
+  if (available?.how === "install") {
+    return {
+      title: `Update mcpwarp to ${available.version}?`,
+      lines: [
+        "mcpwarp downloads the update, closes and opens again. Your servers go offline for a moment, and anything they are doing is interrupted. Some apps may need to reconnect.",
+      ],
+      link: "What's new",
+      dismiss: "Not now",
+      confirm: "Install and restart",
+    };
+  }
+  if (available?.how === "move_first") {
+    return {
+      title: "Move mcpwarp to Applications first",
+      lines: [
+        "mcpwarp can't be updated where it is now. Quit it, drag it to your Applications folder, open it from there, then update.",
+      ],
+      dismiss: "Close",
+    };
+  }
+  return null;
 }
 
 /** `stopped`: all traffic stopped by the user (a hollow red dot). */

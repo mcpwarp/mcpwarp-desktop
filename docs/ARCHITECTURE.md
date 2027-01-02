@@ -50,7 +50,7 @@ section describes the parts the app relies on.
 | OAuth client id | `mcpwarp-cli` (public client, PKCE S256 required) | env `MCPWARP_AUTH_CLIENT_ID` |
 | Tunnel | `wss://connect.mcpwarp.io` | env `MCPWARP_CONNECT_URL` |
 | Dashboard | `https://web.mcpwarp.io` | env `MCPWARP_WEB_URL` |
-| Update check | `https://api.github.com/repos/mcpwarp/mcpwarp-desktop/releases/latest` | env `MCPWARP_RELEASES_URL` (not in the advanced settings) |
+| Updates | `https://github.com/mcpwarp/mcpwarp-desktop/releases/latest/download/latest.json` | env `MCPWARP_UPDATE_URL` (https only in release builds; not in the advanced settings) |
 
 Settings must be overridable from the app (hidden "advanced" section is
 fine) so other environments can be tested.
@@ -241,29 +241,83 @@ released on shutdown/Quit. If this system can't hold it, the setting is
 turned back off, saved, and a `notice` says so. Closing a laptop lid still
 sleeps the machine.
 
-### Update check
+### Updates
 
-While "Check for updates" is on (the default), one task asks GitHub for the
-latest published release 30 s after launch (`mcpwarp_core::update`,
-`src-tauri/src/update.rs`). After an answer (newer, not newer, or a 404:
-no published release, which is also what a private repo answers) the next
-check is 24 h later; after a failure (offline, timeout, another error
-status such as a rate limit, an unreadable answer) it is 1 h later, since a
-launch at login may come before the network. The timers count time the
-app is running and awake, so a laptop that sleeps checks less often than
-once a calendar day. A `v<semver>` tag newer than the running version and
-not a pre-release shows "Update available: <version>" in the app bar,
-which opens
-`https://github.com/mcpwarp/mcpwarp-desktop/releases/tag/v<version>`, a
-URL built from the version, never taken from the answer. Nothing is
-downloaded or installed. Failures are silent, logged at debug level only.
-Turning it off aborts the task and clears the notice; turning it on starts
-a new one.
+`src-tauri/src/update.rs`, with `tauri-plugin-updater` called from Rust
+only (the UI has no capability for it).
 
-Privacy: the request is an unauthenticated `GET` to `api.github.com` with
-the app's `User-Agent` (`mcpwarp-desktop/<version>`); GitHub sees that and
-the computer's IP address about once a day (hourly while checks fail). No
+**The check.** While "Check for updates" is on (the default), one task reads
+the `latest.json` of the release GitHub marks as Latest, 30 s after launch.
+After an answer the next check is 24 h later; after a failure (offline,
+timeout, any error status, an unreadable answer) it is 1 h later, since a
+launch at login may come before the network. The timers count time the app
+is running and awake, so a laptop that sleeps checks less often than once a
+calendar day. A newer version shows "Update available: <version>" in the
+app bar; a later answer with nothing newer clears it. Failures are silent,
+logged at debug level only. Turning the setting off aborts the task and
+clears the notice; turning it on starts a new one.
+
+**What the notice leads to** (`how`) depends on how this copy was
+installed: the bundle type Tauri's bundler wrote into the program, and on
+macOS its path.
+
+| Copy | `how` | Click |
+|---|---|---|
+| macOS `.app`, Windows setup.exe, AppImage | `install` | Dialog, then it replaces itself |
+| macOS `.app` on a read-only disk (the DMG, or translocated) | `move_first` | Dialog: move it to Applications first |
+| Windows `.msi` | `setup_exe` | Release page; the setup.exe takes over from the .msi |
+| `.deb`, macOS dev builds, an AppImage unpacked by hand | `download` | Release page |
+
+A Windows or Linux program without a bundle type (a dev build, or one built
+without Tauri's bundler) never shows a notice: `latest.json` has no entry for
+it, so its checks count as failed. Every package of a release has one; the
+build jobs check that.
+
+An AppImage replaces the file `APPIMAGE` names, and only if the AppImage's own
+runtime started the program: it runs from the folder in `APPDIR`, named
+`.mount_…` or `appimage_extracted_…`. A copy unpacked by hand can inherit
+`APPIMAGE` from another AppImage's terminal and would overwrite that file.
+
+The release page is
+`https://github.com/mcpwarp/mcpwarp-desktop/releases/tag/v<version>`, built
+from the version, never taken from the answer.
+
+**The install** starts only from the dialog. It checks again (an even newer
+release is installed instead; none any more is a failure), downloads into
+memory, and checks the signature against the public key in
+`tauri.conf.json` and the signed version against the announced one
+(`requireSignedVersion`). Until then nothing is written. Then:
+
+- macOS, AppImage: replace the files, stop the servers and the tunnel,
+  restart. A failure leaves the servers running.
+- Windows: write the installer, stop the servers and the tunnel (their
+  files are locked while they run), start the installer, exit. If Windows
+  doesn't start it, the app restarts itself.
+
+One install runs at a time. Cancel works until the download is done. An
+install goes on when the window is closed or the setting is turned off, and
+a daily check that ends meanwhile is dropped. Quit during a download writes
+nothing; while files are being replaced Quit waits for that (`replacing` in
+`state.rs`), then exits without restarting. Before handing over, the app
+writes the new version to `updating-to` in its data folder; the next start
+reads and deletes it, shows the window even with `--autostart`, and shows a
+banner if it isn't that version.
+
+There is no way back to an older version, and the app doesn't notice by
+itself that a new version fails to start.
+
+Privacy: unauthenticated `GET`s to `github.com` (which redirects to
+`release-assets.githubusercontent.com`) with the app's `User-Agent`
+(`mcpwarp-desktop/<version>`); GitHub sees that and the computer's IP
+address about once a day (hourly while checks fail), and at an install. No
 token, account or server information is sent.
+
+### Shutdown
+
+Quit and an update both end in `AppState::shutdown`, which has 5 s in all:
+for the config lock, the keep-awake assertion, the tunnel and the servers'
+processes. When the time is up, processes still running are killed by their
+pidfiles and the app goes on to exit.
 
 ## Core <-> UI contract (Tauri)
 
@@ -301,8 +355,12 @@ a no-op while traffic is stopped), `traffic_set_stopped(stopped)` (the kill
 switch; rolled back if saving fails, applied unsaved if the config couldn't
 be read), `settings_get`, `settings_set(urls)`,
 `keep_awake_set(enabled)` (returns `{enabled, held}`; no runtime restart),
-`update_check_set(enabled)` (returns `{enabled, available}`, `available`
-`{version, url}` or `null`),
+`update_check_set(enabled)`, `update_install` (returns at once;
+`update:changed` follows it) and `update_cancel` (also clears a failure), all
+three returning `{enabled, available, install}`: `available`
+`{version, url, how}` or `null`, `install` `null` or `{step}` with `step`
+`downloading` (`version`, `received`, `total`), `installing` or `failed`
+(`why`, `path?`),
 `server_logs(name)`,
 `server_logs_clear(name)`, `copy_to_clipboard(text)`, `open_url(url)`.
 
@@ -316,7 +374,8 @@ Events (Rust → UI): `auth:changed`, `tunnel:state` (Idle/Dialing/Connected/
 Backoff{retry_in}/Closed{fatal, hint}/SignedOut/Stopped), `servers:changed`
 (`{tunnel, servers}`, the full list), `server:log` (`{seq, name, ts, line, source}`, source `app`|`stderr`|`stdout`)
 — bounded ring buffer in Rust, `keep_awake:changed` (`{enabled, held}`),
-`update:changed` (`{enabled, available}`),
+`update:changed` (`{enabled, available, install}`; during a download once
+per megabyte),
 `package:progress` (`{test_id, name, phase, line?}`, PHASE3.md §5),
 `notice` (a message for a dismissible banner, e.g. the config couldn't be
 read or a tray action failed).

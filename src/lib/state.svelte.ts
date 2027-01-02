@@ -53,7 +53,7 @@ class AppStore {
     platform: "macos",
   });
   features = $state<Features>({ runtimes: false });
-  update = $state<UpdateView>({ enabled: true, available: null });
+  update = $state<UpdateView>({ enabled: true, available: null, install: null });
   /** The client last picked in the Connect popover; this session only. */
   connectClient = $state<ConnectClient>("claude");
 
@@ -264,6 +264,15 @@ class AppStore {
     await this.attempt(async () => {
       this.update = await api.updateCheckSet(enabled);
     });
+  }
+
+  /** The new state arrives as `update:changed`, for `cancelUpdate` too. */
+  async installUpdate() {
+    await this.attempt(() => api.updateInstall());
+  }
+
+  async cancelUpdate() {
+    await this.attempt(() => api.updateCancel());
   }
 
   async loadLogs(name: string) {

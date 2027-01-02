@@ -2,15 +2,18 @@
   import { flushSync, tick } from "svelte";
   import { DOCS_URL } from "$lib/docs";
   import { app } from "$lib/state.svelte";
-  import { LABELS, appStatus, updateWords } from "$lib/words";
+  import { LABELS, appStatus, updateInApp, updateWords } from "$lib/words";
 
   let {
     onsettings,
     onsignout,
+    onupdate,
   }: {
     onsettings: () => void;
     /** Asks to sign out; the page shows the confirmation. */
     onsignout: () => void;
+    /** Asks to install the update; the page shows the dialog. */
+    onupdate: () => void;
   } = $props();
 
   const status = $derived(appStatus(app.auth, app.tunnel, app.servers, app.retryAt, app.now));
@@ -20,8 +23,11 @@
   const spoken = $derived(
     app.tunnel.state === "backoff" && status.tone === "busy" ? "Reconnecting" : status.word,
   );
-  const update = $derived(app.update.available);
-  const updateText = $derived(update ? updateWords(update.version) : null);
+  // Plain values, so the progress of a download doesn't measure the bar again.
+  const updateVersion = $derived(app.update.available?.version);
+  const updateHow = $derived(app.update.available?.how);
+  const updateText = $derived(updateVersion && updateHow ? updateWords(updateVersion, updateHow) : null);
+  const updateAsks = $derived(updateHow !== undefined && updateInApp(updateHow));
   let reconnecting = $state(false);
   let height = $state(0);
 
@@ -76,6 +82,11 @@
     await app.reconnect();
     reconnecting = false;
   }
+
+  function onUpdateClick() {
+    if (updateAsks) onupdate();
+    else if (app.update.available) app.open(app.update.available.url);
+  }
 </script>
 
 <header class="bar" bind:offsetHeight={height}>
@@ -97,16 +108,18 @@
       <span class="detail" title={status.detail} aria-hidden="true" bind:this={detailEl}>{status.detail}</span>
     {/if}
     <span class="end">
-      {#if update && updateText}
+      {#if updateText}
         <button
           class="btn update"
           type="button"
           title={updateText.title}
           aria-label={updateText.label}
-          onclick={() => app.open(update.url)}
+          aria-haspopup={updateAsks ? "dialog" : undefined}
+          onclick={onUpdateClick}
         >
           {#if squeeze < MOST_SQUEEZED}
-            {[updateText.label, updateText.medium, updateText.short][squeeze]} <span aria-hidden="true">↗</span>
+            {[updateText.label, updateText.medium, updateText.short][squeeze]}
+            {#if !updateAsks}<span aria-hidden="true">↗</span>{/if}
           {:else}
             <svg
               viewBox="0 0 24 24"

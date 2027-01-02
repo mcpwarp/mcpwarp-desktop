@@ -986,6 +986,19 @@ pub async fn update_check_set(
     state.set_update_check(&app, enabled).await
 }
 
+/// Downloads and installs the update, then restarts mcpwarp. Returns at
+/// once; `update:changed` follows it.
+#[tauri::command]
+pub async fn update_install(app: AppHandle, state: State<'_, AppState>) -> Res<UpdateView> {
+    Ok(state.updates().install(&app))
+}
+
+/// Stops the download, or clears the failure.
+#[tauri::command]
+pub fn update_cancel(app: AppHandle, state: State<'_, AppState>) -> UpdateView {
+    state.updates().cancel(&app)
+}
+
 fn validate_urls(u: UrlEdit) -> Res<UrlEdit> {
     fn check(label: &str, v: Option<String>, schemes: &[&str]) -> Res<Option<String>> {
         let Some(v) = v else { return Ok(None) };

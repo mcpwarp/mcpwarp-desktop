@@ -74,7 +74,8 @@ pub fn run() {
     let builder = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_dialog::init());
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_autostart::init(
         tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -115,6 +116,8 @@ pub fn run() {
             commands::keep_awake_set,
             commands::presence_set,
             commands::update_check_set,
+            commands::update_install,
+            commands::update_cancel,
             commands::app_quit,
             commands::server_logs,
             commands::server_logs_clear,
@@ -152,6 +155,7 @@ pub fn run() {
                 .ok_or("setup ran twice")??;
             let data_dir = app.path().app_data_dir()?;
             let cache_dir = app.path().app_cache_dir()?;
+            let expected = update::take_expected(&data_dir);
             let (runtimes, runtimes_dir) = runtimes::resolve(app.handle());
             tracing::info!(
                 dir = ?runtimes_dir,
@@ -165,6 +169,13 @@ pub fn run() {
                 AppState::new(&handle, config_path, loaded, data_dir, cache_dir, runtimes)
             })?;
             let presence = tauri::async_runtime::block_on(state.presence());
+            let current = app.package_info().version.to_string();
+            if let Some(banner) = expected
+                .as_deref()
+                .and_then(|v| update::not_updated(v, &current))
+            {
+                state.notify(app.handle(), banner);
+            }
             app.manage(state);
             tray::init_presence(app, presence);
 
@@ -172,7 +183,9 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 handle.state::<AppState>().boot(&handle).await;
             });
-            if !std::env::args().any(|a| a == AUTOSTART_ARG) {
+            // A restart for an update passes the argument on, but the user is
+            // waiting for the window.
+            if expected.is_some() || !std::env::args().any(|a| a == AUTOSTART_ARG) {
                 show_main_window(app.handle());
             } else if keep_in_taskbar(app.handle())
                 && let Some(w) = app.get_webview_window(MAIN_WINDOW)

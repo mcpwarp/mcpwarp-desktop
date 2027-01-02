@@ -13,7 +13,8 @@
   import LogsDrawer from "$lib/components/LogsDrawer.svelte";
   import ServerSettingsSheet from "$lib/components/ServerSettingsSheet.svelte";
   import Sheet from "$lib/components/Sheet.svelte";
-  import { LABELS } from "$lib/words";
+  import UpdateDialog from "$lib/components/UpdateDialog.svelte";
+  import { LABELS, updateInApp } from "$lib/words";
 
   /** The Add server sheet, and the step it opens on. */
   let adding = $state<"choose" | "form" | "command" | "package" | null>(null);
@@ -25,6 +26,7 @@
   let logsReturn = $state<HTMLElement | undefined>();
   let confirmSignOut = $state(false);
   let signingOut = $state(false);
+  let askUpdate = $state(false);
   let failed = $state<string | null>(null);
 
   onMount(() => {
@@ -56,6 +58,17 @@
     }
   });
 
+  // An install shows its dialog whether or not this window asked for it.
+  const updateOpen = $derived(
+    app.update.install !== null ||
+      (askUpdate && app.update.available !== null && updateInApp(app.update.available.how)),
+  );
+  // The notice went away while the dialog was asking: it must not come
+  // back by itself with the next one.
+  $effect(() => {
+    if (!updateOpen) askUpdate = false;
+  });
+
   async function signOut() {
     signingOut = true;
     await app.signOut();
@@ -68,10 +81,19 @@
 
 <div
   class="app"
-  inert={adding !== null || settingsOpen || logsFor !== null || serverSettings !== null || confirmSignOut}
+  inert={adding !== null ||
+    settingsOpen ||
+    logsFor !== null ||
+    serverSettings !== null ||
+    confirmSignOut ||
+    updateOpen}
 >
   {#if app.loaded && !failed}
-    <AppBar onsettings={() => (settingsOpen = true)} onsignout={() => (confirmSignOut = true)} />
+    <AppBar
+      onsettings={() => (settingsOpen = true)}
+      onsignout={() => (confirmSignOut = true)}
+      onupdate={() => (askUpdate = true)}
+    />
   {/if}
   <div class="content">
     {#each app.banners as b (b)}
@@ -157,6 +179,9 @@
         <button class="btn danger" type="button" disabled={signingOut} onclick={signOut}>{LABELS.signOut}</button>
       {/snippet}
     </Sheet>
+  {/if}
+  {#if updateOpen}
+    <UpdateDialog onclose={() => (askUpdate = false)} />
   {/if}
 </div>
 {#if settingsOpen}

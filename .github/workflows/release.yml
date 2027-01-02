@@ -3,9 +3,10 @@
 # decision 4; no macOS x86_64).
 #
 # A `v*` tag push builds every row into one draft GitHub release, with the
-# Apple signing secrets from the `release` environment (unsigned while they
-# don't exist), then checks the draft holds every installer and adds a copy
-# of each under a name without the version. A manual run builds the rows
+# Apple signing secrets from the `release` environment (it fails without
+# them), then checks the draft holds every installer as it was built, adds a
+# copy of each under a name without the version, signs the in-app updates
+# and adds their `latest.json`. A manual run builds the rows
 # "platforms" picks, unsigned, and keeps each row's installers as a
 # workflow artifact for 3 days; with "signed" ticked it is a signed dry run
 # instead: the macOS build alone, signed and notarized with the `release`
@@ -76,6 +77,11 @@ jobs:
           fi
           echo "version=$conf" >> "$GITHUB_OUTPUT"
 
+      # An app built with a wrong key or address could never update itself.
+      - name: The app's update settings
+        if: github.event_name == 'push'
+        run: bash scripts/updates.sh pubkey
+
       # The build rows "platforms" picks (a whole OS or one stage; tag pushes
       # take all), and only the macOS ones for a signed dry run (nothing
       # else signs yet). Built here because a matrix `exclude` can't drop
@@ -123,9 +129,16 @@ jobs:
           if releases | grep -q '^false '; then
             echo "::error::$tag is already published; bump the version instead of rebuilding a published release"; exit 1
           fi
+          # A pre-release: GitHub can't make it Latest, which would offer it
+          # to every installed app, until someone unticks that.
           id=$(find_id)
-          if [ -z "$id" ]; then
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+          if [ -n "$id" ]; then
+            # Without tag_name GitHub would take the tag off the draft.
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" \
+              -f tag_name="$tag" -F prerelease=true \
+              --jq '"reusing the draft for \(.tag_name), pre-release: \(.prerelease)"'
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --prerelease --verify-tag \
               --title "mcpwarp $VERSION" --notes "Draft: check the installers, then publish."
             id=$(find_id)
             # The list can lag a moment behind the create.
@@ -137,6 +150,14 @@ jobs:
           if [ -z "$id" ]; then
             echo "::error::couldn't find the draft release for $tag"; exit 1
           fi
+          # An earlier run's signatures don't fit the files this run uploads;
+          # `finalize` writes new ones at its end.
+          old=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets?per_page=100" --paginate \
+            --jq '.[] | select(.name == "latest.json") | .id')
+          for asset in $old; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset"
+            echo "deleted the earlier latest.json"
+          done
           echo "release $tag: id $id"
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
@@ -200,12 +221,11 @@ jobs:
       # APPLE_SIGNING_IDENTITY makes it run `codesign -s ""`, empty APPLE_ID/
       # APPLE_PASSWORD/APPLE_TEAM_ID make it try to notarize. Missing secrets
       # expand to "", so they are never put in `env:` directly; only the
-      # non-empty ones are exported here. A tag run without them builds
-      # unsigned; a signed dry run fails instead, since signing is its point.
+      # non-empty ones are exported here. Without them the run fails: an
+      # installed app takes an update only from the same signer.
       - name: Signing secrets (macOS)
         if: runner.os == 'macOS' && (github.event_name == 'push' || inputs.signed)
         env:
-          SIGNED: ${{ inputs.signed == true }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -217,11 +237,7 @@ jobs:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: |
           if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
-            if [ "$SIGNED" = true ]; then
-              echo "::error::Signed dry run, but APPLE_CERTIFICATE or APPLE_SIGNING_IDENTITY didn't reach the job (release environment secrets)."; exit 1
-            fi
-            echo "::notice::No Apple signing secrets: building an unsigned app."
-            exit 0
+            echo "::error::APPLE_CERTIFICATE or APPLE_SIGNING_IDENTITY didn't reach the job (release environment secrets)."; exit 1
           fi
           trap 'rm -f "$RUNNER_TEMP/certificate.p12"' EXIT
           # The certificate goes into a keychain of our own, before anything
@@ -244,8 +260,7 @@ jobs:
           security find-identity -v -p codesigning "$keychain"
           echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
           # Notarization: the App Store Connect API key when all three of its
-          # secrets are there, else the Apple ID trio; Tauri skips it (with a
-          # warning) when neither set is exported. The .p8 stays in
+          # secrets are there, else the Apple ID trio. The .p8 stays in
           # RUNNER_TEMP until `tauri build`; the runner wipes it after the job.
           if [ -n "$APPLE_API_ISSUER" ] && [ -n "$APPLE_API_KEY" ] && [ -n "$APPLE_API_KEY_P8" ]; then
             key_path="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY.p8"
@@ -262,10 +277,8 @@ jobs:
               echo "APPLE_PASSWORD=$APPLE_PASSWORD"
               echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
             } >> "$GITHUB_ENV"
-          elif [ "$SIGNED" = true ]; then
-            echo "::error::Signed dry run without complete notarization credentials (APPLE_API_* or APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID)."; exit 1
           else
-            echo "::warning::No complete notarization credentials (APPLE_API_* or APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID): the app is signed but not notarized."
+            echo "::error::No complete notarization credentials (APPLE_API_* or APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID)."; exit 1
           fi
 
       # Order: stage and sign the runtimes (sign-runtimes.sh runs inside
@@ -306,11 +319,25 @@ jobs:
           app=target/$TARGET/release/bundle/macos/mcpwarp.app
           sh scripts/check-notices.sh "$app/Contents/Resources/notices/THIRD-PARTY-NOTICES.txt" "$(basename "$app")"
 
+      # In-app updates install this archive, which tauri-action made for the
+      # release, not the DMG.
+      - name: The update archive holds a signed, notarized app (macOS)
+        if: runner.os == 'macOS' && github.event_name == 'push'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          dir=$(mktemp -d)
+          tar -xzf "target/$TARGET/release/bundle/macos/mcpwarp.app.tar.gz" -C "$dir"
+          codesign --verify --deep --strict --verbose=2 "$dir/mcpwarp.app"
+          spctl -a -vv "$dir/mcpwarp.app"
+          xcrun stapler validate "$dir/mcpwarp.app"
+          rm -rf "$dir"
+
       # Tauri notarizes and staples the .app, not the DMG around it. Notarize
       # and staple the DMG too.
       - name: Notarize the DMG (macOS)
         id: dmg
-        if: runner.os == 'macOS' && (github.event_name == 'push' || inputs.signed) && (env.APPLE_API_KEY_PATH != '' || env.APPLE_ID != '')
+        if: runner.os == 'macOS' && (github.event_name == 'push' || inputs.signed)
         run: |
           dmg=$(printf '%s\n' target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -1)
           test -f "$dmg" || { echo "::error::no DMG under target/${{ matrix.target }}/release/bundle/dmg"; exit 1; }
@@ -368,8 +395,9 @@ jobs:
       # Ubuntu packages it took files from (scripts/appimage-sources.sh, on
       # this runner, whose dpkg knows them; it asks Launchpad that each
       # source version is in Ubuntu's archive) lands next to it as
-      # <AppImage>.sources.txt.
-      - name: Exec bits, notices and sources list in the deb and the AppImage (Linux)
+      # <AppImage>.sources.txt. The bundle type in the program decides how
+      # the app updates.
+      - name: Exec bits, notices, bundle type and sources list in the deb and the AppImage (Linux)
         if: runner.os == 'Linux'
         env:
           TARGET: ${{ matrix.target }}
@@ -382,6 +410,7 @@ jobs:
           debdir=$(mktemp -d)
           dpkg-deb -x "$deb" "$debdir"
           sh scripts/check-notices.sh "$debdir/usr/lib/mcpwarp/notices/THIRD-PARTY-NOTICES.txt" "$(basename "$deb")" || bad=1
+          bash scripts/updates.sh marker "$debdir/usr/bin/mcpwarp" DEB || bad=1
           rm -rf "$debdir"
           deb_bad=0
           for b in $bins; do
@@ -419,6 +448,7 @@ jobs:
             (cd "$dir/squashfs-root" && find usr/lib/mcpwarp -maxdepth 4 -exec ls -ld {} +) || ls -l "$dir/squashfs-root" "$dir/squashfs-root/usr/lib" || true
           fi
           sh scripts/check-notices.sh "$root/notices/THIRD-PARTY-NOTICES.txt" "$(basename "$appimage")" || bad=1
+          bash scripts/updates.sh marker "$dir/squashfs-root/usr/bin/mcpwarp" APP || bad=1
           bash scripts/appimage-sources.sh "$dir/squashfs-root" "$appimage" "$appimage.sources.txt" || bad=1
           rm -rf "$dir"
           exit "$bad"
@@ -451,7 +481,7 @@ jobs:
       # stage the installers take, so its manifest must name this row's
       # triple, and the tools must run on this machine. The notices file is
       # checked there too; the installers take it from the same source
-      # folder, but are not opened here.
+      # folder, and only the next step opens them.
       - name: Bundled runtimes match the target, notices present (Windows)
         if: runner.os == 'Windows'
         env:
@@ -465,6 +495,45 @@ jobs:
           "$dir/uv/uv.exe" --version || { echo "::error::bundled uv.exe doesn't run"; bad=1; }
           sh scripts/check-notices.sh "target/$TARGET/release/notices/THIRD-PARTY-NOTICES.txt" "target/$TARGET/release" || bad=1
           exit "$bad"
+
+      # The bundle type in the program decides how the app updates. The .msi
+      # names its files by their id in Tauri's template: `Path` is the exe.
+      # Some 7-Zip versions unpack it and still report an error, so there
+      # only the result counts.
+      - name: Bundle type in both installers (Windows)
+        if: runner.os == 'Windows'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bundle=target/$TARGET/release/bundle
+          dir=$(mktemp -d)
+          bad=0
+          7z e -y -o"$dir/nsis" "$bundle"/nsis/*-setup.exe mcpwarp.exe >/dev/null || bad=1
+          bash scripts/updates.sh marker "$dir/nsis/mcpwarp.exe" NSS || bad=1
+          7z e -y -o"$dir/msi" "$bundle"/msi/*.msi Path >/dev/null || true
+          bash scripts/updates.sh marker "$dir/msi/Path" MSI || bad=1
+          rm -rf "$dir"
+          exit "$bad"
+
+      # `finalize` signs only files that are still as this job made them.
+      - name: Checksums
+        if: github.event_name == 'push'
+        env:
+          TARGET: ${{ matrix.target }}
+          STAGE: ${{ matrix.stage }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          bash scripts/updates.sh sums "target/$TARGET/release/bundle" "$VERSION" | tee "checksums-$STAGE.txt"
+          test -s "checksums-$STAGE.txt" || { echo "::error::no release files under target/$TARGET/release/bundle"; exit 1; }
+
+      - name: Keep the checksums
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checksums-${{ matrix.stage }}
+          path: checksums-${{ matrix.stage }}.txt
+          if-no-files-found: error
+          overwrite: true
 
       # After every check, so a failed build keeps nothing. One artifact per
       # row; each row's bundles match only its own patterns. Installers are
@@ -491,19 +560,23 @@ jobs:
 
   # Tag runs, once every build row has uploaded. The copies under stable names
   # make `releases/latest/download/mcpwarp_<suffix>` point at the release
-  # GitHub marks as Latest (not a draft, not a prerelease). The release
-  # stays a draft; a human publishes it.
+  # GitHub marks as Latest (not a draft, not a prerelease), and so does
+  # `latest.json`, which installed apps read. The release stays a draft; a
+  # human publishes it. Only "Sign the updates" may see the two updater
+  # secrets, and it sees no token.
   finalize:
     needs: [prepare, build]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    environment: release
     permissions:
       contents: write
+      actions: read
     env:
-      GH_TOKEN: ${{ github.token }}
       RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
       VERSION: ${{ needs.prepare.outputs.version }}
+      FILES: ${{ github.workspace }}/release-files
       # Every installer a release holds is `mcpwarp_<v>_<suffix>`; its stable
       # copy is `mcpwarp_<suffix>`.
       INSTALLERS: >-
@@ -514,43 +587,80 @@ jobs:
       # packages each AppImage takes files from (THIRD-PARTY-NOTICES.txt).
       SOURCES: >-
         amd64.AppImage.sources.txt aarch64.AppImage.sources.txt
+      # The app that in-app updates install on macOS; no stable copy either.
+      ARCHIVE: aarch64.app.tar.gz
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       # The copies are replaced by delete and upload, which would break the
       # public download links for a moment on a published release.
       - name: The release is still a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq .draft) || draft="unknown (lookup failed)"
           if [ "$draft" != true ]; then
             echo "::error::release $RELEASE_ID is not a draft (draft: $draft); finalize only changes drafts"; exit 1
           fi
 
-      - name: Every installer is in the draft
+      # Downloads each file once; the steps below use these. Each must have
+      # the sha256 its build job recorded: an asset swapped in the draft is
+      # neither copied nor signed.
+      - name: Every file is in the draft, as it was built
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" -p 'checksums-*' -D "$RUNNER_TEMP/checksums" \
+            || { echo "::error::downloading the builds' checksums failed"; exit 1; }
+          # "<name> <id>" lines.
           assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --paginate \
-            --jq '.[] | select(.state == "uploaded") | .name') \
+            --jq '.[] | select(.state == "uploaded") | "\(.name) \(.id)"') \
             || { echo "::error::listing the assets of release $RELEASE_ID failed"; exit 1; }
           bad=0
-          for s in $INSTALLERS $SOURCES; do
+          for s in $SOURCES; do
             name="mcpwarp_${VERSION}_$s"
-            if grep -qxF "$name" <<<"$assets"; then
+            if grep -qF "$name " <<<"$assets"; then
               echo "found $name"
             else
               echo "::error::missing from the draft release: $name"; bad=1
             fi
           done
+          mkdir "$FILES"
+          names=()
+          for s in $INSTALLERS $ARCHIVE; do
+            name="mcpwarp_${VERSION}_$s"
+            id=$(awk -v n="$name" '$1 == n { print $2; exit }' <<<"$assets")
+            if [ -z "$id" ]; then
+              echo "::error::missing from the draft release: $name"; bad=1; continue
+            fi
+            if ! curl -fsSL -o "$FILES/$name" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/octet-stream" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$id"; then
+              echo "::error::$name: download of asset $id failed"; bad=1; continue
+            fi
+            names+=("$name")
+          done
+          if [ "${#names[@]}" -gt 0 ]; then
+            bash scripts/updates.sh compare "$FILES" "$RUNNER_TEMP/checksums" "${names[@]}" || bad=1
+          fi
           exit "$bad"
 
       # Replaces a stable copy left by an earlier attempt, only while the
-      # release is still a draft (it may be published meanwhile). The size is
-      # always compared; the sha256 only where GitHub reports a digest (for
-      # the original, and for the copy, asked again by id if the upload's
-      # answer has none). A copy that fails the checks is deleted again.
-      # Every failure is reported, then the next file.
+      # release is still a draft (it may be published meanwhile). The copy's
+      # size is always compared; its sha256 only where GitHub reports a
+      # digest (asked again by id if the upload's answer has none). A copy
+      # that fails the checks is deleted again. Every failure is reported,
+      # then the next file.
       - name: Copies under stable names
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # "<name> <id> <size> <digest or ->" lines.
+          # "<name> <id>" lines.
           assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --paginate \
-            --jq '.[] | "\(.name) \(.id) \(.size) \(.digest // "-")"') \
+            --jq '.[] | "\(.name) \(.id)"') \
             || { echo "::error::listing the assets of release $RELEASE_ID failed"; exit 1; }
           # Reports $2 for the copy $1 (asset id $3) and deletes that copy.
           discard() {
@@ -558,30 +668,12 @@ jobs:
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$3" \
               || echo "::error::$1: deleting the bad copy (asset $3) failed"
           }
-          # Copies release asset $1 to the name $2 through the file $3;
-          # returns 1 after an ::error:: on the first thing that fails.
+          # Uploads the file $1 under the name $2; returns 1 after an ::error::
+          # on the first thing that fails.
           copy() {
-            local name=$1 stable=$2 file=$3 id size digest sha draft old answer new_id new_digest checked
-            if ! read -r id size digest < <(awk -v n="$name" '$1 == n { print $2, $3, $4; exit }' <<<"$assets"); then
-              echo "::error::$name: not in the release's asset list"; return 1
-            fi
-            if ! curl -fsSL -o "$file" \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/octet-stream" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$id"; then
-              echo "::error::$name: download of asset $id failed"; return 1
-            fi
-            if [ "$(stat -c %s "$file")" != "$size" ]; then
-              echo "::error::$name: download is $(stat -c %s "$file") bytes, the asset $size"; return 1
-            fi
+            local name=$1 stable=$2 file="$FILES/$1" size sha draft old answer new_id new_digest checked
+            size=$(stat -c %s "$file")
             sha="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
-            if [ "$digest" = "-" ]; then
-              checked="original: size only, GitHub reports no digest"
-            elif [ "$digest" = "$sha" ]; then
-              checked="original: size and sha256"
-            else
-              echo "::error::$name: download has $sha, the asset $digest"; return 1
-            fi
             draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq .draft) || draft="unknown (lookup failed)"
             if [ "$draft" != true ]; then
               echo "::error::$stable: release $RELEASE_ID is not a draft (draft: $draft); nothing deleted"; return 1
@@ -609,18 +701,62 @@ jobs:
               fi
             fi
             if [ -z "$new_digest" ]; then
-              checked="$checked; copy: size only, GitHub reports no digest"
+              checked="size only, GitHub reports no digest"
             elif [ "$new_digest" = "$sha" ]; then
-              checked="$checked; copy: size and sha256"
+              checked="size and sha256"
             else
               discard "$stable" "GitHub reports $new_digest, $name has $sha" "$new_id"; return 1
             fi
-            echo "copied $name to $stable ($size bytes, $sha; $checked)"
+            echo "copied $name to $stable ($size bytes, $sha; checked: $checked)"
           }
           bad=0
           for s in $INSTALLERS; do
-            file="$RUNNER_TEMP/mcpwarp_$s"
-            copy "mcpwarp_${VERSION}_$s" "mcpwarp_$s" "$file" || bad=1
-            rm -f "$file"
+            copy "mcpwarp_${VERSION}_$s" "mcpwarp_$s" || bad=1
           done
           exit "$bad"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Tools that sign and verify
+        run: |
+          pnpm install --frozen-lockfile
+          sudo apt-get update
+          sudo apt-get install -y minisign
+
+      - name: Sign the updates
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bash scripts/updates.sh sign "$FILES" "$VERSION"
+
+      # With the public key the installed apps have, from the tagged commit.
+      - name: The app will accept every update
+        run: bash scripts/updates.sh verify "$FILES" "$VERSION"
+
+      - name: latest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/updates.sh manifest "$FILES" "$VERSION" "$RUNNER_TEMP/latest.json"
+          draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq .draft) || draft="unknown (lookup failed)"
+          if [ "$draft" != true ]; then
+            echo "::error::release $RELEASE_ID is not a draft (draft: $draft); latest.json not uploaded"; exit 1
+          fi
+          old=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --paginate \
+            --jq '.[] | select(.name == "latest.json") | .id')
+          for id in $old; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+          done
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data-binary @"$RUNNER_TEMP/latest.json" \
+            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=latest.json" \
+            | jq -r '"uploaded \(.name) (\(.size) bytes)"'

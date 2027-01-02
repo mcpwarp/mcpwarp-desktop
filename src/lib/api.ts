@@ -252,16 +252,41 @@ export interface KeepAwakeView {
   held: boolean;
 }
 
+/**
+ * What a newer release leads to for this copy: `install` replaces it,
+ * `move_first` can't where the app is now (macOS), `setup_exe` and
+ * `download` open the release page.
+ */
+export type UpdateHow = "install" | "move_first" | "setup_exe" | "download";
+
 /** A newer mcpwarp release; `url` is its release page. */
 export interface AvailableUpdate {
   version: string;
   url: string;
+  how: UpdateHow;
 }
 
-/** The daily update check, and what it found. Turning it off clears `available`. */
+export type UpdateFailure =
+  | "check"
+  | "network"
+  | "signature"
+  | "disk_full"
+  | "not_allowed"
+  | "withdrawn"
+  | "old_app_moved"
+  | "other";
+
+/** An update being installed; `received` and `total` in bytes, `path` where the previous app is now. */
+export type UpdateInstall =
+  | { step: "downloading"; version: string; received: number; total: number | null }
+  | { step: "installing" }
+  | { step: "failed"; why: UpdateFailure; path?: string };
+
+/** The daily update check, what it found, and the install. Turning it off clears `available`. */
 export interface UpdateView {
   enabled: boolean;
   available: AvailableUpdate | null;
+  install: UpdateInstall | null;
 }
 
 /** Rust's `std::env::consts::OS` for the platforms mcpwarp ships on. */
@@ -456,6 +481,10 @@ export const api = {
     invoke<PresenceView>("presence_set", { icon: edit.icon ?? null, trayOnly: edit.trayOnly ?? null }),
   /** Off stops the checks and clears a shown notice; on checks again shortly. */
   updateCheckSet: (enabled: boolean) => invoke<UpdateView>("update_check_set", { enabled }),
+  /** Downloads and installs the update, then restarts mcpwarp; follow it with `update:changed`. */
+  updateInstall: () => invoke<UpdateView>("update_install"),
+  /** Stops the download, or clears the failure. */
+  updateCancel: () => invoke<UpdateView>("update_cancel"),
 
   /** Same as the tray's Quit: closes the tunnel, stops servers, exits. */
   appQuit: () => invoke<void>("app_quit"),

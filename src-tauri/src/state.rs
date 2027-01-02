@@ -15,7 +15,7 @@
 //! kill switch agree; every runtime is spawned with it. Keep awake: the
 //! assertion follows [`should_hold`], re-evaluated by
 //! [`AppState::reconcile_keep_awake`] whenever one of its inputs changes.
-//! Update check: on unless `skip_update_check`; see [`UpdateCheck`].
+//! Update check: on unless `skip_update_check`; see [`Updates`].
 //!
 //! Child processes: one [`ProcessManager`] for the app's lifetime, shared
 //! by every runtime, so an endpoint restart keeps children running. They
@@ -58,14 +58,15 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::awake::{Awake, should_hold};
 use crate::events::{self, AuthChanged, FlowOutcome};
 use crate::tray::{self, PresenceView, TRAY_ONLY_SUPPORTED, Tray};
-use crate::update::{UpdateCheck, UpdateView};
+use crate::update::{UpdateView, Updates};
 
 const TOO_NEW: &str = "This settings file was made by a newer mcpwarp.";
 const KEEP_AWAKE_FAILED: &str = "Couldn't keep this computer awake on this system.";
 const TRAFFIC_STOP_UNSAVED: &str = "Traffic stopped, but the setting can't be saved because the settings file couldn't be read. It will start again next launch.";
 
-/// How long quitting or restarting waits for the tunnel to close; above
-/// the engine's own `SHUTDOWN_BUDGET` (unregister wait + graceful close).
+/// How long quitting or restarting waits for the tunnel to close, and a
+/// shutdown for everything else; above the engine's own `SHUTDOWN_BUDGET`
+/// (unregister wait + graceful close).
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Rejected servers are retried at most this often when the window gains
 /// focus (the user may be back from fixing the cause on the dashboard).
@@ -105,11 +106,14 @@ pub struct AppState {
     /// Startup notices not yet handed to the UI.
     notices: std::sync::Mutex<Vec<String>>,
     last_focus_retry: std::sync::Mutex<Option<Instant>>,
-    quitting: AtomicBool,
+    /// Whoever sets it ends the app: Quit, or an update that restarts it.
+    pub(crate) quitting: AtomicBool,
+    /// Held while an update replaces the app's files; Quit waits for it.
+    pub(crate) replacing: tokio::sync::Mutex<()>,
     shutdown_once: tokio::sync::OnceCell<()>,
     shut_down: AtomicBool,
     awake: Awake,
-    update: UpdateCheck,
+    update: Updates,
 }
 
 /// What `snapshot` returns: everything the UI rebuilds from.
@@ -254,10 +258,11 @@ impl AppState {
             notices: std::sync::Mutex::new(Vec::new()),
             last_focus_retry: std::sync::Mutex::new(None),
             quitting: AtomicBool::new(false),
+            replacing: tokio::sync::Mutex::new(()),
             shutdown_once: tokio::sync::OnceCell::new(),
             shut_down: AtomicBool::new(false),
             awake: Awake::new(),
-            update: UpdateCheck::default(),
+            update: Updates::default(),
         };
         state.update.set(app, check_updates);
         // A config moved aside or from a newer app: its servers aren't
@@ -304,6 +309,10 @@ impl AppState {
 
     pub fn runtimes(&self) -> &Runtimes {
         &self.runtimes
+    }
+
+    pub fn updates(&self) -> &Updates {
+        &self.update
     }
 
     pub async fn servers_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -870,19 +879,24 @@ impl AppState {
     }
 
     /// Unregisters, closes the tunnel (bounded), then exits. Idempotent.
-    pub fn quit(&self, app: &AppHandle) {
+    /// Waits first for files an update is replacing: exiting halfway could
+    /// leave a cut-off AppImage.
+    pub fn quit<R: tauri::Runtime>(&self, app: &AppHandle<R>) {
         if self.quitting.swap(true, Ordering::SeqCst) {
             return;
         }
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let state = app.state::<AppState>();
+            drop(state.replacing.lock().await);
             state.shutdown().await;
             app.exit(0);
         });
     }
 
-    /// Runs once; concurrent and later callers wait for that one run.
+    /// Runs once; concurrent and later callers wait for that one run. Takes
+    /// at most [`SHUTDOWN_TIMEOUT`], whatever hangs: the app can only exit
+    /// or restart after it.
     pub async fn shutdown(&self) {
         self.shutdown_once
             .get_or_init(|| async {
@@ -892,28 +906,19 @@ impl AppState {
                 // blocked waiting for this very shutdown.
                 rt.forwarder.abort();
                 self.cancel_device_flow();
-                {
-                    // Under the lock, so a reconcile in flight can't take
-                    // it again after this.
-                    let _cfg = self.config.lock().await;
-                    self.awake.release().await;
-                }
                 // A package test (its installer or its child) stops too;
                 // the manager's shutdown waits for it inside the bound.
                 self.processes.cancel_tests();
-                // The tunnel and the children go at the same time, in one
-                // bound.
                 let both = async { tokio::join!(rt.engine.shutdown(), self.processes.shutdown()) };
-                match tokio::time::timeout(SHUTDOWN_TIMEOUT, both).await {
-                    Ok(_) => tracing::info!("tunnel closed and servers stopped"),
-                    Err(_) => {
-                        // Out of time: kill what is left now, by pidfile.
-                        let killed = self.processes.kill_leftovers();
-                        tracing::warn!(
-                            ?killed,
-                            "tunnel or servers did not stop within {SHUTDOWN_TIMEOUT:?}"
-                        );
-                    }
+                if stop_in_time(&self.config, self.awake.release(), both).await {
+                    tracing::info!("tunnel closed and servers stopped");
+                } else {
+                    // Out of time: kill what is left now, by pidfile.
+                    let killed = self.processes.kill_leftovers();
+                    tracing::warn!(
+                        ?killed,
+                        "tunnel or servers did not stop within {SHUTDOWN_TIMEOUT:?}"
+                    );
                 }
                 self.shut_down.store(true, Ordering::SeqCst);
             })
@@ -923,6 +928,24 @@ impl AppState {
     pub fn is_shut_down(&self) -> bool {
         self.shut_down.load(Ordering::SeqCst)
     }
+}
+
+/// Runs `servers` (the tunnel and the children) and `sleep_again` (the
+/// keep-awake release) at the same time and in one bound. Returns whether
+/// both finished.
+async fn stop_in_time(
+    config: &tokio::sync::Mutex<AppConfig>,
+    sleep_again: impl Future,
+    servers: impl Future,
+) -> bool {
+    let release = async {
+        // Under the lock, so a reconcile in flight can't take it again
+        // after this.
+        let _cfg = config.lock().await;
+        sleep_again.await;
+    };
+    let both = async { tokio::join!(servers, release) };
+    tokio::time::timeout(SHUTDOWN_TIMEOUT, both).await.is_ok()
 }
 
 /// Whether the servers still wait for the start that reading the stored
@@ -1244,6 +1267,69 @@ pub fn emit_flow(app: &AppHandle, status: AuthStatus, outcome: FlowOutcome) {
     );
 }
 
+#[cfg(all(test, not(windows)))]
+impl AppState {
+    /// For a mock app: signed out, with no servers, and without the keychain. Must run
+    /// inside Tauri's async runtime.
+    pub(crate) fn idle(dir: &Path) -> Self {
+        let logs = LogBook::default();
+        let store = || Arc::new(mcpwarp_core::auth::MemoryStore::new());
+        let processes = ProcessManager::new(
+            Arc::new(ProcessLauncher::default()),
+            Dirs {
+                run: dir.join("run"),
+                servers: dir.join("servers"),
+                data: dir.into(),
+                cache: dir.join("cache"),
+            },
+            Arc::new(KeychainSecrets::new(mcpwarp_core::auth::MemoryStore::new())),
+            logs.clone(),
+        );
+        let endpoints = Endpoints::default();
+        let auth = AuthManager::new(AuthConfig::from_endpoints(&endpoints), store()).unwrap();
+        let engine = EngineHandle::spawn(EngineOptions {
+            connector: Arc::new(WsMixerConnector {
+                url: endpoints.connect_url.clone(),
+                token: auth.token(),
+                app_version: "0.1.0".into(),
+            }),
+            servers: Vec::new(),
+            relay: RelayConfig::default(),
+            logs: logs.clone(),
+            traffic_stopped: false,
+            signed_in: false,
+            processes: Some(processes.clone()),
+        });
+        Self {
+            rt: RwLock::new(Arc::new(Runtime {
+                endpoints,
+                auth,
+                engine,
+                forwarder: tauri::async_runtime::spawn(async {}),
+            })),
+            logs,
+            processes,
+            runtimes: Runtimes::default(),
+            servers_lock: tokio::sync::Mutex::new(()),
+            config_path: dir.join("config.json"),
+            config: tokio::sync::Mutex::new(AppConfig::default()),
+            presence_lock: tokio::sync::Mutex::new(()),
+            sign_in_lock: tokio::sync::Mutex::new(Boot::Settled),
+            config_read_failed: false,
+            device_flow: std::sync::Mutex::new(None),
+            restart: tokio::sync::RwLock::new(()),
+            notices: std::sync::Mutex::new(Vec::new()),
+            last_focus_retry: std::sync::Mutex::new(None),
+            quitting: AtomicBool::new(false),
+            replacing: tokio::sync::Mutex::new(()),
+            shutdown_once: tokio::sync::OnceCell::new(),
+            shut_down: AtomicBool::new(false),
+            awake: Awake::new(),
+            update: Updates::default(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1251,6 +1337,26 @@ mod tests {
     #[test]
     fn the_engine_shutdown_fits_the_quit_bound() {
         assert!(mcpwarp_core::engine::SHUTDOWN_BUDGET < SHUTDOWN_TIMEOUT);
+    }
+
+    /// No real thread takes part: paused time would jump past the limit
+    /// while the test waits for one.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_ends_in_time_while_the_config_is_locked() {
+        let config = tokio::sync::Mutex::new(AppConfig::default());
+        let saving = config.lock().await;
+        let stopped = AtomicBool::new(false);
+        let servers = async { stopped.store(true, Ordering::SeqCst) };
+        let started = tokio::time::Instant::now();
+        let ended = tokio::time::timeout(
+            2 * SHUTDOWN_TIMEOUT,
+            stop_in_time(&config, async {}, servers),
+        );
+        assert!(!ended.await.expect("it has a limit"));
+        assert_eq!(started.elapsed(), SHUTDOWN_TIMEOUT);
+        assert!(stopped.load(Ordering::SeqCst), "the servers didn't wait");
+        drop(saving);
+        assert!(stop_in_time(&config, async {}, async {}).await);
     }
 
     fn asides(dir: &Path) -> Vec<PathBuf> {

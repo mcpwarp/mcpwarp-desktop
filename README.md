@@ -38,12 +38,13 @@ The app asks GitHub whether a newer release is published: shortly after
 launch, then once a day, or hourly while a check fails. The request is
 unauthenticated (no token); GitHub sees the IP and the
 `mcpwarp-desktop/<version>` user agent. Settings → "Check for updates" turns it off; see
-`docs/ARCHITECTURE.md`, "Update check". `MCPWARP_RELEASES_URL` points it at
-another `releases/latest` endpoint, e.g. a public repo with `v<semver>` tags
-(`https://api.github.com/repos/cli/cli/releases/latest`), to see the notice.
-The notice still links to this project's release page for that version
-(`…/mcpwarp-desktop/releases/tag/v<version>`), so with another repository's
-releases that link is expected to 404.
+`docs/ARCHITECTURE.md`, "Updates". Nothing is downloaded until the user
+chooses to install. `MCPWARP_UPDATE_URL` points it at the `latest.json` of
+another release, e.g. a pre-release
+(`https://github.com/mcpwarp/mcpwarp-desktop/releases/download/v<version>/latest.json`);
+its files must still be signed with the key in `tauri.conf.json`. On macOS a
+`pnpm tauri dev` build shows the notice but only links to the release page; on
+Windows and Linux it shows none.
 
 ### Stop the keychain prompt on every rebuild (macOS)
 

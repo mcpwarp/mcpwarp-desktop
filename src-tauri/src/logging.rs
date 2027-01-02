@@ -6,7 +6,9 @@ use std::path::Path;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
-const DEFAULT_FILTER: &str = "info,mcpwarp_lib=debug,mcpwarp_core=debug";
+/// The updater plugin logs an error for every check made offline; `update.rs`
+/// logs what matters.
+const DEFAULT_FILTER: &str = "info,mcpwarp_lib=debug,mcpwarp_core=debug,tauri_plugin_updater=off";
 
 /// Keeps the file writer flushing; dropped at exit.
 pub struct LogGuard {

@@ -2,8 +2,8 @@
 
 Installers come from `.github/workflows/release.yml` (tauri-action). A tag
 push puts them in a **draft** GitHub release, checks that all of them are
-there and adds a copy of each under a stable name; nothing is published
-until someone presses Publish on the draft.
+there, adds a copy of each under a stable name and signs them for in-app
+updates; nothing is published until someone presses Publish on the draft.
 
 | Platform | Installer | Runner |
 |---|---|---|
@@ -47,15 +47,34 @@ floor goes up with whatever replaces it. The bundled tools need less (Node
    must agree; the release fails otherwise.
 2. Merge to `main`, tag that commit `v<version>` and push the tag:
    `git tag v0.2.0 && git push origin v0.2.0`.
-3. The `prepare` job checks that the tag is exactly `v` + that version,
-   then creates the draft release `v<version>` (or reuses it on a re-run).
+3. The `prepare` job checks that the tag is exactly `v` + that version and
+   that the app has its update key and address, then creates the draft release
+   `v<version>`, set as a pre-release (or reuses it on a re-run, set as a
+   pre-release again and without its old `latest.json`).
    Every build uploads into that one draft.
-4. Once every build has passed, the `finalize` job checks the draft and
-   adds the stable-name copies (below). If a build fails, `finalize` is
-   skipped; "Re-run failed jobs" runs it after the build passes.
-5. Go through the checklist below, then publish the draft. Publishing is
-   what announces it: running apps (with "Check for updates" on) show
-   "Update available" within a day.
+4. Once every build has passed, the `finalize` job checks the draft, adds
+   the stable-name copies and signs the in-app updates (both below). If a
+   build fails, `finalize` is skipped; "Re-run failed jobs" runs it after
+   the build passes.
+5. When every job is green, open the draft, leave **Set as a pre-release**
+   ticked and publish. GitHub never treats a pre-release as Latest, so no app is
+   offered it and the download links below don't move.
+6. Go through the checklist below and test the update itself ("Testing an
+   update").
+7. Make it public for everyone: edit the release, untick **Set as a
+   pre-release**, tick **Set as the latest release**, update. Until then no app
+   and no download link leads to it. Check that
+   `https://github.com/mcpwarp/mcpwarp-desktop/releases/latest` opens this
+   version. Running apps (with "Check for updates" on) then show "Update
+   available" within a day. A version that is only for testing stays a
+   pre-release.
+8. At once, update an installed older version the normal way ("Testing an
+   update").
+
+**Taking back a bad version:** tick **Set as a pre-release** again. Apps stop
+offering it (one that already shows the notice says "This version is no
+longer offered."). Whoever installed it needs a fixed, higher version: the
+updater never goes down.
 
 When you edit the draft through the API (`PATCH /repos/…/releases/<id>`,
 e.g. to set the notes), always send `tag_name` in the same call. A PATCH
@@ -97,14 +116,19 @@ missing file, unless all nine installers for the version are there:
 `mcpwarp_<v>_arm64-setup.exe`, `mcpwarp_<v>_x64_en-US.msi`,
 `mcpwarp_<v>_arm64_en-US.msi`, `mcpwarp_<v>_amd64.deb`,
 `mcpwarp_<v>_arm64.deb`, `mcpwarp_<v>_amd64.AppImage` and
-`mcpwarp_<v>_aarch64.AppImage` (the list is `INSTALLERS` in the job). It
-then uploads a copy of each with `_<v>` dropped from the name, replacing a
-copy an earlier attempt left behind. Each download and each copy is
-checked against the original's size always, and against its sha256 only
-when GitHub reports a digest for that asset (for the copy it asks again by
-id if the upload's answer has none); the log says which checks ran for
-each file. A copy that fails these checks is deleted again. The release
-stays a draft.
+`mcpwarp_<v>_aarch64.AppImage` (the list is `INSTALLERS` in the job), and
+the macOS update archive `mcpwarp_<v>_aarch64.app.tar.gz`. It downloads each
+once and compares it with the sha256 its build job recorded (workflow
+artifacts `checksums-<stage>`), so a file swapped in the draft stops the
+release. It then uploads a copy of each installer with `_<v>` dropped from
+the name, replacing a copy an earlier attempt left behind. Each copy is
+checked against the file's size always, and against its sha256 only when
+GitHub reports a digest (asked again by id if the upload's answer has
+none); the log says which checks ran. A copy that fails these checks is
+deleted again. The release stays a draft.
+
+A complete release has 22 files: nine installers, their nine copies, the
+macOS update archive, two AppImage sources lists and `latest.json`.
 
 Re-running `finalize` is safe only while the release is a draft: replacing
 a copy deletes it before the upload, which would break its download link
@@ -128,6 +152,131 @@ https://github.com/mcpwarp/mcpwarp-desktop/releases/latest/download/mcpwarp_arm6
 https://github.com/mcpwarp/mcpwarp-desktop/releases/latest/download/mcpwarp_aarch64.AppImage
 ```
 
+### In-app updates
+
+Installed apps read `releases/latest/download/latest.json`
+(docs/ARCHITECTURE.md, "Updates"). The last steps of `finalize` make it, with
+`scripts/updates.sh`:
+
+1. **Sign** nine files with the update key: the macOS archive, both
+   `-setup.exe`, both `.msi`, both AppImages and both `.deb`. Each signature
+   also covers the version. This step alone gets the two updater secrets, and
+   it gets no GitHub token.
+2. **Verify** every signature and its version with `minisign` and the public
+   key in the tagged `tauri.conf.json`, the one the apps have.
+3. **Write `latest.json`** with exactly nine entries and upload it while the
+   release is still a draft. The `.msi` and `.deb` entries are needed although
+   the app only links to those: without one, that copy would get an error
+   instead of a notice.
+
+The signature proves that a file came from this workflow run for this tag and
+wasn't swapped in the draft. It doesn't prove that the tagged code is good.
+
+The build jobs also check what updates depend on: the macOS archive holds a
+signed, notarized and stapled app, and the program in each Windows and Linux
+package carries its bundle type (`NSS`, `MSI`, `DEB`, `APP`), from which the
+app knows how it can update. Don't set `createUpdaterArtifacts` in
+`tauri.conf.json`: every build job would then need the key.
+
+Every command of the script runs locally too, on downloaded release files and
+with a throwaway key (`TAURI_CONF` names a copy of `tauri.conf.json` with that
+key's public half):
+
+```sh
+pnpm tauri signer generate -p test -w /tmp/test.key
+TAURI_SIGNING_PRIVATE_KEY=$(cat /tmp/test.key) TAURI_SIGNING_PRIVATE_KEY_PASSWORD=test \
+  scripts/updates.sh sign <folder> <version>
+TAURI_CONF=/tmp/tauri.conf.json scripts/updates.sh verify <folder> <version>
+scripts/updates.sh manifest <folder> <version> /tmp/latest.json
+```
+
+Rules that keep this safe:
+
+- Anyone who takes over an admin's GitHub login can publish a signed update to
+  everyone; protect that login with two-factor authentication or a passkey.
+- Only the "Sign the updates" step may use the two updater secrets.
+- Actions stay pinned to a commit; installs use the lockfiles.
+- Updates to Tauri, its plugins, `@tauri-apps/cli` or tauri-action are read
+  before merging and get the two-version test.
+
+### Testing an update
+
+Updating N to N+1 runs the updater inside **N**; the one in N+1 first runs at
+the next update. So:
+
+| The release touches | Test |
+|---|---|
+| The updater, startup or shutdown, Tauri or plugin versions, updater config, signing | **Two versions:** publish N+1 and N+2 as pre-releases (only the number differs). Update N → N+1 → N+2, then make **N+2** the latest |
+| Anything else | Update N → N+1. Then start N+1 against its own `latest.json`: no notice, and the log says nothing is newer |
+
+The first release with the updater is the exception: 0.1.4 and 0.1.5 both go
+out as pre-releases; install 0.1.4 by hand, update it to 0.1.5, make 0.1.5
+the latest. 0.1.4 stays a pre-release. The two may differ only by the version
+number; any other change means making a new pair and testing again.
+
+**Right after a release becomes the latest**, start an installed older version
+that has the updater (for 0.1.5: a 0.1.4) without `MCPWARP_UPDATE_URL`, and
+update it. Only this uses the address every user's app asks. If it fails, tick
+pre-release again.
+
+Quit mcpwarp, then start the installed copy with the pre-release's
+`latest.json`. The notice shows after 30 seconds.
+
+```sh
+# macOS
+MCPWARP_UPDATE_URL=https://github.com/mcpwarp/mcpwarp-desktop/releases/download/v0.1.5/latest.json \
+  /Applications/mcpwarp.app/Contents/MacOS/mcpwarp
+# Linux
+MCPWARP_UPDATE_URL=https://github.com/mcpwarp/mcpwarp-desktop/releases/download/v0.1.5/latest.json \
+  ./mcpwarp_0.1.4_amd64.AppImage
+```
+
+```powershell
+# Windows
+$env:MCPWARP_UPDATE_URL = "https://github.com/mcpwarp/mcpwarp-desktop/releases/download/v0.1.5/latest.json"
+& "$env:LOCALAPPDATA\mcpwarp\mcpwarp.exe"
+```
+
+On macOS the restarted app doesn't have the variable any more; quit it and
+start it this way again for the next step. The app's log says what each check
+found.
+
+- **All:** the servers and the sign-in are back, a client reconnects, no
+  `node` or `uv` is left from before. Cancel during the download. Turn the
+  network off during the download: "The download didn't finish.", and the
+  servers keep running. Quit during the download: the next start is still the
+  old version. Started with `--autostart`, the window shows after the update.
+- **macOS:** no keychain, Gatekeeper or "App Management" prompt. Afterwards
+  `codesign --verify --deep --strict /Applications/mcpwarp.app` and
+  `spctl -a -vv /Applications/mcpwarp.app` pass, and "Launch at login" still
+  works. Run from the DMG it asks to be moved first; from Downloads it either
+  updates or asks the same. From a standard (not administrator) account macOS
+  asks for a password: try cancelling it (the old version keeps running) and
+  entering it.
+- **Windows 11:** no permission or SmartScreen prompt, a small progress
+  window, and the app opens again. With a package server running, from a user
+  folder with a space, and the x64 build on Windows on Arm. The `.msi` copy
+  shows **↗** and opens the release page; installing the `-setup.exe` removes
+  the `.msi` version and keeps servers and sign-in. End the installer in Task
+  Manager while its window shows: if mcpwarp still starts, it says which version
+  it is; if not, running the `-setup.exe` by hand repairs it, with servers and
+  sign-in kept.
+- **Linux:** the AppImage is replaced under its old name and opens again. In a
+  folder you can't write to: "mcpwarp doesn't have permission to replace itself
+  in this folder." The `.deb` copy shows **↗** and opens the release page, and
+  so does a copy unpacked with `--appimage-extract`, also when started with
+  `APPIMAGE` set to another AppImage.
+
+Say in the report which of these ran on a real x64 Windows or Linux machine;
+the VMs here are arm64.
+
+The notes of 0.1.5 begin with:
+
+> **This is the last update you install by hand.** Install it over your
+> current version. From then on, press "Update available" in mcpwarp and it
+> does the rest. Windows: choose the file ending in `-setup.exe`. Linux .deb:
+> you still download each version.
+
 ### Signed dry run
 
 A manual run with **signed** ticked builds macOS arm64 alone (leave
@@ -136,9 +285,9 @@ A manual run with **signed** ticked builds macOS arm64 alone (leave
 (app and DMG), but without a release: the draft step and the release asset
 swap are skipped, and the DMG is kept as the workflow artifact
 `signed-dmg` for 3 days. Use it to get notarization working without
-burning version tags. Unlike a tag run it fails, instead of building
-unsigned, when the signing secrets or a complete notarization set don't
-reach the job, and it keeps the DMG only once notarized. Run it from
+burning version tags. Like a tag run it fails when the signing secrets or a
+complete notarization set don't reach the job, and it keeps the DMG only
+once notarized. It doesn't use the update key. Run it from
 `main`, after adding the branch rule `main` to the environment (see
 Secrets):
 
@@ -164,8 +313,8 @@ checklist below.
 
 - **finalize**: it must be green before you publish. If any job was
   re-run after `finalize` had succeeded, check that `finalize` ran again
-  after the last build; otherwise the stable copies are from the earlier
-  build.
+  after the last build; otherwise the stable copies and the signatures are
+  from the earlier build.
 - **macOS**, on a clean Mac (no Node, no Python, never ran a dev build):
   open the DMG, drag to Applications, start it. Signed builds:
   `spctl -a -vv /Applications/mcpwarp.app` says "accepted, source=Notarized
@@ -272,8 +421,7 @@ Windows `notices\` next to `mcpwarp.exe`. The release workflow checks it
 (present, not empty, a `== … ==` line for every title in
 `scripts/notices/sections.txt`, with `scripts/check-notices.sh`) in the
 `.app`, in the deb and the AppImage,
-and next to the built exe on Windows (the installers themselves are not
-opened).
+and next to the built exe on Windows (not inside the installers).
 
 A local `pnpm tauri build` needs **cargo-about 0.9.3** exactly
 (`cargo install cargo-about --locked --features cli --version 0.9.3`); the
@@ -373,11 +521,13 @@ Where they live:
 | Name | Kind | Where | Used by |
 |---|---|---|---|
 | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_KEY_P8` (or `APPLE_ID`, `APPLE_PASSWORD` instead of the API key) | secrets | Settings → Environments → **`release`** → Environment secrets | `release.yml`, tag runs and signed dry runs |
+| `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secrets | the same | `release.yml`, tag runs, only the "Sign the updates" step of `finalize` |
 
 The `release` environment has "Deployment branches and tags" set to
 **Selected**, with the rule tag `v*` (add required reviewers too if you
 want a human gate). The build job uses that environment on tag pushes and
-signed dry runs; other manual runs don't, and build unsigned. Before the
+signed dry runs, `finalize` on tag pushes; other manual runs don't, and build
+unsigned. Before the
 first signed dry run, add the branch rule `main` once: Settings →
 Environments → `release` → Deployment branches and tags → Add deployment
 branch or tag rule → Ref type: Branch, `main`.
@@ -422,22 +572,37 @@ Fallback, used only when the three API key secrets are not all set:
 **app-specific password**, account.apple.com → Sign-In and Security →
 App-Specific Passwords), with `APPLE_TEAM_ID`.
 
-### Unsigned without the secrets
+### The update key
 
-The secrets are set in `mcpwarp/mcpwarp-desktop`'s `release` environment,
-so tag runs sign and notarize. Without the secrets a tag run builds
-unsigned (a signed dry run fails instead). Not by tauri-action itself:
-the Tauri CLI reads the `APPLE_*` variables with `var_os`, so a variable
-that is set but empty (what
-`${{ secrets.X }}` gives when X doesn't exist) counts as set, and Tauri
-would run `codesign -s ""` or try to notarize with empty credentials. So
-the workflow never puts the secrets in `env:` directly; its "Signing
-secrets" step exports only the ones that are non-empty, and only when both
-`APPLE_CERTIFICATE` and `APPLE_SIGNING_IDENTITY` are there. Without them
-Tauri finds no identity and skips signing and notarization. With them but
-without a complete notarization set (`APPLE_API_ISSUER`/`APPLE_API_KEY`/
-`APPLE_API_KEY_P8`, or `APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`), a tag
-run's app is signed but not notarized (a warning in the log).
+Installed apps accept only updates signed with this key. Its public half is
+`plugins.updater.pubkey` in `src-tauri/tauri.conf.json`; without it, with
+another endpoint or without `requireSignedVersion`, tag runs fail in `prepare`. The private half and its password are the two
+`TAURI_SIGNING_*` secrets above, with a backup in the maintainer's password
+manager. GitHub can't show a secret again, so keep that backup. Never print,
+commit or pass either as an argument.
+
+- **Lost:** installed apps can't update themselves again; everyone installs
+  one version by hand.
+- **Stolen:** it can't be revoked for an installed app until that app has
+  moved to a version with a new key.
+- **New key:** ship a version signed with the old key that contains the new
+  public key, then change the secrets. Anyone who skips that version installs
+  by hand.
+
+### Builds without the Apple secrets
+
+Tag runs and signed dry runs fail without `APPLE_CERTIFICATE`,
+`APPLE_SIGNING_IDENTITY` and a complete notarization set
+(`APPLE_API_ISSUER`/`APPLE_API_KEY`/`APPLE_API_KEY_P8`, or
+`APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`): an unsigned version would reach
+every Mac as an update. Other manual runs build unsigned.
+
+The Tauri CLI reads the `APPLE_*` variables with `var_os`, so a variable
+that is set but empty (what `${{ secrets.X }}` gives when X doesn't exist)
+counts as set, and Tauri would run `codesign -s ""` or try to notarize with
+empty credentials. So the workflow never puts the secrets in `env:` of the
+build directly; its "Signing secrets" step exports only the ones that are
+non-empty.
 
 An unsigned macOS build opens only after the user allows it in System
 Settings → Privacy & Security; fine for testing, not for users.

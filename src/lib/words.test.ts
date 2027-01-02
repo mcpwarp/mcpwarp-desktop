@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import type { AuthStatus, ProcessState, ServerView, TunnelState } from "./api";
+import type {
+  AuthStatus,
+  ProcessState,
+  ServerView,
+  TunnelState,
+  UpdateFailure,
+  UpdateHow,
+  UpdateInstall,
+  UpdateView,
+} from "./api";
 import {
   LABELS,
   MCP_VERSION_SETTING,
@@ -12,6 +21,8 @@ import {
   runsAs,
   serverStatus,
   tunnelStatus,
+  updateDialog,
+  updateInApp,
   updateWords,
 } from "./words";
 
@@ -381,16 +392,99 @@ describe("app bar", () => {
     expect(LABELS.quitHintLinux).not.toMatch(/hidden/);
   });
 
-  it("names the newer version and promises nothing is installed", () => {
-    const w = updateWords("0.2.0");
-    expect(w.label).toBe("Update available: 0.2.0");
+  it("names the newer version and what the button does", () => {
+    const w = updateWords("0.1.6", "install");
+    expect(w.label).toBe("Update available: 0.1.6");
     expect(w.medium).toBe("Update available");
     expect(w.short).toBe("Update");
-    expect(w.title).toBe("mcpwarp 0.2.0 is out. Opens its release page; nothing is installed.");
+    expect(w.title).toBe("mcpwarp 0.1.6 is out. Click to install it.");
+    expect(updateWords("0.1.6", "move_first").title).toBe(w.title);
+    expect(updateWords("0.1.6", "setup_exe").title).toBe(
+      "mcpwarp 0.1.6 is out. On the download page, choose the file ending in -setup.exe. After that, updates install with one click.",
+    );
+    expect(updateWords("0.1.6", "download").title).toBe("mcpwarp 0.1.6 is out. Opens the download page.");
+    expect((["install", "move_first", "setup_exe", "download"] as const).filter(updateInApp)).toEqual([
+      "install",
+      "move_first",
+    ]);
     expect(LABELS.checkUpdates).toBe("Check for updates");
-    expect(LABELS.checkUpdatesHint).toMatch(/shortly after launch, then daily/);
-    expect(LABELS.checkUpdatesHint).toMatch(/hourly while it gets no answer/);
-    expect(LABELS.checkUpdatesHint).toMatch(/Nothing is downloaded or installed/);
+    expect(LABELS.checkUpdatesHint).toBe(
+      "Asks GitHub for a newer mcpwarp shortly after launch, then daily (hourly while it gets no answer). Nothing is downloaded until you choose to install.",
+    );
+  });
+});
+
+describe("updateDialog", () => {
+  const view = (install: UpdateInstall | null, how: UpdateHow = "install"): UpdateView => ({
+    enabled: true,
+    available: { version: "0.1.6", url: "https://example.com", how },
+    install,
+  });
+  const dialog = (install: UpdateInstall | null, how?: UpdateHow) => updateDialog(view(install, how), "0.1.5");
+
+  it("asks before it installs", () => {
+    expect(dialog(null)).toEqual({
+      title: "Update mcpwarp to 0.1.6?",
+      lines: [
+        "mcpwarp downloads the update, closes and opens again. Your servers go offline for a moment, and anything they are doing is interrupted. Some apps may need to reconnect.",
+      ],
+      link: "What's new",
+      dismiss: "Not now",
+      confirm: "Install and restart",
+    });
+  });
+
+  it("asks to move the app first, and shows nothing where the button opens a page", () => {
+    expect(dialog(null, "move_first")).toEqual({
+      title: "Move mcpwarp to Applications first",
+      lines: [
+        "mcpwarp can't be updated where it is now. Quit it, drag it to your Applications folder, open it from there, then update.",
+      ],
+      dismiss: "Close",
+    });
+    expect(dialog(null, "setup_exe")).toBeNull();
+    expect(dialog(null, "download")).toBeNull();
+    expect(updateDialog({ enabled: true, available: null, install: null }, "0.1.5")).toBeNull();
+  });
+
+  it("counts the download in megabytes once it knows them", () => {
+    const line = (received: number, total: number | null) =>
+      dialog({ step: "downloading", version: "0.1.7", received, total })?.lines[0];
+    const rest = "Your servers keep running. Closing the window doesn't stop the update.";
+    expect(line(0, null)).toBe(`Downloading 0.1.7… ${rest}`);
+    expect(line(12_003_000, 63_900_000)).toBe(`Downloading 0.1.7… 12 of 64 MB. ${rest}`);
+    expect(line(12_003_000, null)).toBe(`Downloading 0.1.7… 12 MB. ${rest}`);
+    expect(dialog({ step: "downloading", version: "0.1.7", received: 0, total: null })?.dismiss).toBe("Cancel");
+  });
+
+  it("can't be stopped while installing", () => {
+    expect(dialog({ step: "installing" })).toEqual({
+      title: "Updating mcpwarp",
+      lines: ["Installing… mcpwarp will open again by itself."],
+    });
+  });
+
+  it("says why it failed and that the app keeps running", () => {
+    const why: Record<UpdateFailure, string> = {
+      check: "mcpwarp couldn't get the update from GitHub. Check your internet connection, or try again later.",
+      network: "The download didn't finish. Check your internet connection and try again.",
+      signature: "The downloaded file didn't pass the safety check, so it was not used. Try again later.",
+      disk_full: "There isn't enough free space on this computer.",
+      not_allowed: "mcpwarp doesn't have permission to replace itself in this folder.",
+      withdrawn: "This version is no longer offered.",
+      old_app_moved:
+        "The update failed partway. Your previous version is now at /Users/a/mcpwarp (previous version).app. Move it back to Applications before you quit.",
+      other: "Something went wrong.",
+    };
+    for (const [k, text] of Object.entries(why) as [UpdateFailure, string][]) {
+      const path = k === "old_app_moved" ? "/Users/a/mcpwarp (previous version).app" : undefined;
+      expect(dialog({ step: "failed", why: k, path })).toEqual({
+        title: "The update wasn't installed",
+        lines: [text, "mcpwarp 0.1.5 keeps running."],
+        link: k === "other" ? "Download page" : undefined,
+        dismiss: "Close",
+      });
+    }
   });
 });
 
